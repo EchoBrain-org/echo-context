@@ -372,6 +372,8 @@ function parseLine(line: string, byteOffset: number): ParsedLine | null {
   };
 }
 
+const SESSION_ID_RE = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
 function deriveSessionId(jsonlPath: string): string {
   const base = basename(jsonlPath);
   return base.endsWith(".jsonl") ? base.slice(0, -".jsonl".length) : base;
@@ -435,6 +437,8 @@ export interface ClaudeCodeOpenTurn {
   at: string;
   /** The turn has said something, in this segment or one before it. */
   answered?: boolean;
+  /** The lines are another session's, replayed into this file on resume. */
+  copied?: boolean;
   repo_root?: string;
   git_branch?: string;
   permission_mode?: string;
@@ -615,7 +619,9 @@ export async function extractClaudeCodeTurns(
     turn.observation_kind =
       turn.thread_kind === "root" ||
       (turn.thread_kind === "subagent" && t.initiator === "agent")
-        ? "original"
+        ? t.copied === true
+          ? "inherited"
+          : "original"
         : "unknown";
     if (t.repo_root !== undefined) turn.repo_root = t.repo_root;
     if (allFiles.length > 0) turn.files_referenced = allFiles;
@@ -668,6 +674,15 @@ export async function extractClaudeCodeTurns(
       continue;
     }
     if (parsed.cwd !== undefined) currentCwd = parsed.cwd;
+    // A copied prefix ends where this session's own lines begin, even inside
+    // a turn: the copy is stored as it stands and the turn carries on here.
+    if (pending?.turn.copied === true && parsed.sessionId === session_id) {
+      if (pending.userText !== "" || hasOutput(pending)) {
+        pending = resumed(cut(pending, lineStartOffset), lineStartOffset);
+      }
+      delete pending.turn.copied;
+      pending.turn.session_id = session_id;
+    }
 
     if (parsed.text === "") {
       // Side-effects (tool_use, tool_result, thinking blocks) accumulate into
@@ -754,6 +769,14 @@ export async function extractClaudeCodeTurns(
       };
       const turn = pending.turn;
       if (parsed.sessionId !== undefined) turn.session_id = parsed.sessionId;
+      // A file named for a session holds another session's lines only as
+      // the history it resumed: those are copies, not this session's turns.
+      if (
+        SESSION_ID_RE.test(session_id) &&
+        (parsed.sessionId ?? session_id) !== session_id
+      ) {
+        turn.copied = true;
+      }
       if (parsed.uuid !== undefined) turn.logical_turn_id = parsed.uuid;
       if (parsed.isSidechain !== undefined)
         turn.is_sidechain = parsed.isSidechain;
@@ -1356,6 +1379,7 @@ export async function startClaudeCodeExtractor(
         ];
         if ((cur.source?.generation ?? 0) > 0) {
           dedupeParts.push(`source-generation:${cur.source!.generation}`);
+          metadata["source_generation"] = cur.source!.generation;
         }
         // Parts of one record share its segment's end offset.
         if (turn.parts_after !== undefined) {

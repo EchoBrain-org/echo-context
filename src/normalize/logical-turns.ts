@@ -86,17 +86,25 @@ export function projectLogicalTurns(
     else group.push(atom);
   }
 
-  // A fork replays its parent's turn in one piece, while the parent may have
-  // stored the same turn as several segments. So a copy never adds a turn
-  // when any original of that turn is present, whatever its content hash.
+  // A fork or a resumed session replays another file's turn in one piece,
+  // while that file may have stored it as several segments. So a copy never
+  // adds a turn when an original of that turn is present in another source,
+  // whatever its content. An original in the copy's own file is the turn
+  // carrying on there: it holds none of what the copy says.
   const turnOf = (atom: NormalizedContextEvent): string =>
     `${atom.conversation?.provider}\u0000${atom.conversation?.logical_turn_id}`;
-  const turnsWithOriginal = new Set<string>();
+  const originalSources = new Map<string, Set<string>>();
   for (const group of groups.values()) {
     for (const atom of group) {
-      if (atom.conversation?.observation_kind === 'original') turnsWithOriginal.add(turnOf(atom));
+      if (atom.conversation?.observation_kind !== 'original') continue;
+      const sources = originalSources.get(turnOf(atom)) ?? new Set();
+      originalSources.set(turnOf(atom), sources.add(atom.source.raw_pointer));
     }
   }
+  const hasOriginalElsewhere = (copy: NormalizedContextEvent): boolean =>
+    [...(originalSources.get(turnOf(copy)) ?? [])].some(
+      (source) => source !== copy.source.raw_pointer,
+    );
 
   // Suppressed copies are still observations: the first retained segment of
   // their turn carries their count.
@@ -105,7 +113,7 @@ export function projectLogicalTurns(
   const suppressedCopies = new Map<string, number>();
   for (const group of groups.values()) {
     const turn = turnOf(group[0]!);
-    if (isCopy(group) && turnsWithOriginal.has(turn)) {
+    if (isCopy(group) && hasOriginalElsewhere(group[0]!)) {
       suppressedCopies.set(turn, (suppressedCopies.get(turn) ?? 0) + group.length);
     }
   }
@@ -115,7 +123,7 @@ export function projectLogicalTurns(
   for (const group of groups.values()) {
     const turn = turnOf(group[0]!);
     if (isCopy(group)) {
-      if (turnsWithOriginal.has(turn)) continue;
+      if (hasOriginalElsewhere(group[0]!)) continue;
       inheritedOnlyCount += group.length;
     }
     const copies = suppressedCopies.get(turn) ?? 0;

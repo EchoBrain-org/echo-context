@@ -31,9 +31,9 @@ export function sha256Hex(input: string): string {
   return createHash('sha256').update(input, 'utf8').digest('hex');
 }
 
-/** A stored original is identified by where it ends in its source file (and,
- * for one record stored as several events, which of them it is), whatever it
- * says. The position stays out of the atom, so only its hash is carried. */
+/** A stored original is identified by where it ends in its source file (for
+ * one record stored as several events, which of them it is; after a rewrite
+ * of the file, which generation of it), whatever it says. The position stays out of the atom, so only its hash is carried. */
 export function buildProvenance(
   event: CaptureEvent,
   extractorVersion: string,
@@ -41,7 +41,7 @@ export function buildProvenance(
   const meta = event.metadata;
   const position =
     meta?.['observation_kind'] === 'original' && typeof meta['byte_offset'] === 'number'
-      ? `${event.source}\u0000${meta['byte_offset']}\u0000${Number(meta['parts_after'] ?? 0)}`
+      ? [event.source, meta['byte_offset'], meta['parts_after'] ?? 0, meta['source_generation'] ?? 0].join('\u0000')
       : undefined;
   return {
     source_event_id: event.id,

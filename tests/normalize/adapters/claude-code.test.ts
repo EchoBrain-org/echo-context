@@ -159,8 +159,15 @@ describe('claude-code adapter: segments of one turn', () => {
       segment('later', empty, { byte_offset: 200 }),
       // One record stored as several events.
       segment('part', empty, { byte_offset: 200, parts_after: 1 }),
+      // The file rewritten: the same offset holds other bytes.
+      segment('rewritten', empty, { byte_offset: 200, source_generation: 1 }),
     ]);
-    expect(projected.atoms.map((atom) => atom.id).sort()).toEqual(['first', 'later', 'part']);
+    expect(projected.atoms.map((atom) => atom.id).sort()).toEqual([
+      'first',
+      'later',
+      'part',
+      'rewritten',
+    ]);
     expect(projected.collapsed_observation_count).toBe(1);
   });
 

@@ -2477,6 +2477,7 @@ export async function startCodexExtractor(
         ];
         if ((cur.source?.generation ?? 0) > 0) {
           dedupeParts.push(`source-generation:${cur.source!.generation}`);
+          metadata["source_generation"] = cur.source!.generation;
         }
         // Parts of one record share its segment's end offset.
         if (turn.parts_after !== undefined) {

@@ -64,6 +64,7 @@ type Turn = [string | undefined, string, string, string[]];
 interface Transcript {
   /** The file that is cut; `then` is written whole once it is complete. */
   lines: Line[];
+  name?: string;
   then?: { name: string; lines: Line[] };
   turns: Turn[];
 }
@@ -81,58 +82,69 @@ const LONG = "z".repeat(3 * MAX_SEGMENT_TEXT_CHARS + 1_000);
 
 // ─── Claude Code ────────────────────────────────────────────────────────────
 
+/** Claude Code names a session's file for its id. */
+const S1 = "4f0f09bf-c672-4010-bfe2-323dd85312b9";
+const S2 = "01fb08ce-2a05-4d79-8d20-63e1bf2118b1";
+const line = (type: string, uuid: string, sessionId: string, rest: Line): Line => ({
+  type,
+  sessionId,
+  cwd: "/Users/x/proj",
+  isSidechain: false,
+  uuid,
+  ...rest,
+});
 const cc = {
-  user: (uuid: string, text: string): Line => ({
-    type: "user",
-    sessionId: "s1",
-    cwd: "/Users/x/proj",
-    isSidechain: false,
-    uuid,
-    message: { role: "user", content: text },
-  }),
-  say: (uuid: string, text: string, end = false): Line => ({
-    type: "assistant",
-    sessionId: "s1",
-    cwd: "/Users/x/proj",
-    isSidechain: false,
-    uuid,
-    message: {
-      role: "assistant",
-      content: [{ type: "text", text }],
-      ...(end ? { stop_reason: "end_turn" } : {}),
-    },
-  }),
-  call: (uuid: string, id: string): Line => ({
-    type: "assistant",
-    sessionId: "s1",
-    cwd: "/Users/x/proj",
-    isSidechain: false,
-    uuid,
-    message: {
-      role: "assistant",
-      content: [{ type: "tool_use", id, name: "Bash", input: { cmd: "ls" } }],
-    },
-  }),
-  result: (uuid: string, id: string): Line => ({
-    type: "user",
-    sessionId: "s1",
-    cwd: "/Users/x/proj",
-    isSidechain: false,
-    uuid,
-    message: {
-      role: "user",
-      content: [{ type: "tool_result", tool_use_id: id, content: "ok" }],
-    },
-  }),
-  queued: (uuid: string, prompt: string): Line => ({
-    type: "attachment",
-    sessionId: "s1",
-    cwd: "/Users/x/proj",
-    isSidechain: false,
-    uuid,
-    attachment: { type: "queued_command", origin: { kind: "human" }, prompt },
-  }),
+  user: (uuid: string, text: string, session = S1): Line =>
+    line("user", uuid, session, { message: { role: "user", content: text } }),
+  say: (uuid: string, text: string, end = false, session = S1): Line =>
+    line("assistant", uuid, session, {
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text }],
+        ...(end ? { stop_reason: "end_turn" } : {}),
+      },
+    }),
+  call: (uuid: string, id: string, session = S1): Line =>
+    line("assistant", uuid, session, {
+      message: {
+        role: "assistant",
+        content: [{ type: "tool_use", id, name: "Bash", input: { cmd: "ls" } }],
+      },
+    }),
+  result: (uuid: string, id: string, session = S1): Line =>
+    line("user", uuid, session, {
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: id, content: "ok" }],
+      },
+    }),
+  queued: (uuid: string, prompt: string): Line =>
+    line("attachment", uuid, S1, {
+      attachment: { type: "queued_command", origin: { kind: "human" }, prompt },
+    }),
 };
+
+/** A session that stopped mid-turn, and the session that resumed it: its
+ *  file replays the first one's lines, then carries the open turn on. */
+const stopped = [
+  cc.user("u1", "q1"),
+  cc.say("a1", "a1", true),
+  cc.user("u2", "q2"),
+  cc.say("a2", "looking"),
+  cc.call("a3", "t1"),
+];
+const resuming = [
+  ...stopped,
+  cc.result("r1", "t1", S2),
+  cc.say("a4", "found", true, S2),
+  cc.user("u3", "q3", S2),
+  cc.say("a5", "a3", true, S2),
+];
+const resumedTurns: Turn[] = [
+  ["u1", "q1", "a1", []],
+  ["u2", "q2", "lookingfound", ["t1"]],
+  ["u3", "q3", "a3", []],
+];
 
 const claudeTranscripts: Record<string, Transcript> = {
   "tool-only stretches, repeated identical text, and one reply over the text budget":
@@ -173,6 +185,16 @@ const claudeTranscripts: Record<string, Transcript> = {
       ["u1", "q1", "working", ["t1"]],
       ["q1", "typed while working", "answer to typeddone", []],
     ],
+  },
+  "a session resumed mid-turn, beside the session it resumed": {
+    lines: stopped,
+    then: { name: `${S2}.jsonl`, lines: resuming },
+    turns: resumedTurns,
+  },
+  "a session resumed mid-turn, on its own": {
+    name: `${S2}.jsonl`,
+    lines: resuming,
+    turns: resumedTurns,
   },
   "a reminder injected before the turn has said anything": {
     lines: [
@@ -401,7 +423,7 @@ describe("the segment design", () => {
   const providers = {
     "claude-code": {
       transcripts: claudeTranscripts,
-      file: (run: string, name = "sess.jsonl") =>
+      file: (run: string, name = `${S1}.jsonl`) =>
         join(dir, run, ".claude/projects/my-proj", name),
       start: (storage: MemoryStorage, run: string) =>
         startClaudeCodeExtractor(storage, {
@@ -438,7 +460,7 @@ describe("the segment design", () => {
       run,
       typeof firstId === "string"
         ? `rollout-2026-07-20T10-00-00-${firstId}.jsonl`
-        : undefined,
+        : transcript.name,
     );
     mkdirSync(dirname(path), { recursive: true });
     const write = (to: string, lines: Line[]) => {
