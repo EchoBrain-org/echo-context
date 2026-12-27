@@ -13,8 +13,8 @@
       "path": "tools/audit-pinned-extraction.mjs"
     },
     {
-      "blob_oid": "00e2901c3cd81b5525b9e0949eadc9316c53f805",
-      "content_sha256": "364ce0982b3ed43c1e1fb172334139e03b3ea395d1a9da682db8533152da30b7",
+      "blob_oid": "5c682e601e34828d233501ba22b405220bb56ed6",
+      "content_sha256": "c59d03a00e8d0c8733311c22cceb2adc943d536063534b9582f42c6a26087570",
       "mode": "100644",
       "path": "tools/beta-release-gate.mjs"
     },
