@@ -619,17 +619,8 @@ export async function searchMemories(
   if ([source, source_prefix, source_app].filter((selector) => selector !== undefined).length > 1) {
     throw new Error('search_memories: pass only one of source, source_prefix, or source_app');
   }
-  let effectiveSource: string | undefined;
-  let effectivePrefix: string | undefined;
-  let effectiveSourceFamily: SourceApp | undefined;
-  if (source !== undefined) {
-    effectiveSource = source;
-  } else if (source_prefix !== undefined) {
-    effectivePrefix = source_prefix;
-  } else if (source_app !== undefined) {
-    effectivePrefix = SOURCE_APP_MAP[source_app];
-    effectiveSourceFamily = source_app;
-  }
+  const effectivePrefix =
+    source_prefix ?? (source_app !== undefined ? SOURCE_APP_MAP[source_app] : undefined);
 
   // Item 038 / AC0: validate + merge `metadata_match`. The storage seam ALSO
   // enforces the whitelist (defense-in-depth — see `METADATA_MATCH_KEY_WHITELIST`
@@ -676,11 +667,9 @@ export async function searchMemories(
   // Keep migrated raw filesystem notifications out of semantic results. The
   // shared helper prevents retrieval tools from drifting on this filter.
   const filter: QueryFilter = withFsExclusion({});
-  if (effectiveSource !== undefined) filter.source = effectiveSource;
+  if (source !== undefined) filter.source = source;
   if (effectivePrefix !== undefined) filter.source_prefix = effectivePrefix;
-  if (effectiveSourceFamily !== undefined) {
-    filter.source_family = effectiveSourceFamily;
-  }
+  if (source_app !== undefined) filter.source_family = source_app;
   // 057a AC1 non-pollution: search_memories() with no filter MUST NOT
   // return coord atoms by default — they're substrate plumbing, not
   // user-facing knowledge. The dedicated exclusion lives here (NOT in
@@ -690,7 +679,7 @@ export async function searchMemories(
   // retrieval); a coord-targeted exact source filter or source_prefix
   // also opts in.
   const coordExplicitlyRequested =
-    (effectiveSource !== undefined && effectiveSource.startsWith('coord:')) ||
+    (source !== undefined && source.startsWith('coord:')) ||
     (effectivePrefix !== undefined && effectivePrefix.startsWith('coord:'));
   if (!coordExplicitlyRequested) {
     const exclude = filter.exclude_metadata_surface ?? [];
@@ -708,7 +697,7 @@ export async function searchMemories(
   }
 
   const restrictToCurrentGranolaSignals = requestedGranolaSignals(
-    effectiveSource,
+    source,
     effectivePrefix,
     metadata_match,
   );
