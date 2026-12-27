@@ -31,15 +31,12 @@ export function sha256Hex(input: string): string {
   return createHash('sha256').update(input, 'utf8').digest('hex');
 }
 
-/** What tells one stored exchange from another. Segments of a turn that
- * hold only tool calls all read "USER: \n\nASSISTANT: ", so for an exchange
- * with no assistant text its tool calls are its payload. A call and the
- * later segment carrying its result share an id, so the whole record counts. */
+/** What tells one stored segment from another: its text and its tool calls.
+ * Segments of one turn can repeat the same text, or have none, and differ
+ * only in the calls and results they carry. */
 function payloadIdentity(event: CaptureEvent): string {
   const calls = event.metadata?.['tool_calls'];
-  return event.content.endsWith('\n\nASSISTANT: ') && Array.isArray(calls)
-    ? `${event.content}${JSON.stringify(calls)}`
-    : event.content;
+  return Array.isArray(calls) ? `${event.content}${JSON.stringify(calls)}` : event.content;
 }
 
 export function buildProvenance(

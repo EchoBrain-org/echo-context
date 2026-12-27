@@ -182,4 +182,12 @@ describe('claude-code adapter: segments of one turn', () => {
     ]);
     expect(projected.atoms.map((atom) => atom.id).sort()).toEqual(['call', 'result']);
   });
+
+  it('keeps segments with the same text apart when their tool calls differ', () => {
+    const projected = projectLogicalTurns([
+      segment('e1', 'USER: \n\nASSISTANT: Checking.', ['call-a']),
+      segment('e2', 'USER: \n\nASSISTANT: Checking.', ['call-b']),
+    ]);
+    expect(projected.atoms.map((atom) => atom.id).sort()).toEqual(['e1', 'e2']);
+  });
 });
