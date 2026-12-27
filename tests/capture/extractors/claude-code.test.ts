@@ -969,6 +969,37 @@ describe("extractClaudeCodeTurns (pure)", () => {
     expect(rest.newOffset).toBe(readFileSync(path).byteLength);
   });
 
+  it("stamps a tool-only continuation segment with its own records", async () => {
+    const path = join(dir, "sess.jsonl");
+    const quietSince = new Date(Date.now() - 2 * JSONL_QUIET_MS);
+    writeJsonlFresh(path, [
+      userText("s1", "u1", "Q1", "2026-04-30T10:00:00Z"),
+      assistantText("s1", "a1", "first part", "2026-04-30T10:00:01Z"),
+    ]);
+    utimesSync(path, quietSince, quietSince);
+    const first = await extractClaudeCodeTurns(path, 0);
+    expect(first.turns.map((turn) => turn.timestamp)).toEqual([
+      "2026-04-30T10:00:01Z",
+    ]);
+
+    appendJsonl(path, [
+      { ...assistantToolUse("s1", "a2"), timestamp: "2026-04-30T10:02:00Z" },
+      { ...userToolResult("s1", "r1"), timestamp: "2026-04-30T10:02:05Z" },
+    ]);
+    utimesSync(path, quietSince, quietSince);
+    const second = await extractClaudeCodeTurns(path, first.newOffset, {
+      open: first.open!,
+    });
+    expect(second.turns).toHaveLength(1);
+    expect(second.turns[0]).toMatchObject({
+      user_message: "",
+      assistant_message: "",
+      tool_calls: [{ call_id: "t1", output: "ok" }],
+      timestamp: "2026-04-30T10:02:05Z",
+    });
+    expect(second.open!.at).toBe("2026-04-30T10:02:05Z");
+  });
+
   it("stores a cluster that has tool calls but no assistant text", async () => {
     const path = join(dir, "sess.jsonl");
     writeJsonlFresh(path, [

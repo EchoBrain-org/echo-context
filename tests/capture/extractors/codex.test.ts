@@ -24,6 +24,7 @@ import {
 } from "../../../src/capture/extractors/_shared.js";
 import { projectLogicalTurns } from "../../../src/normalize/logical-turns.js";
 import type { CaptureEvent, EventId } from "../../../src/storage/interface.js";
+import { waitForNewTurns } from "../../../src/mcp/tools/wait-for-new-turns.js";
 import { MemoryStorage } from "../../../src/storage/memory.js";
 import {
   resetAllowlist,
@@ -642,6 +643,58 @@ describe("extractCodexTurns (pure)", () => {
     });
     expect(rest.open).toBeUndefined();
     expect(rest.newOffset).toBe(readFileSync(path).byteLength);
+  });
+
+  it("stamps a tool-only continuation segment with its own records, so a waiter past the first segment receives it", async () => {
+    const quietSince = new Date(Date.now() - 2 * JSONL_QUIET_MS);
+    writeJsonl(path, [
+      sessionMeta(),
+      userMsg("hi", "2026-05-01T10:00:01.000Z"),
+      assistantMsg("first part", "2026-05-01T10:00:02.000Z"),
+    ]);
+    utimesSync(path, quietSince, quietSince);
+    const first = await extractCodexTurns(path, 0);
+    expect(first.turns.map((turn) => turn.timestamp)).toEqual([
+      "2026-05-01T10:00:02.000Z",
+    ]);
+
+    appendJsonl(path, [
+      { ...functionCall("shell", "{}", "call_9"), timestamp: "2026-05-01T10:02:00.000Z" },
+      { ...functionCallOutput("call_9", "done"), timestamp: "2026-05-01T10:02:05.000Z" },
+    ]);
+    utimesSync(path, quietSince, quietSince);
+    const second = await extractCodexTurns(path, first.newOffset, {
+      open: first.open!,
+      lastKnownCwd: first.cwd!,
+      lastKnownCodex: first.codex!,
+    });
+    expect(second.turns).toHaveLength(1);
+    expect(second.turns[0]).toMatchObject({
+      user_message: "",
+      assistant_message: "",
+      tool_calls: [{ call_id: "call_9", output: "done" }],
+      timestamp: "2026-05-01T10:02:05.000Z",
+      occurred_at: "2026-05-01T10:00:02.000Z",
+    });
+    expect(second.open!.at).toBe("2026-05-01T10:02:05.000Z");
+
+    const store = new MemoryStorage();
+    const ids: string[] = [];
+    for (const turn of [...first.turns, ...second.turns]) {
+      ids.push(
+        await store.append({
+          source: `fs:${path}`,
+          timestamp: turn.timestamp,
+          content: "segment",
+        }),
+      );
+    }
+    const woken = await waitForNewTurns(store, {
+      sources: [`fs:${path}`],
+      since: first.turns[0]!.timestamp,
+      timeout: 0,
+    });
+    expect(woken.turn_ids).toEqual([ids[1]]);
   });
 
   it("stores a cluster that has tool calls but no assistant text", async () => {

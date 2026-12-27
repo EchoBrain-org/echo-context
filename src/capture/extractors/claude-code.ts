@@ -21,6 +21,7 @@ import {
 } from "../logical-identity.js";
 import { CLAUDE_CODE_CHECKPOINT_NAMESPACE } from "../checkpoint-namespaces.js";
 import {
+  consumeRecord,
   assertJsonlReadSnapshotCurrent,
   assertJsonlSourceSnapshotCurrent,
   classifyJsonlDiscontinuity,
@@ -645,7 +646,7 @@ export async function extractClaudeCodeTurns(
         reconcilePendingLineage(parsed);
         if (parsed.hasTool) {
           pending.hadTool = true;
-          pending.lastLineEndOffset = lineEndOffset;
+          consumeRecord(pending, lineEndOffset, parsed.timestamp);
         }
         if (parsed.files.length > 0) pending.files.push(...parsed.files);
         if (parsed.toolUses.length > 0)
@@ -740,9 +741,7 @@ export async function extractClaudeCodeTurns(
       } else {
         reconcilePendingLineage(parsed);
         pending.assistantTexts.push(parsed.text);
-        pending.lastLineEndOffset = lineEndOffset;
-        if (parsed.timestamp !== undefined)
-          pending.timestamp = parsed.timestamp;
+        consumeRecord(pending, lineEndOffset, parsed.timestamp);
         if (parsed.hasTool) pending.hadTool = true;
         if (parsed.files.length > 0) pending.files.push(...parsed.files);
         if (parsed.toolUses.length > 0)

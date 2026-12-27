@@ -27,6 +27,17 @@ export type {
   FreshnessProbe,
 } from "../contracts.js";
 
+/** A segment is stamped with the latest record it consumed, a tool record as
+ *  much as text: its end offset and its timestamp advance together. */
+export function consumeRecord(
+  pending: { lastLineEndOffset: number; timestamp: string },
+  lineEndOffset: number,
+  timestamp: string | undefined,
+): void {
+  pending.lastLineEndOffset = lineEndOffset;
+  if (timestamp !== undefined) pending.timestamp = timestamp;
+}
+
 export function dedupStrings(values: string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];

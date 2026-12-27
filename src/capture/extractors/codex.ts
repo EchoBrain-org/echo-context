@@ -23,6 +23,7 @@ import {
 } from "../logical-identity.js";
 import { CODEX_CHECKPOINT_NAMESPACE } from "../checkpoint-namespaces.js";
 import {
+  consumeRecord,
   assertJsonlReadSnapshotCurrent,
   assertJsonlSourceSnapshotCurrent,
   classifyJsonlDiscontinuity,
@@ -1471,7 +1472,7 @@ export async function extractCodexTurns(
     if (parsed.kind === "tool_call") {
       if (pending !== null) {
         pending.hadTool = true;
-        pending.lastLineEndOffset = lineEndOffset;
+        consumeRecord(pending, lineEndOffset, parsed.timestamp);
         pending.toolCallTotal += 1;
         if (parsed.tool_call_args !== undefined) {
           pending.files.push(
@@ -1494,7 +1495,7 @@ export async function extractCodexTurns(
     if (parsed.kind === "tool_output") {
       if (pending !== null) {
         pending.hadTool = true;
-        pending.lastLineEndOffset = lineEndOffset;
+        consumeRecord(pending, lineEndOffset, parsed.timestamp);
         // Match to the most recent tool_call with the same call_id (or, lacking
         // an id, the most recent un-resolved call). Single forward scan.
         let matched = false;
@@ -1668,9 +1669,7 @@ export async function extractCodexTurns(
         markSafeThrough(lineEndOffset);
       } else if ((parsed.text ?? "").length > 0) {
         pending.assistantTexts.push(parsed.text!);
-        pending.lastLineEndOffset = lineEndOffset;
-        if (parsed.timestamp !== undefined)
-          pending.timestamp = parsed.timestamp;
+        consumeRecord(pending, lineEndOffset, parsed.timestamp);
         if (
           parsed.logical_identity_conflict === true ||
           (parsed.turn_id !== undefined &&
