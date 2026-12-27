@@ -14,6 +14,7 @@ import { basename, dirname, join } from 'node:path';
 import { startClaudeCodeExtractor } from '../src/capture/extractors/claude-code.js';
 import { startCodexExtractor } from '../src/capture/extractors/codex.js';
 import { findClusters, type FindClustersResult } from '../src/mcp/tools/find-clusters.js';
+import { getAtoms, GET_ATOMS_MAX_IDS } from '../src/mcp/tools/get-atoms.js';
 import type { CaptureEvent } from '../src/storage/interface.js';
 import { MemoryStorage } from '../src/storage/memory.js';
 
@@ -34,6 +35,9 @@ interface CaseReport {
   tool_calls_with_output: number;
   turn_text_bytes: number;
   fragment_bytes: number;
+  read_calls: number;
+  turns_clipped: number;
+  turns_unread: number;
   inherited: number;
   inherited_surfaced: number;
   hidden_same_turn: number;
@@ -96,6 +100,30 @@ async function allEvents(store: MemoryStorage): Promise<CaptureEvent[]> {
     const oldest = page.at(-1)!;
     before = { timestamp: oldest.timestamp, id: oldest.id };
   }
+}
+
+/** What it costs an agent to read every reachable turn: batch reads with
+ * their continuations, plus one follow-up read per turn whose text came back
+ * clipped. */
+async function readCost(
+  store: MemoryStorage,
+  ids: string[],
+): Promise<{ calls: number; clipped: number; missing: number }> {
+  let calls = 0;
+  let clipped = 0;
+  let returned = 0;
+  for (let offset = 0; offset < ids.length; offset += GET_ATOMS_MAX_IDS) {
+    const request = { atom_ids: ids.slice(offset, offset + GET_ATOMS_MAX_IDS), view: 'compact' as const };
+    let cursor: string | null | undefined;
+    do {
+      const page = await getAtoms(store, cursor ? { ...request, cursor } : request);
+      calls += 1;
+      returned += page.atoms.length;
+      clipped += page.atoms.filter((atom) => atom.truncations?.includes('content')).length;
+      cursor = page.next_cursor;
+    } while (cursor);
+  }
+  return { calls: calls + clipped, clipped, missing: ids.length - returned };
 }
 
 async function runCase(provider: Provider, fileList: string): Promise<CaseReport> {
@@ -178,6 +206,10 @@ async function runCase(provider: Provider, fileList: string): Promise<CaseReport
       const calls = meta(event, 'tool_calls');
       return Array.isArray(calls) ? (calls as Record<string, unknown>[]) : [];
     });
+    const cost = await readCost(
+      store,
+      turns.filter((event) => all.ids.has(event.id)).map((event) => event.id),
+    );
     const newest = turns.at(-1);
     return {
       provider,
@@ -196,6 +228,9 @@ async function runCase(provider: Provider, fileList: string): Promise<CaseReport
       fragment_bytes: events
         .filter((e) => meta(e, 'capture_fragment') !== undefined)
         .reduce((sum, e) => sum + Buffer.byteLength(e.content), 0),
+      read_calls: cost.calls,
+      turns_clipped: cost.clipped,
+      turns_unread: cost.missing,
       inherited: inherited.length,
       inherited_surfaced: inherited.filter((e) => all.ids.has(e.id)).length,
       hidden_same_turn: turns.filter((e) => !all.ids.has(e.id) && typeof meta(e, 'logical_turn_id') === 'string').length,
@@ -247,7 +282,7 @@ const inheritedSurfaced = reports.reduce((sum, report) => sum + report.inherited
 const reachable = reports.reduce((sum, report) => sum + report.reachable, 0);
 console.log(
   JSON.stringify(
-    { cases: reports, total: { cases: reports.length, errors, turns: events, reachable, raw_fragments: fragments, inherited_surfaced: inheritedSurfaced, no_turn_id: sum('no_turn_id'), no_project_key: sum('no_project_key'), tool_calls: sum('tool_calls'), tool_calls_with_args: sum('tool_calls_with_args'), tool_calls_with_output: sum('tool_calls_with_output'), turn_text_bytes: sum('turn_text_bytes'), fragment_bytes: sum('fragment_bytes'), recall: events === 0 ? 0 : reachable / events } },
+    { cases: reports, total: { cases: reports.length, errors, turns: events, reachable, raw_fragments: fragments, inherited_surfaced: inheritedSurfaced, no_turn_id: sum('no_turn_id'), no_project_key: sum('no_project_key'), tool_calls: sum('tool_calls'), tool_calls_with_args: sum('tool_calls_with_args'), tool_calls_with_output: sum('tool_calls_with_output'), turn_text_bytes: sum('turn_text_bytes'), fragment_bytes: sum('fragment_bytes'), read_calls: sum('read_calls'), turns_clipped: sum('turns_clipped'), turns_unread: sum('turns_unread'), recall: events === 0 ? 0 : reachable / events } },
     null,
     1,
   ),
