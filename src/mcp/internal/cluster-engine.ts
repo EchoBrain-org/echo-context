@@ -1,11 +1,7 @@
 // Item 038 / AC3: canonical home for the cluster-discovery engine.
 //
-// Moved from `src/mcp/tools/recent-work-context.ts` (where it was tangled
-// with the now-deprecated MCP-tool wrapper). The engine is a strategy-
-// internal helper — it's NOT exposed as an MCP tool. Its consumers are:
-//   - `src/mcp/tools/find-clusters.ts` (the V1.6 split's discovery half)
-//   - `src/mcp/tools/recent-work-context.ts` (deprecated; stays as a
-//     wrapper until the 2026-05-17 follow-up removes the registration)
+// The engine is not an MCP tool. Its consumers are `find_clusters`
+// (`src/mcp/tools/find-clusters.ts`) and the service API's `/v1/clusters`.
 //
 // `repo_path` is normalized once at engine entry and converted to the shared
 // canonical project key used by all retrieval tools.

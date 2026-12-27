@@ -290,9 +290,7 @@ export async function findClusters(
   // (lowest-rank first; rwc.clusters is rank-ordered) until the
   // serialized envelope fits under the ceiling. Reserve headroom for the
   // cap-fired warning so adding it post-trim doesn't push the envelope
-  // back over the ceiling. (Codex+Cursor post-build review 2026-05-10:
-  // RESULT_BYTE_CEILING was previously declared but
-  // never enforced.)
+  // back over the ceiling.
   const CAP_WARNING_RESERVE_BYTES = 1_024;
   const sizeBudget = RESULT_BYTE_CEILING - CAP_WARNING_RESERVE_BYTES;
   let clusters = projectedClusters;

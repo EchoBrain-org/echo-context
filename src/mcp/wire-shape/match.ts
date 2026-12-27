@@ -5,7 +5,7 @@
 // surfaced 2026-05-08.
 //
 // Why a separate projector for matches (vs the cluster-shape projector
-// inside recent-work-context.ts): the trace tool returns
+// in the cluster engine): the trace builder returns
 // NormalizedContextEvent atoms (post-`normalizeEvent`) inside cluster
 // envelopes; the atom-shape tools return raw CaptureEvent rows directly.
 // Different shapes, different surface area, different lifecycle stage.

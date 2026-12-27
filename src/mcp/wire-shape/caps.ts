@@ -1,5 +1,5 @@
 // Declarative caps for every wire-shape decision across the MCP retrieval
-// tools (search_memories, get_recent_work_context, get_atoms, etc.).
+// tools and the cluster engine.
 // Single source of truth — every retrieval tool that surfaces atoms over the
 // wire imports from here.
 
@@ -35,13 +35,7 @@ export const WIRE_SHAPE_CAPS = {
   metadata_total: 4_000,
   metadata_keys: 32,
 
-  /** Minimal-mode `action.input` / `action.output` clip
-   *  (get_recent_work_context). Pre-existing as `MINIMAL_CONTENT_CAP` from
-   *  item 025; surfaced here so all three tools share one caps table. */
+  /** Minimal-mode `action.input` / `action.output` clip in the cluster
+   *  engine (`MINIMAL_CONTENT_CAP`). */
   minimal_action: 500,
-
-  /** Skeleton-mode `action.summary` head-clip (get_recent_work_context).
-   *  Pre-existing as `SKELETON_SUMMARY_CAP` from item 028; surfaced here
-   *  so all skeleton-shape decisions live in one place. */
-  skeleton_summary: 200,
 } as const;
