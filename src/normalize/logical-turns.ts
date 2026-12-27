@@ -22,10 +22,13 @@ export function logicalTurnKey(atom: NormalizedContextEvent): string | undefined
   ) {
     return undefined;
   }
-  // One provider turn can hold several stored exchanges: the agent asks, the
-  // user answers, and the same turn ID carries on. The content hash keeps
-  // those apart while a fork's byte-identical copy still collapses.
-  return `${conversation.provider}\u0000${conversation.logical_turn_id}\u0000${atom.provenance.raw_payload_hash}`;
+  // One turn is stored as several segments. Originals are told apart by
+  // where they sit in their source, so only a re-read of the same bytes
+  // collapses. Copies in different fork files sit in different places, and
+  // rows older than positions have none: those collapse by content.
+  return `${conversation.provider}\u0000${conversation.logical_turn_id}\u0000${
+    atom.provenance.source_position_hash ?? atom.provenance.raw_payload_hash
+  }`;
 }
 
 function observationPriority(atom: NormalizedContextEvent): number {

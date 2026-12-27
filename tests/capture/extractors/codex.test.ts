@@ -3067,16 +3067,22 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     const logicalId = "019f8b24-7fd7-79d2-831e-ebeb897a19a6";
     writeJsonl(path, [
       sessionMeta(),
-      // The same exchange observed twice: only identical content collapses.
       userMsg("same question", "2026-07-22T23:29:00+09:00", logicalId),
       assistantMsg("same answer", "2026-07-22T23:30:00+09:00", logicalId),
-      userMsg("same question", "2026-07-22T14:59:00Z", logicalId),
-      assistantMsg("same answer", "2026-07-22T15:00:00Z", logicalId),
       taskComplete("2026-07-22T15:01:00Z"),
     ]);
 
     handle = await startCodexExtractor(storage, { sessionsPrefix });
     await handle.initialCatchUp;
+    // The same bytes read a second time, as a re-read of the file stores
+    // them: one observation of the turn, under another event id.
+    const [first] = await storage.query({ source: `fs:${path}` });
+    await storage.append({
+      source: first!.source,
+      timestamp: "2026-07-22T15:00:00Z",
+      content: first!.content,
+      metadata: { ...first!.metadata, observed_at: "2026-07-22T15:00:00Z" },
+    });
 
     const events = await storage.query({ source: `fs:${path}`, order: "asc" });
     const atoms = events.map((event) => {
@@ -3088,7 +3094,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
 
     expect(projected.atoms).toHaveLength(1);
     expect(events).toHaveLength(2);
-    expect(projected.atoms[0]?.id).toBe(events[0]!.id);
+    expect(projected.atoms[0]?.id).toBe(first!.id);
     expect(projected.atoms[0]?.time.observed_at).toBe("2026-07-22T15:00:00Z");
   });
 

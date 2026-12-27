@@ -31,21 +31,22 @@ export function sha256Hex(input: string): string {
   return createHash('sha256').update(input, 'utf8').digest('hex');
 }
 
-/** What tells one stored segment from another: its text and its tool calls.
- * Segments of one turn can repeat the same text, or have none, and differ
- * only in the calls and results they carry. */
-function payloadIdentity(event: CaptureEvent): string {
-  const calls = event.metadata?.['tool_calls'];
-  return Array.isArray(calls) ? `${event.content}${JSON.stringify(calls)}` : event.content;
-}
-
+/** A stored original is identified by where it ends in its source file (and,
+ * for one record stored as several events, which of them it is), whatever it
+ * says. The position stays out of the atom, so only its hash is carried. */
 export function buildProvenance(
   event: CaptureEvent,
   extractorVersion: string,
 ): ProvenanceRef {
+  const meta = event.metadata;
+  const position =
+    meta?.['observation_kind'] === 'original' && typeof meta['byte_offset'] === 'number'
+      ? `${event.source}\u0000${meta['byte_offset']}\u0000${Number(meta['parts_after'] ?? 0)}`
+      : undefined;
   return {
     source_event_id: event.id,
-    raw_payload_hash: sha256Hex(payloadIdentity(event)),
+    raw_payload_hash: sha256Hex(event.content),
+    ...(position !== undefined ? { source_position_hash: sha256Hex(position) } : {}),
     extractor_version: extractorVersion,
   };
 }

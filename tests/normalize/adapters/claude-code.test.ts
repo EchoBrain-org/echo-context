@@ -127,7 +127,7 @@ describe('claude-code adapter', () => {
 });
 
 describe('claude-code adapter: segments of one turn', () => {
-  const segment = (id: string, content: string, callIds: string[]) => {
+  const segment = (id: string, content: string, metadata: Record<string, unknown>) => {
     const atom = normalizeEvent({
       ...claudeCodeFixture,
       id,
@@ -136,58 +136,47 @@ describe('claude-code adapter: segments of one turn', () => {
         ...claudeCodeFixture.metadata,
         logical_turn_id: 'turn-1',
         observation_kind: 'original',
-        tool_calls: callIds.map((call_id) => ({ name: 'Bash', call_id })),
+        ...metadata,
       },
     });
     if (atom === null) throw new Error('expected adapter to match');
     return atom;
   };
+  const empty = 'USER: \n\nASSISTANT: ';
 
   it('accepts a continuation: an empty USER part and the assistant text', () => {
-    const atom = segment('e1', 'USER: \n\nASSISTANT: carried on', []);
+    const atom = segment('e1', 'USER: \n\nASSISTANT: carried on', {});
     expect(atom.action.input).toBe('');
     expect(atom.action.output).toBe('carried on');
   });
 
-  it('keeps tool-only segments apart by their tool calls, and a copy collapsed', () => {
-    const empty = 'USER: \n\nASSISTANT: ';
+  it('tells originals apart by where they end in the source, not by what they say', () => {
     const projected = projectLogicalTurns([
-      segment('e1', empty, ['call-a']),
-      segment('e2', empty, ['call-b']),
-      segment('e3', empty, ['call-b']),
+      segment('first', empty, { byte_offset: 100 }),
+      // The same bytes read again: one observation.
+      segment('reread', 'USER: \n\nASSISTANT: read again', { byte_offset: 100 }),
+      // The same words further on: another segment.
+      segment('later', empty, { byte_offset: 200 }),
+      // One record stored as several events.
+      segment('part', empty, { byte_offset: 200, parts_after: 1 }),
     ]);
-    expect(projected.atoms.map((atom) => atom.id).sort()).toEqual(['e1', 'e2']);
+    expect(projected.atoms.map((atom) => atom.id).sort()).toEqual(['first', 'later', 'part']);
     expect(projected.collapsed_observation_count).toBe(1);
   });
 
-  it('keeps a tool call apart from the later segment that carries its result', () => {
-    const withCalls = (id: string, tool_calls: Record<string, string>[]) => {
-      const atom = normalizeEvent({
-        ...claudeCodeFixture,
-        id,
-        content: 'USER: \n\nASSISTANT: ',
-        metadata: {
-          ...claudeCodeFixture.metadata,
-          logical_turn_id: 'turn-1',
-          observation_kind: 'original',
-          tool_calls,
-        },
-      });
-      if (atom === null) throw new Error('expected adapter to match');
-      return atom;
-    };
+  it('falls back to content for rows stored without a position', () => {
     const projected = projectLogicalTurns([
-      withCalls('call', [{ name: 'Bash', call_id: 'call-a', args: 'ls' }]),
-      withCalls('result', [{ name: 'Bash', call_id: 'call-a', output: 'README.md' }]),
+      segment('e1', empty, { byte_offset: undefined }),
+      segment('e2', empty, { byte_offset: undefined }),
+      segment('e3', 'USER: \n\nASSISTANT: other', { byte_offset: undefined }),
     ]);
-    expect(projected.atoms.map((atom) => atom.id).sort()).toEqual(['call', 'result']);
+    expect(projected.atoms.map((atom) => atom.id).sort()).toEqual(['e1', 'e3']);
   });
 
-  it('keeps segments with the same text apart when their tool calls differ', () => {
-    const projected = projectLogicalTurns([
-      segment('e1', 'USER: \n\nASSISTANT: Checking.', ['call-a']),
-      segment('e2', 'USER: \n\nASSISTANT: Checking.', ['call-b']),
-    ]);
-    expect(projected.atoms.map((atom) => atom.id).sort()).toEqual(['e1', 'e2']);
+  it('keeps raw_payload_hash the hash of the content alone', () => {
+    const calls = (call_id: string) => ({ tool_calls: [{ name: 'Bash', call_id }] });
+    expect(segment('e1', empty, calls('a')).provenance.raw_payload_hash).toBe(
+      segment('e2', empty, { ...calls('b'), byte_offset: 7 }).provenance.raw_payload_hash,
+    );
   });
 });

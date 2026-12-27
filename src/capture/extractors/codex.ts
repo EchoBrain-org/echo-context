@@ -2449,7 +2449,10 @@ export async function startCodexExtractor(
         ) {
           partsAfter += 1;
         }
-        if (partsAfter > 0) dedupeParts.push(`parts-after:${partsAfter}`);
+        if (partsAfter > 0) {
+          dedupeParts.push(`parts-after:${partsAfter}`);
+          metadata["parts_after"] = partsAfter;
+        }
         const candidate = {
           source: `fs:${path}`,
           timestamp: turn.timestamp,
