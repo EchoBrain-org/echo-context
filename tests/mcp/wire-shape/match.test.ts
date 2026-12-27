@@ -25,9 +25,11 @@ describe('projectMatch — content cap', () => {
     );
   });
 
-  it('content under cap passes verbatim, no bytes_elided field', () => {
-    const m = projectMatch(ev({ content: 'short turn that fits' }));
-    expect(m.content).toBe('short turn that fits');
+  it('a turn that fits a page passes verbatim, no bytes_elided field', () => {
+    const whole = 'a turn far past the old 2KB clip '.repeat(1_500);
+    const m = projectMatch(ev({ content: whole }));
+    expect(m.content).toBe(whole);
+    expect(m.truncations).toEqual([]);
     expect(m.bytes_elided).toBeUndefined();
   });
 
@@ -36,7 +38,9 @@ describe('projectMatch — content cap', () => {
     const tail = 'b'.repeat(50_000) + '_TAIL_SENTINEL';
     const big = head + tail;
     const m = projectMatch(ev({ content: big }));
-    expect(m.content.length).toBeLessThanOrEqual(WIRE_SHAPE_CAPS.match_content + 100);
+    expect(Buffer.byteLength(JSON.stringify(m.content), 'utf8')).toBeLessThanOrEqual(
+      WIRE_SHAPE_CAPS.match_content,
+    );
     expect(m.content.startsWith('HEAD_SENTINEL_')).toBe(true);
     expect(m.content.endsWith('_TAIL_SENTINEL')).toBe(true);
     expect(m.content).toMatch(/\[\d+\s*bytes elided\]/);
@@ -44,7 +48,7 @@ describe('projectMatch — content cap', () => {
   });
 
   it('clips multibyte content by UTF-8 bytes without splitting a code point', () => {
-    const m = projectMatch(ev({ content: '😀'.repeat(2_000) }));
+    const m = projectMatch(ev({ content: '😀'.repeat(WIRE_SHAPE_CAPS.match_content / 2) }));
     expect(Buffer.byteLength(m.content, 'utf8')).toBeLessThanOrEqual(
       WIRE_SHAPE_CAPS.match_content + 64,
     );

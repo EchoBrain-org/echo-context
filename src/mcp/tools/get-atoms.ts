@@ -25,15 +25,11 @@ import {
 } from '../internal/get-atoms-continuation.js';
 import { strictInputSchema } from '../util/strict-input.js';
 import { jsonByteLength } from '../wire-shape/bytes.js';
+import { RESULT_BYTE_CEILING } from '../wire-shape/caps.js';
 import { compactAtom, type CompactAtom, type ViewMode } from '../wire-shape/compact.js';
 import { projectMatch, type ProjectedMatch } from '../wire-shape/match.js';
 
 const SCHEMA_VERSION = 1;
-
-// Hard interactive ceiling for `JSON.stringify(result)`. Matches the 25k
-// convention enforced by search/tail/recent-work-context tests so a
-// 50-id request can't become a footgun. Spec §2 deterministic-drop rule.
-export const GET_ATOMS_RESPONSE_BYTE_CEILING = 25_000;
 
 // Hard cap on atom_ids per call. Mirrors search_memories' MAX_LIMIT (50)
 // and is the documented contract (spec §2). The cap is the SOFT bound;
@@ -43,7 +39,7 @@ export const GET_ATOMS_MAX_IDS = 50;
 
 export const GET_ATOMS_DESCRIPTION =
   'Fetch bodies for known atom IDs from `find_clusters` or `search_memories`. Send 1–50 IDs per call; chunk larger cluster lists. The default `prefer="as_requested"` preserves input order and duplicates. Use `prefer="newest_first"` for resume flows; it de-duplicates, sorts newest first, and puts missing IDs last.\n\n' +
-  '`fields` accepts only `content` and `metadata`; identity fields and `truncations` are always returned. `view="rich"` is the default; `compact` removes low-value metadata. `format="minimal"` is accepted only for compatibility and can be omitted. The complete JSON result is capped at 25,000 UTF-8 bytes. On overflow, the tool keeps a deterministic atom prefix and returns `next_cursor`. Repeat the exact same atom_ids, fields, view, and prefer with that cursor until it becomes null. `atoms_missing` is terminal absence; `atoms_deferred` is recoverable continuation work; their sum equals legacy `atoms_dropped`. `atoms_dropped_ids` remains a bounded process-order prefix. Inspect coded warnings and per-atom `truncations`. Use `get_atom(id)` when one atom’s verbatim content is required; its metadata remains projected.';
+  '`fields` accepts only `content` and `metadata`; identity fields and `truncations` are always returned. `view="rich"` is the default; `compact` removes low-value metadata. `format="minimal"` is accepted only for compatibility and can be omitted. Turns are returned whole; when a page fills, the tool keeps a deterministic atom prefix and returns `next_cursor`. Repeat the exact same atom_ids, fields, view, and prefer with that cursor until it becomes null. `atoms_missing` is terminal absence; `atoms_deferred` is recoverable continuation work; their sum equals legacy `atoms_dropped`. `atoms_dropped_ids` remains a bounded process-order prefix. Inspect coded warnings and per-atom `truncations`.';
 
 const formatSchema = z.enum(['minimal']);
 const preferSchema = z.enum(['as_requested', 'newest_first']);
@@ -76,7 +72,7 @@ export interface GetAtomsAtom {
    *  `metadata.<key>` or `metadata.<key>:projected` entries even when
    *  `metadata` itself is omitted from output. ALWAYS present. */
   truncations: string[];
-  /** Set only when `content` was clipped (mirrors search/tail). */
+  /** Set only when one turn could not fit a page by itself and was clipped. */
   content_bytes_elided?: number;
   /** Optional metadata-bytes elided count (sum across cap + projector). */
   metadata_bytes_elided?: number;
@@ -433,7 +429,7 @@ export async function getAtoms(storage: Storage, params: GetAtomsParams): Promis
     // we keep going or roll back next iter — fits under the ceiling.
     // Without the worst-case dropped list, an accepted near-ceiling prefix
     // plus many missing or remaining UUIDs (~36 chars each + JSON
-    // quoting) can exceed 25k post-check (Cursor + Codex post-build
+    // quoting) can exceed the ceiling post-check (Cursor + Codex post-build
     // review, 2026-05-10).
     const remainingIds = processOrder
       .slice(i + 1)
@@ -443,7 +439,7 @@ export async function getAtoms(storage: Storage, params: GetAtomsParams): Promis
       atoms,
       worstCaseDroppedIds,
       warnings,
-      GET_ATOMS_RESPONSE_BYTE_CEILING - 512,
+      RESULT_BYTE_CEILING - 512,
       {
         atoms_missing: missingCount,
         atoms_deferred: worstCaseDroppedIds.length - missingCount,
@@ -451,7 +447,7 @@ export async function getAtoms(storage: Storage, params: GetAtomsParams): Promis
       },
     );
     const envBytes = jsonByteLength(tentative);
-    if (envBytes > GET_ATOMS_RESPONSE_BYTE_CEILING - 512) {
+    if (envBytes > RESULT_BYTE_CEILING - 512) {
       // Roll back this atom AND every remaining ID per spec §2 step 4 —
       // deterministic prefix drop in PROCESS order.
       atoms.pop();
@@ -462,7 +458,7 @@ export async function getAtoms(storage: Storage, params: GetAtomsParams): Promis
           atomsDroppedIds.push(remainingId);
         }
       }
-      // Detect the "first projected atom alone would exceed 25k" footgun
+      // Detect the "first projected atom alone would exceed the ceiling" footgun
       // (spec §2 step 6) — surface a guidance warning.
       if (atoms.length === 0) {
         firstAtomOversize = true;
@@ -506,7 +502,7 @@ export async function getAtoms(storage: Storage, params: GetAtomsParams): Promis
     atoms,
     atomsDroppedIds,
     warnings,
-    GET_ATOMS_RESPONSE_BYTE_CEILING,
+    RESULT_BYTE_CEILING,
     {
       atoms_missing: missingCount,
       atoms_deferred: deferredCount,

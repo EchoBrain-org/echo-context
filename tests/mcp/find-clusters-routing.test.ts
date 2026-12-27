@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
+import { RESULT_BYTE_CEILING } from '../../src/mcp/wire-shape/caps.js';
 import {
-  FIND_CLUSTERS_RESPONSE_BYTE_CEILING,
   findClusters,
 } from '../../src/mcp/tools/find-clusters.js';
 import { getAtoms } from '../../src/mcp/tools/get-atoms.js';
@@ -63,7 +63,7 @@ async function collectGroupPages(
   while (cursor !== null) {
     const page = await findClusters(store, { cursor });
     expect(Buffer.byteLength(JSON.stringify(page), 'utf8')).toBeLessThanOrEqual(
-      FIND_CLUSTERS_RESPONSE_BYTE_CEILING,
+      RESULT_BYTE_CEILING,
     );
     ids.push(...(page.groups ?? []).map((group) => group.group_id));
     cursor = page.next_cursor ?? null;
@@ -462,7 +462,7 @@ describe('find_clusters grouped routing contract', () => {
     expect(result.next_cursor).not.toBeNull();
     expect(result.warnings.join('\n')).toMatch(/limit dropped|truncat/i);
     expect(Buffer.byteLength(JSON.stringify(result), 'utf8')).toBeLessThanOrEqual(
-      FIND_CLUSTERS_RESPONSE_BYTE_CEILING,
+      RESULT_BYTE_CEILING,
     );
   });
 });

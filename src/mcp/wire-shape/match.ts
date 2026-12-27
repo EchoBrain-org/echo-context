@@ -14,15 +14,15 @@
 
 import type { CaptureEvent } from '../../storage/interface.js';
 import { WIRE_SHAPE_CAPS } from './caps.js';
-import { clipJsonString, clipMetadataValues, clipString } from './clip.js';
+import { clipJsonString, clipMetadataValues } from './clip.js';
 import { projectToolCallsTrajectory } from './tool-calls.js';
 
 export interface ProjectedMatch {
   id: string;
   source: string;
   timestamp: string;
-  /** Capped at WIRE_SHAPE_CAPS.match_content. When clipped, the format is
-   *  head + elision marker + tail; `bytes_elided` carries the dropped count. */
+  /** Whole unless it alone exceeds WIRE_SHAPE_CAPS.match_content; then
+   *  head + elision marker + tail, and `bytes_elided` carries the dropped count. */
   content: string;
   /** Set only when `content` was clipped. Original size reconstruction:
    *  retained-content-bytes - marker-bytes + bytes_elided. */
@@ -64,7 +64,7 @@ export interface ProjectedMatch {
    *  Vocabulary:
    *    - `"source"` — the stored source descriptor was clipped by serialized
    *      JSON cost so escape expansion cannot make one atom unpageable.
-   *    - `"content"` — content body was clipped to `match_content` cap.
+   *    - `"content"` — the content was too large for one page and was clipped.
    *    - `"metadata.<key>"` — per-key byte cap fired on `<key>`; the value
    *      is opaqued out (`{__elided:true, original_size:N}`). LOSSY.
    *    - `"metadata.<key>:projected"` — projector reshaped `<key>` to a
@@ -85,8 +85,8 @@ export interface ProjectedMatch {
  *  wire shape. Caller-agnostic: every atom-shape retrieval tool calls this
  *  to enforce the same envelope discipline. */
 export function projectMatch(e: CaptureEvent): ProjectedMatch {
-  const source = clipJsonString(e.source, WIRE_SHAPE_CAPS.match_source);
-  const content = clipString(e.content, WIRE_SHAPE_CAPS.match_content);
+  const source = clipJsonString(e.source, WIRE_SHAPE_CAPS.match_source).value;
+  const content = clipJsonString(e.content, WIRE_SHAPE_CAPS.match_content);
   const truncations: string[] = [];
   const m: ProjectedMatch = {
     id: e.id,

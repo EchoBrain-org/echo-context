@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { getAtom, GET_ATOM_RESPONSE_BYTE_CEILING } from '../../src/mcp/tools/get-atom.js';
+import { RESULT_BYTE_CEILING } from '../../src/mcp/wire-shape/caps.js';
+import { getAtom } from '../../src/mcp/tools/get-atom.js';
 import { MemoryStorage } from '../../src/storage/memory.js';
 import type { CaptureEvent } from '../../src/storage/interface.js';
 import { WIRE_SHAPE_CAPS } from '../../src/mcp/wire-shape/caps.js';
@@ -109,13 +110,13 @@ describe('get_atom', () => {
     expect(r.atom.truncations).toContain('metadata.tool_calls:projected');
 
     // Envelope fits the ceiling.
-    expect(JSON.stringify(r).length).toBeLessThanOrEqual(GET_ATOM_RESPONSE_BYTE_CEILING);
+    expect(JSON.stringify(r).length).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
   });
 
   it('AC4 unit #3 — content too large → atom_too_large_for_wire with source populated', async () => {
-    // Content alone exceeds the 25k ceiling. metadata is minimal so
+    // Content alone exceeds the result ceiling. metadata is minimal so
     // projection can't rescue it.
-    const giant = 'X'.repeat(30_000);
+    const giant = 'X'.repeat(RESULT_BYTE_CEILING);
     const store = new MemoryStorage();
     const id = await store.append(evShape(3, { content: giant, metadata: { session_id: 'big' } }));
 
@@ -126,9 +127,9 @@ describe('get_atom', () => {
     expect((r as { error_code?: string }).error_code).toBe('atom_too_large_for_wire');
     expect((r as { source?: string | null }).source).toBe(`fs:/tmp/sess-3.jsonl`);
     // atom_size_bytes ≈ giant.length + envelope overhead
-    expect(r.atom_size_bytes).toBeGreaterThan(30_000);
-    expect(r.atom_size_bytes).toBeLessThan(31_000);
-    expect(r.warnings.some((w) => w.includes('25_000-byte'))).toBe(true);
+    expect(r.atom_size_bytes).toBeGreaterThan(RESULT_BYTE_CEILING);
+    expect(r.atom_size_bytes).toBeLessThan(RESULT_BYTE_CEILING + 1_000);
+    expect(r.warnings.some((w) => w.includes(`${RESULT_BYTE_CEILING}-byte`))).toBe(true);
   });
 
   it('keeps the too-large error bounded when the source is escape-heavy', async () => {
@@ -137,7 +138,7 @@ describe('get_atom', () => {
     const id = await store.append(
       evShape(3, {
         source,
-        content: 'X'.repeat(50_000),
+        content: 'X'.repeat(RESULT_BYTE_CEILING),
         metadata: { session_id: 'escape-heavy' },
       }),
     );
@@ -151,7 +152,7 @@ describe('get_atom', () => {
       expect.stringContaining('[GET_ATOM_SOURCE_CAP]'),
     );
     expect(Buffer.byteLength(JSON.stringify(result), 'utf8')).toBeLessThanOrEqual(
-      GET_ATOM_RESPONSE_BYTE_CEILING,
+      RESULT_BYTE_CEILING,
     );
   });
 
@@ -169,7 +170,7 @@ describe('get_atom', () => {
     if (r.atom === null) return;
     expect((r as { error_code?: string }).error_code).toBeUndefined();
     expect(r.atom.content).toBe(fits);
-    expect(JSON.stringify(r).length).toBeLessThanOrEqual(GET_ATOM_RESPONSE_BYTE_CEILING);
+    expect(JSON.stringify(r).length).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
   });
 
   it('AC4 unit #5 — missing ID → atom_not_found (distinct from atom_too_large_for_wire)', async () => {

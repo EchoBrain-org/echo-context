@@ -86,7 +86,7 @@ the representative IDs with each returned member page for complete,
 duplicate-free membership. Group cursors freeze the resolved time window and
 fail closed if delayed capture changes the bounded result set.
 
-`get_atoms` remains capped at 50 requested IDs and 25,000 response bytes. When
+`get_atoms` returns whole turns, capped at 50 requested IDs and 80,000 response bytes. When
 that byte budget defers existing atoms, repeat the same IDs and projection
 options with `next_cursor`. `atoms_missing` is terminal absence;
 `atoms_deferred` is recoverable work, and their sum is the compatibility

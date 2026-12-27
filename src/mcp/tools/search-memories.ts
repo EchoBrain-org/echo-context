@@ -26,6 +26,7 @@ import {
 import { buildSourceAppMap, SOURCE_APP_VALUES, type SourceApp } from '../util/source-app.js';
 import { strictInputSchema } from '../util/strict-input.js';
 import { jsonByteLength } from '../wire-shape/bytes.js';
+import { RESULT_BYTE_CEILING } from '../wire-shape/caps.js';
 import { clipJsonString } from '../wire-shape/clip.js';
 import { projectMatch, type ProjectedMatch } from '../wire-shape/match.js';
 import { CursorDecodeError, decodeCursor, emitCursor, encodeCursor } from './_cursor.js';
@@ -34,13 +35,12 @@ import { CursorDecodeError, decodeCursor, emitCursor, encodeCursor } from './_cu
 export { CursorDecodeError, decodeCursor, encodeCursor, type DecodedCursor } from './_cursor.js';
 
 export const SEARCH_MEMORIES_DESCRIPTION =
-  "Search the user's captured ECHO memories with case-insensitive literal substring matching; this is NOT a semantic search. Use exact phrases, paths, SHAs, IDs, or error text. Results are newest first and the complete JSON result is capped at 25,000 UTF-8 bytes.\n\n" +
+  "Search the user's captured ECHO memories with case-insensitive literal substring matching; this is NOT a semantic search. Use exact phrases, paths, SHAs, IDs, or error text. Results are newest first.\n\n" +
   'Choose at most one source selector: `source` (one exact captured source), `source_prefix` (all sources beginning with a prefix), or `source_app` (`cursor`, `claude_code`, `codex`, `git`, `granola`). `cursor` covers historical Cursor records; this runtime does not capture new ones. For compatibility, multiple selectors still use `source > source_prefix > source_app` and emit a warning naming ignored selectors. `repo_path` and `metadata_match` add AND filters.\n\n' +
-  'Pass `next_cursor` back unchanged as `cursor`. A non-null cursor can mean more matches, a bounded scan continuation, or response-budget trimming; inspect coded `warnings`. `next_cursor: null` means the scanned window ended, but a manifest-cap warning can still make older Granola coverage incomplete. Per-match `truncations` and metadata omission fields are trust signals; use `get_atom(id)` for verbatim content when it fits, but remember its metadata remains projected.';
+  'Pass `next_cursor` back unchanged as `cursor`. A non-null cursor can mean more matches, a bounded scan continuation, or response-budget trimming; inspect coded `warnings`. `next_cursor: null` means the scanned window ended, but a manifest-cap warning can still make older Granola coverage incomplete. Per-match `truncations` and metadata omission fields are trust signals.';
 
 export const DEFAULT_LIMIT = 10;
 export const MAX_LIMIT = 50;
-export const SEARCH_RESPONSE_BYTE_CEILING = 25_000;
 export const SEARCH_QUERY_ECHO_BYTE_CEILING = 4_096;
 // Hard work budget for paths that need post-storage filtering (literal
 // substring search, array-valued metadata filters, and current-Granola-run
@@ -67,10 +67,6 @@ const TOOL_METADATA_MATCH_KEYS: ReadonlySet<string> = new Set([
   'extraction_run_id',
 ]);
 
-// V1.5.6 (2026-05-08): per-match content + per-key metadata caps live in
-// the shared `src/mcp/wire-shape/` projector. `projectMatch` enforces them
-// in a single call site so a future cap tightening only touches one file.
-
 // Resolved once at module load via os.homedir().
 const SOURCE_APP_MAP = buildSourceAppMap();
 
@@ -78,11 +74,9 @@ export interface SearchMatch {
   id: string;
   source: string;
   timestamp: string;
-  /** Capped by `WIRE_SHAPE_CAPS.match_content`. When clipped, format is
-   *  head + elision marker + tail. Missing-chars invariant for consumers:
-   *  retained-byte-count + bytes_elided + marker-overhead = original. */
+  /** Whole unless the turn could not fit a page by itself. */
   content: string;
-  /** Present only when `content` was clipped by the wire-shape projector. */
+  /** Present only when `content` was clipped. */
   bytes_elided?: number;
   /** Per-KEY clipped: any single value whose JSON-stringified form exceeds
    *  `WIRE_SHAPE_CAPS.metadata_value` is replaced by
@@ -183,7 +177,7 @@ function boundQueryEcho(full: SearchQueryEcho): { echo: SearchQueryEcho; capped:
     return { echo: full, capped: false };
   }
   const clipNullable = (value: string | null): string | null =>
-    value === null ? null : clipJsonString(value, 384);
+    value === null ? null : clipJsonString(value, 384).value;
   const echo: SearchQueryEcho = {
     query: clipNullable(full.query),
     source_app: full.source_app,
@@ -203,8 +197,8 @@ function boundQueryEcho(full: SearchQueryEcho): { echo: SearchQueryEcho; capped:
     );
     for (const [key, value] of entries) {
       const projected = Array.isArray(value)
-        ? value.slice(0, 8).map((entry) => clipJsonString(entry, 128))
-        : clipJsonString(value, 384);
+        ? value.slice(0, 8).map((entry) => clipJsonString(entry, 128).value)
+        : clipJsonString(value, 384).value;
       const candidate = { ...bounded, [key]: projected };
       const candidateEcho = { ...echo, metadata_match: candidate };
       if (jsonByteLength(candidateEcho) > SEARCH_QUERY_ECHO_BYTE_CEILING) break;
@@ -220,7 +214,7 @@ function responseCursorAfter(event: CaptureEvent): string {
 }
 
 function identityStub(event: CaptureEvent): ProjectedMatch {
-  const source = clipJsonString(event.source, 1_024);
+  const source = clipJsonString(event.source, 1_024).value;
   const truncations = ['content', 'metadata'];
   if (source !== event.source) truncations.unshift('source');
   return {
@@ -855,7 +849,7 @@ export async function searchMemories(
       ...warnings,
       ...(matches.some((match) => (match.metadata_keys_omitted ?? 0) > 0)
         ? [
-            '[SEARCH_METADATA_CAP] one or more matches omitted metadata keys; inspect metadata_keys_omitted. get_atom(id) can recover verbatim content when it fits, but metadata remains projected; read the captured source when exact metadata is required',
+            '[SEARCH_METADATA_CAP] one or more matches omitted metadata keys; inspect metadata_keys_omitted; read the captured source when exact metadata is required',
           ]
         : []),
       ...extraWarnings,
@@ -864,20 +858,20 @@ export async function searchMemories(
 
   let returned = [...projected];
   let result = buildResult(returned, next_cursor);
-  if (jsonByteLength(result) > SEARCH_RESPONSE_BYTE_CEILING && kept.length > 0) {
+  if (jsonByteLength(result) > RESULT_BYTE_CEILING && kept.length > 0) {
     while (returned.length > 0) {
       const lastRaw = kept[returned.length - 1]!;
       const responseWarning =
         `[SEARCH_RESPONSE_CAP] returned newest ${returned.length} of ${projected.length} candidate matches; ` +
         'next_cursor resumes after the last returned match';
       result = buildResult(returned, responseCursorAfter(lastRaw), [responseWarning]);
-      if (jsonByteLength(result) <= SEARCH_RESPONSE_BYTE_CEILING) break;
+      if (jsonByteLength(result) <= RESULT_BYTE_CEILING) break;
       returned = returned.slice(0, -1);
     }
     if (returned.length === 0) {
       const stub = identityStub(kept[0]!);
       result = buildResult([stub], responseCursorAfter(kept[0]!), [
-        '[SEARCH_RESPONSE_CAP] newest match required an identity-only stub; use get_atom(id) for verbatim content when it fits, but metadata remains projected',
+        '[SEARCH_RESPONSE_CAP] newest match required an identity-only stub; use get_atom(id) for its content',
       ]);
     }
   }

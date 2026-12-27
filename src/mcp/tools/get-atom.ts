@@ -1,45 +1,22 @@
-// V1.6 (item 033) — `get_atom`: full-atom recovery escape hatch.
-//
-// Sibling to `get_atoms` (plural). Where `get_atoms` is the cost-bounded
-// targeted body-fetch (content + metadata both projected through
-// WIRE_SHAPE_CAPS so 50 IDs at once stays under the 25k envelope),
-// `get_atom` is the verbatim-content recovery for ONE atom — used when a
-// consumer saw `truncations: ["content"]` on a prior call and needs the
-// full original content body.
-//
-// Contract (per item 033 R1+R2 spec revisions):
-//   - content:    VERBATIM (no WIRE_SHAPE_CAPS.match_content clip).
-//   - metadata:   PROJECTED via the shared `projectMatch` pipeline —
-//                 per-key cap (WIRE_SHAPE_CAPS.metadata_value) + tool_calls
-//                 trajectory reshape. This is load-bearing: Codex atoms
-//                 carry 120-130KB raw `tool_calls` (Bug A2 scale, journal
-//                 line 737); verbatim metadata would always blow the
-//                 envelope on the exact M1-3 recovery case the tool is
-//                 supposed to fix.
-//   - embedding:  EXCLUDED (projectMatch already drops it from the wire
-//                 shape; we reuse that exclusion).
-//   - truncations: returned ARRAY reflects source clipping and metadata
-//                 projections that DID fire on this atom; `"content"` is
-//                 filtered out of the carry-over from projectMatch because
-//                 content is no longer clipped after the verbatim override.
+// `get_atom`: one atom with verbatim content, for the rare turn that
+// `get_atoms` / `search_memories` had to clip because it could not fit a
+// page by itself. Source and metadata stay projected through `projectMatch`
+// (raw `tool_calls` metadata can be far larger than any result), and
+// `"content"` is dropped from the carried-over truncations because content
+// is verbatim here.
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { Storage } from '../../storage/interface.js';
 import { strictInputSchema } from '../util/strict-input.js';
 import { jsonByteLength } from '../wire-shape/bytes.js';
+import { RESULT_BYTE_CEILING } from '../wire-shape/caps.js';
 import { projectMatch } from '../wire-shape/match.js';
 
 const SCHEMA_VERSION = 1;
 
-// Hard envelope ceiling for `JSON.stringify(success_envelope)`. Same value
-// as GET_ATOMS_RESPONSE_BYTE_CEILING but a separate constant so a future
-// tightening of one doesn't accidentally tighten the other (item 033
-// Implementation Notes).
-export const GET_ATOM_RESPONSE_BYTE_CEILING = 25_000;
-
 export const GET_ATOM_DESCRIPTION =
-  'Fetch one known atom with verbatim content. Use this only after `search_memories` or `get_atoms` reports truncation; routine hydration belongs in `get_atoms`. Source descriptors and metadata remain bounded/projected, and embeddings are omitted. If the full result cannot fit the 25,000-byte budget, `error_code="atom_too_large_for_wire"` returns a bounded source pointer. `atom_not_found` means the ID is stale or invalid.';
+  'Fetch one known atom with verbatim content. Use this only when `search_memories` or `get_atoms` reports `truncations: ["content"]`; routine hydration belongs in `get_atoms`. Source descriptors and metadata remain bounded/projected, and embeddings are omitted. If the atom cannot fit one result, `error_code="atom_too_large_for_wire"` returns a bounded source pointer. `atom_not_found` means the ID is stale or invalid.';
 
 export interface GetAtomParams {
   id: string;
@@ -84,7 +61,7 @@ const NOT_FOUND_WARNING = (id: string): string =>
   'atom IDs are storage row IDs and cannot be guessed.';
 
 const TOO_LARGE_WARNING =
-  'Atom JSON exceeds 25_000-byte MCP envelope ceiling ' +
+  `Atom JSON exceeds ${RESULT_BYTE_CEILING}-byte MCP envelope ceiling ` +
   'even with metadata projection; cannot transmit over MCP. ' +
   'Read source path directly to recover full content.';
 const SOURCE_CAP_WARNING =
@@ -142,7 +119,7 @@ export async function getAtom(storage: Storage, params: GetAtomParams): Promise<
   };
   const envBytes = jsonByteLength(envelope);
 
-  if (envBytes > GET_ATOM_RESPONSE_BYTE_CEILING) {
+  if (envBytes > RESULT_BYTE_CEILING) {
     // Content (alone) is too large to fit even with projected metadata.
     // Surface the source path so the consumer knows where to read the
     // JSONL/SQLite fallback. atom_size_bytes carries the would-be size

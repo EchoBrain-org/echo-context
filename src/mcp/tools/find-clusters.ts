@@ -39,6 +39,7 @@ import {
 } from '../internal/discovery-groups.js';
 import { findGroupedClusters } from '../internal/grouped-find-clusters.js';
 import { jsonByteLength } from '../wire-shape/bytes.js';
+import { RESULT_BYTE_CEILING } from '../wire-shape/caps.js';
 import { compactCluster, type ViewMode } from '../wire-shape/compact.js';
 // Item 038 / AC3: find_clusters calls the canonical cluster engine directly
 // (skeleton wire-shape constants still come from the deprecated tool shim
@@ -49,11 +50,6 @@ import { strictInputSchema } from '../util/strict-input.js';
 import { SKELETON_CLUSTER_OPEN_LOOP_HINTS_CAP } from './recent-work-context.js';
 
 const SCHEMA_VERSION = 1;
-
-// Hard interactive ceiling for `JSON.stringify(result)`. Same 25k convention
-// used by search/tail/recent-work-context tests. find_clusters is the cheap
-// discovery counterpart — staying well under the ceiling is the whole point.
-export const FIND_CLUSTERS_RESPONSE_BYTE_CEILING = 25_000;
 
 // Per-cluster atom_ids[] is the load-bearing input to `get_atoms`. If a
 // single cluster's atom_ids[] is large enough to dominate the response
@@ -68,7 +64,7 @@ export const PER_CLUSTER_ATOM_IDS_HARD_CAP = 200;
 export const FIND_CLUSTERS_DESCRIPTION =
   'Discover recent work threads across captured sources without fetching atom bodies. Use `since`/`until` for the lookback. `window_hours` explicitly overrides the fixed 4-hour maximum gap used to join atoms; it is not the lookback. With no time bounds, an unhelpful 4-hour result may auto-expand once to 24 hours and emits `[AUTO_EXPAND]`.\n\n' +
   'Omit `group_by` for the unchanged ranked-cluster response. Use `group_by="project"` for canonical project routes or `group_by="thread"` for provider-scoped root threads. Grouped mode returns unique-turn versus raw-observation counts, a few directly hydratable representative IDs, and opaque cursors. `cursor` is the only continuation input: to continue group headers, pass the top-level `next_cursor` value in the `cursor` parameter, by itself. For complete membership, hydrate the representatives first, then pass that group’s `membership_cursor` value in the `cursor` parameter, by itself; member pages continue by passing each new top-level `next_cursor` value in `cursor`, without repeating IDs.\n\n' +
-  '`view="rich"` is the legacy default; `compact` keeps ranking, IDs, source counts, time range, and trust signals while dropping low-value detail. Group headers have one fixed lean shape. `format="skeleton"` is compatibility-only and can be omitted. The 25,000-byte result budget never silently drops a grouped header or member ID: shortened pages always carry a cursor. In legacy mode, inspect `atom_ids_truncated`, `atom_ids_total`, `result_caps`, and coded warnings before claiming full coverage.';
+  '`view="rich"` is the legacy default; `compact` keeps ranking, IDs, source counts, time range, and trust signals while dropping low-value detail. Group headers have one fixed lean shape. `format="skeleton"` is compatibility-only and can be omitted. A full page never silently drops a grouped header or member ID: shortened pages always carry a cursor. In legacy mode, inspect `atom_ids_truncated`, `atom_ids_total`, `result_caps`, and coded warnings before claiming full coverage.';
 
 const formatSchema = z.enum(['skeleton']);
 const viewSchema = z.enum(['compact', 'rich']);
@@ -253,7 +249,7 @@ export async function findClusters(
       storage,
       params,
       now,
-      FIND_CLUSTERS_RESPONSE_BYTE_CEILING,
+      RESULT_BYTE_CEILING,
     );
   }
   if (params.page_size !== undefined || params.representative_limit !== undefined) {
@@ -304,10 +300,10 @@ export async function findClusters(
   // serialized envelope fits under the ceiling. Reserve headroom for the
   // cap-fired warning so adding it post-trim doesn't push the envelope
   // back over the ceiling. (Codex+Cursor post-build review 2026-05-10:
-  // FIND_CLUSTERS_RESPONSE_BYTE_CEILING was previously declared but
+  // RESULT_BYTE_CEILING was previously declared but
   // never enforced.)
   const CAP_WARNING_RESERVE_BYTES = 1_024;
-  const sizeBudget = FIND_CLUSTERS_RESPONSE_BYTE_CEILING - CAP_WARNING_RESERVE_BYTES;
+  const sizeBudget = RESULT_BYTE_CEILING - CAP_WARNING_RESERVE_BYTES;
   let clusters = projectedClusters;
   let responseCapFired = false;
   let idBudgetFired = false;
@@ -376,7 +372,7 @@ export async function findClusters(
   }
   if (responseCapFired) {
     extraWarnings.push(
-      `[FIND_CLUSTERS_RESPONSE_CAP] response retained ${clusters.length} of ${rwc.clusters.length} clusters under the ${FIND_CLUSTERS_RESPONSE_BYTE_CEILING}-byte ceiling; narrow since/until for full coverage`,
+      `[FIND_CLUSTERS_RESPONSE_CAP] response retained ${clusters.length} of ${rwc.clusters.length} clusters under the ${RESULT_BYTE_CEILING}-byte ceiling; narrow since/until for full coverage`,
     );
   }
 

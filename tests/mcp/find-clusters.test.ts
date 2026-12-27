@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { RESULT_BYTE_CEILING } from '../../src/mcp/wire-shape/caps.js';
 import {
   findClusters,
-  FIND_CLUSTERS_RESPONSE_BYTE_CEILING,
 } from '../../src/mcp/tools/find-clusters.js';
 import { MemoryStorage } from '../../src/storage/memory.js';
 import { normalizeEvent } from '../../src/context-adapters/normalization.js';
@@ -168,7 +168,7 @@ describe('find_clusters', () => {
       until: '2026-05-10T00:00:00.000Z',
     });
 
-    // The hard envelope ceiling for find_clusters is 25k; the cost target
+    // The cost target
     // for typical 24h lookback is < 10k.
     const envelopeBytes = JSON.stringify(r).length;
     expect(envelopeBytes).toBeLessThan(10_000);
@@ -420,26 +420,18 @@ describe('find_clusters', () => {
     expect(cluster.open_loop_hints_omitted).toBeGreaterThan(0);
   });
 
-  it('REGRESSION (post-build review): response-level envelope ceiling actually enforced — trailing clusters trimmed when total exceeds 25k', async () => {
-    // Cursor + Codex flagged: FIND_CLUSTERS_RESPONSE_BYTE_CEILING was
-    // declared but never applied. Build many clusters with high
-    // open-loop-hint density (each "?" turn contributes a hint) so the
-    // un-trimmed envelope exceeds 25k. (Pure atom_ids inflation can't
-    // cross 25k under MAX_LIMIT=500 + per-cluster-cap=200 — but
-    // realistic question-heavy sessions across many files do.)
+  it('REGRESSION (post-build review): response-level envelope ceiling actually enforced — membership trimmed before cluster headers when the total exceeds the ceiling', async () => {
+    // Many small question-heavy clusters: each carries its header, its IDs
+    // and up to the hint cap, so the un-trimmed envelope exceeds the ceiling
+    // inside the 500-atom work budget.
     const store = new MemoryStorage();
-    const CLUSTERS = 10;
-    const ATOMS_PER_CLUSTER = 60;
+    const CLUSTERS = 33;
+    const ATOMS_PER_CLUSTER = 15;
     for (let cluster = 0; cluster < CLUSTERS; cluster++) {
       const file = `${PROJECT_ECHO}/src/qheavy_${cluster}.ts`;
-      const hour = 10 + cluster;
+      const start = Date.parse('2026-05-09T00:00:00.000Z') + cluster * 40 * 60_000;
       for (let i = 0; i < ATOMS_PER_CLUSTER; i++) {
-        const totalSeconds = i * 14;
-        const minute = Math.floor(totalSeconds / 60);
-        const second = totalSeconds % 60;
-        const ts = `2026-05-09T${hour.toString().padStart(2, '0')}:${minute
-          .toString()
-          .padStart(2, '0')}:${second.toString().padStart(2, '0')}.000Z`;
+        const ts = new Date(start + i * 14_000).toISOString();
         const t = claudeCodeTurn(cluster * 1000 + i, file, ts);
         // Question-ending content → triggers open_loop_hints, which
         // (unlike atom_ids) can grow per cluster up to the hint cap.
@@ -454,13 +446,11 @@ describe('find_clusters', () => {
     });
 
     // Hard ceiling actually enforced.
-    const envelopeBytes = JSON.stringify(r).length;
-    expect(envelopeBytes).toBeLessThanOrEqual(FIND_CLUSTERS_RESPONSE_BYTE_CEILING);
-    // Preserve the cluster headers and shrink membership before dropping a
-    // sibling. (The upstream 500-atom work budget may already omit one.)
+    expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+    // Membership shrinks before a sibling cluster is dropped.
     expect(r.clusters.length).toBe(r.result_caps.clusters_returned);
     expect(r.clusters.length).toBeGreaterThanOrEqual(CLUSTERS - 1);
-    expect(r.clusters.every((cluster) => cluster.atom_ids.length <= 50)).toBe(true);
+    expect(r.clusters.every((cluster) => cluster.atom_ids.length < ATOMS_PER_CLUSTER)).toBe(true);
     // The signal is surfaced at result_caps.truncated.
     expect(r.result_caps.truncated).toBe(true);
     // Warning surfaced so the consumer knows what happened.
@@ -494,7 +484,7 @@ describe('find_clusters', () => {
     const rich = await findClusters(store, params);
     const compact = await findClusters(store, { ...params, view: 'compact' });
 
-    expect(JSON.stringify(compact).length).toBeLessThanOrEqual(FIND_CLUSTERS_RESPONSE_BYTE_CEILING);
+    expect(JSON.stringify(compact).length).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
     expect(compact.clusters.length).toBeGreaterThanOrEqual(rich.clusters.length);
   });
 

@@ -1,8 +1,8 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { RESULT_BYTE_CEILING, WIRE_SHAPE_CAPS } from '../../../src/mcp/wire-shape/caps.js';
 import {
-  SEARCH_RESPONSE_BYTE_CEILING,
   SEARCH_SCAN_PAGE_ROWS,
   searchMemories,
   type SearchResult,
@@ -310,7 +310,9 @@ describe('searchMemories Bug A — per-match content envelope cap', () => {
     const m = r.matches[0]!;
     // Net match content is bounded by the cap + a small marker overhead, NOT
     // the original 100KB. Cap is the load-bearing invariant; assert it here.
-    expect(m.content.length).toBeLessThanOrEqual(2500);
+    expect(Buffer.byteLength(JSON.stringify(m.content), 'utf8')).toBeLessThanOrEqual(
+      WIRE_SHAPE_CAPS.match_content,
+    );
     // Both ends present — caller can identify the original by sentinel
     // strings without reading the middle.
     expect(m.content.startsWith('HEAD_SENTINEL_')).toBe(true);
@@ -326,11 +328,12 @@ describe('searchMemories Bug A — per-match content envelope cap', () => {
     expect(m.truncations).toContain('content');
   });
 
-  it('total response envelope stays under the consumer 25k budget on a 10× ~100KB-match fixture (the 15:54 PDT failure mode)', async () => {
+  it('every page stays under the result ceiling on a 10× ~100KB-match fixture, and the cursor reaches all ten (the 15:54 PDT failure mode)', async () => {
     const store = new MemoryStorage();
     // Reproduce the 15:54 PDT shape exactly: many large matches under the
     // codex prefix, all matching a substring query. Pre-fix: 3 matches blew
-    // 318k chars. Post-fix: even 10 matches must stay under 25k.
+    // 318k chars. Each turn is too large for a page by itself, so each is
+    // clipped and the pages continue through the cursor.
     for (let i = 0; i < 10; i++) {
       await store.append({
         source: `fs:codex-${i}.jsonl`,
@@ -339,15 +342,25 @@ describe('searchMemories Bug A — per-match content envelope cap', () => {
       });
     }
 
-    const r = await searchMemories(store, { query: 'JSON-RPC', limit: 10 });
-
-    expect(r.total_returned).toBe(10);
-    const envelopeBytes = JSON.stringify(r).length;
-    // Hard envelope ceiling — the load-bearing acceptance check.
-    expect(envelopeBytes).toBeLessThan(25_000);
-    // Every match contributes a bytes_elided field, since each original
-    // content was ~100KB.
-    expect(r.matches.every((m) => typeof m.bytes_elided === 'number')).toBe(true);
+    const sources: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const r = await searchMemories(store, {
+        query: 'JSON-RPC',
+        limit: 10,
+        ...(cursor !== undefined ? { cursor } : {}),
+      });
+      // Hard envelope ceiling — the load-bearing acceptance check.
+      expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+      expect(r.total_returned).toBeGreaterThan(0);
+      // Every match contributes a bytes_elided field, since each original
+      // content was ~100KB.
+      expect(r.matches.every((m) => typeof m.bytes_elided === 'number')).toBe(true);
+      sources.push(...r.matches.map((m) => m.source));
+      cursor = r.next_cursor ?? undefined;
+    } while (cursor !== undefined);
+    expect(sources).toHaveLength(10);
+    expect(new Set(sources).size).toBe(10);
   });
 
   it('V1.5.6 — total envelope stays under 25k on a 10× ~100KB-METADATA-tool_calls fixture (the 16:14 PDT failure mode)', async () => {
@@ -428,7 +441,7 @@ describe('searchMemories — whole-response UTF-8 budget', () => {
       true,
     );
     expect(Buffer.byteLength(JSON.stringify(result), 'utf8')).toBeLessThanOrEqual(
-      SEARCH_RESPONSE_BYTE_CEILING,
+      RESULT_BYTE_CEILING,
     );
   });
 
@@ -453,7 +466,7 @@ describe('searchMemories — whole-response UTF-8 budget', () => {
     for (let page = 0; page < 30; page += 1) {
       const result = await searchMemories(store, { limit: 50, ...(cursor ? { cursor } : {}) });
       expect(Buffer.byteLength(JSON.stringify(result), 'utf8')).toBeLessThanOrEqual(
-        SEARCH_RESPONSE_BYTE_CEILING,
+        RESULT_BYTE_CEILING,
       );
       observed.push(...result.matches.map((match) => match.id));
       sawResponseCap ||= result.warnings.some((warning) =>
@@ -485,7 +498,7 @@ describe('searchMemories — whole-response UTF-8 budget', () => {
       true,
     );
     expect(Buffer.byteLength(JSON.stringify(first), 'utf8')).toBeLessThanOrEqual(
-      SEARCH_RESPONSE_BYTE_CEILING,
+      RESULT_BYTE_CEILING,
     );
     expect(first.next_cursor).toBeNull();
   });
