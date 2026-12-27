@@ -164,7 +164,7 @@ describe('find_clusters grouped routing contract', () => {
       view: 'compact',
     });
     expect(hydrated.atoms.map((atom) => atom.id)).toEqual(representativeIds);
-    expect(hydrated.atoms_dropped).toBe(0);
+    expect(hydrated.atoms_deferred).toBe(0);
   });
 
   it('groups root and child activity together without crossing provider boundaries', async () => {

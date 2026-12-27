@@ -88,9 +88,8 @@ fail closed if delayed capture changes the bounded result set.
 
 `get_atoms` returns whole turns, capped at 50 requested IDs and 80,000 response bytes. When
 that byte budget defers existing atoms, repeat the same IDs and projection
-options with `next_cursor`. `atoms_missing` is terminal absence;
-`atoms_deferred` is recoverable work, and their sum is the compatibility
-`atoms_dropped` count for that page.
+options with `next_cursor`. `atoms_missing_ids` do not exist; `atoms_deferred`
+existing atoms wait behind `next_cursor`.
 
 ## Agent instruction ownership
 

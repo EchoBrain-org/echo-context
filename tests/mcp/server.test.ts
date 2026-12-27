@@ -218,7 +218,7 @@ describe('startMcpServer', () => {
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent).toBeDefined();
     expect(result.structuredContent?.['atoms']).toBeDefined();
-    expect(result.structuredContent?.['atoms_dropped']).toBe(0);
+    expect(result.structuredContent?.['atoms_missing_ids']).toEqual([]);
     expect(result.structuredContent?.['atoms_missing']).toBe(0);
     expect(result.structuredContent?.['atoms_deferred']).toBe(0);
     expect(result.structuredContent?.['next_cursor']).toBeNull();

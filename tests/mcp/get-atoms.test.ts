@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getAtoms, GET_ATOMS_MAX_IDS } from '../../src/mcp/tools/get-atoms.js';
+import { getAtoms, getAtomsPage, GET_ATOMS_MAX_IDS } from '../../src/mcp/tools/get-atoms.js';
 import { RESULT_BYTE_CEILING } from '../../src/mcp/wire-shape/caps.js';
 import { MemoryStorage } from '../../src/storage/memory.js';
 import type { CaptureEvent } from '../../src/storage/interface.js';
@@ -29,20 +29,19 @@ describe('get_atoms', () => {
 
     const r = await getAtoms(store, { atom_ids: [id3, id1, id2] });
     expect(r.atoms.map((a) => a.id)).toEqual([id3, id1, id2]);
-    expect(r.atoms_dropped).toBe(0);
-    expect(r.atoms_dropped_ids).toEqual([]);
-    expect(r.atoms_dropped_ids_omitted).toBeUndefined();
+    expect(r.atoms_missing_ids).toEqual([]);
+    expect(r.atoms_deferred).toBe(0);
   });
 
-  it('missing IDs are reported in atoms_dropped_ids (in requested order)', async () => {
+  it('missing IDs are reported in atoms_missing_ids (in requested order)', async () => {
     const store = new MemoryStorage();
     const id1 = await store.append(evShape(1));
     const fakeId = '00000000-0000-0000-0000-000000000000';
 
     const r = await getAtoms(store, { atom_ids: [fakeId, id1] });
     expect(r.atoms.map((a) => a.id)).toEqual([id1]);
-    expect(r.atoms_dropped).toBe(1);
-    expect(r.atoms_dropped_ids).toEqual([fakeId]);
+    expect(r.atoms_missing).toBe(1);
+    expect(r.atoms_missing_ids).toEqual([fakeId]);
   });
 
   it('truncations is always present (empty when nothing clipped)', async () => {
@@ -222,14 +221,13 @@ describe('get_atoms', () => {
       ids.push(id);
     }
 
-    const r = await getAtoms(store, { atom_ids: ids });
+    const { result: r, unreturned_ids: droppedIds } = await getAtomsPage(store, { atom_ids: ids });
 
     expect(r.atoms.length).toBeGreaterThan(0);
     expect(r.atoms.length).toBeLessThan(50);
-    expect(r.atoms_dropped).toBe(50 - r.atoms.length);
-    // Dropped IDs are the contiguous tail of the requested order — NOT
+    expect(r.atoms_deferred).toBe(50 - r.atoms.length);
+    // Unreturned IDs are the contiguous tail of the requested order — NOT
     // a hole in the middle.
-    const droppedIds = r.atoms_dropped_ids;
     const expectedTail = ids.slice(r.atoms.length);
     expect(droppedIds).toEqual(expectedTail);
     // Envelope respects the ceiling.
@@ -266,7 +264,6 @@ describe('get_atoms', () => {
       });
       expect(Buffer.byteLength(JSON.stringify(page), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
       expect(page.atoms_missing).toBe(0);
-      expect(page.atoms_dropped).toBe(page.atoms_deferred);
       recovered.push(...page.atoms.map((atom) => atom.id));
       cursor = page.next_cursor ?? undefined;
     } while (cursor !== undefined);
@@ -323,7 +320,7 @@ describe('get_atoms', () => {
 
     const first = await getAtoms(store, { atom_ids: requested });
     expect(first.atoms_missing).toBe(2);
-    expect(first.atoms_dropped).toBe(first.atoms_missing + first.atoms_deferred);
+    expect(first.atoms_missing_ids).toEqual([missingA, missingB]);
     expect(first.next_cursor).not.toBeNull();
 
     const tamperedPayload = JSON.parse(
@@ -347,8 +344,7 @@ describe('get_atoms', () => {
       cursor: first.next_cursor!,
     });
     expect(second.atoms_missing).toBe(0);
-    expect(second.atoms_dropped_ids).not.toContain(missingA);
-    expect(second.atoms_dropped_ids).not.toContain(missingB);
+    expect(second.atoms_missing_ids).toEqual([]);
 
     await expect(
       getAtoms(store, {
@@ -437,8 +433,8 @@ describe('get_atoms', () => {
     const rich = await getAtoms(store, { atom_ids: ids });
     const compact = await getAtoms(store, { atom_ids: ids, view: 'compact' });
 
-    expect(rich.atoms_dropped).toBeGreaterThan(0);
-    expect(compact.atoms_dropped).toBeLessThan(rich.atoms_dropped);
+    expect(rich.atoms_deferred).toBeGreaterThan(0);
+    expect(compact.atoms_deferred).toBeLessThan(rich.atoms_deferred);
     expect(JSON.stringify(compact).length).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
   });
 
@@ -458,14 +454,13 @@ describe('get_atoms', () => {
     expect(r.atoms).toHaveLength(1);
     expect(r.atoms[0]?.metadata_keys_omitted).toBeGreaterThan(0);
     expect(r.atoms[0]?.truncations).toContain('metadata');
-    expect(r.atoms_dropped).toBe(0);
+    expect(r.atoms_deferred).toBe(0);
     expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
   });
 
   it('REGRESSION (post-build review): final envelope respects the ceiling even with many missing IDs after a near-ceiling accepted prefix', async () => {
     // Cursor + Codex flagged: previously the size check used a tentative
-    // envelope with `atoms_dropped: 0, atoms_dropped_ids: []` but the
-    // final envelope returned the real dropped-IDs array. With ~36-char
+    // envelope without the missing-ID echo the final envelope carries. With ~36-char
     // UUIDs + JSON quoting/commas, a near-ceiling accepted prefix plus
     // many missing IDs could push the final envelope over the ceiling.
     const store = new MemoryStorage();
@@ -489,7 +484,7 @@ describe('get_atoms', () => {
       realIds.push(id);
     }
     // 40 missing UUIDs (each 36 chars) interleaved at the END so they all
-    // get pushed to atoms_dropped_ids in the final response.
+    // get echoed in the final response.
     const missingIds = Array.from(
       { length: 40 },
       (_, i) => `00000000-0000-0000-0000-${i.toString().padStart(12, '0')}`,
@@ -503,7 +498,7 @@ describe('get_atoms', () => {
     expect(JSON.stringify(r).length).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
   });
 
-  it('bounds the dropped-ID echo when missing IDs are expensive to JSON-escape', async () => {
+  it('stays under the ceiling when missing IDs are expensive to JSON-escape', async () => {
     const store = new MemoryStorage();
     const realId = await store.append(evShape(1, { content: 'c'.repeat(45_000) }));
     const ids = Array.from(
@@ -511,15 +506,18 @@ describe('get_atoms', () => {
       (_, i) => '\u0001'.repeat(126) + i.toString().padStart(2, '0'),
     );
 
-    const r = await getAtoms(store, { atom_ids: [realId, ...ids] });
+    const page = await getAtomsPage(store, { atom_ids: [realId, ...ids] });
+    const r = page.result;
 
-    expect(r.atoms.map((atom) => atom.id)).toEqual([realId]);
-    expect(r.atoms_dropped).toBe(ids.length);
-    expect(r.atoms_dropped_ids_omitted).toBeGreaterThan(0);
-    expect(r.atoms_dropped_ids.length + (r.atoms_dropped_ids_omitted ?? 0)).toBe(ids.length);
-    expect(r.atoms_dropped_ids).toEqual(ids.slice(0, r.atoms_dropped_ids.length));
-    expect(r.warnings).toContainEqual(expect.stringContaining('[GET_ATOMS_DROPPED_ID_CAP]'));
+    expect(r.atoms_missing_ids).toEqual(ids);
+    expect(r.atoms_missing).toBe(ids.length);
     expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+    expect(
+      Buffer.byteLength(JSON.stringify({ atoms: r.atoms, ids: page.unreturned_ids }), 'utf8'),
+    ).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+    // The real atom is still returned once the caller drops the bogus IDs.
+    const retry = await getAtoms(store, { atom_ids: [realId] });
+    expect(retry.atoms.map((atom) => atom.id)).toEqual([realId]);
   });
 
   // V1.6 (item 032) AC4 — prefer='newest_first' resume-friendly ordering.
@@ -537,7 +535,7 @@ describe('get_atoms', () => {
       });
       // evShape(i) has timestamp 10:0i:00 — so descending = ids[4..0].
       expect(r.atoms.map((a) => a.id)).toEqual([ids[4], ids[3], ids[2], ids[1], ids[0]]);
-      expect(r.atoms_dropped).toBe(0);
+      expect(r.atoms_deferred).toBe(0);
     });
 
     it('missing IDs are appended at the END of iteration order under newest_first', async () => {
@@ -553,7 +551,7 @@ describe('get_atoms', () => {
         prefer: 'newest_first',
       });
       expect(r.atoms.map((a) => a.id)).toEqual([id2, id1]);
-      expect(r.atoms_dropped_ids).toEqual([fake]);
+      expect(r.atoms_missing_ids).toEqual([fake]);
     });
 
     it('duplicate IDs in input are de-duplicated to first occurrence (NEW opt-in behavior, R2-3)', async () => {
@@ -622,14 +620,13 @@ describe('get_atoms', () => {
       const input = [...ids, missing1, missing2];
 
       // newest_first: 4 newest survive, oldest + missing drop.
-      const rNewest = await getAtoms(store, {
+      const { result: rNewest, unreturned_ids: droppedIds } = await getAtomsPage(store, {
         atom_ids: input,
         prefer: 'newest_first',
       });
       // The four atoms that survived must all have timestamp ≥ the four
       // that got dropped — that's the load-bearing resume-call guarantee.
       const survivedIds = rNewest.atoms.map((a) => a.id);
-      const droppedIds = rNewest.atoms_dropped_ids;
       // Sanity: missing IDs are in dropped (they never had a chance to
       // survive — newest_first appends them last in the iteration order).
       expect(droppedIds).toContain(missing1);
@@ -650,12 +647,14 @@ describe('get_atoms', () => {
       // as_requested (baseline): the LAST N in request order drop. Since
       // ids[] is appended in ascending timestamp order + missing at the
       // end, the dropped tail = some real-ids tail + missing IDs.
-      const rAsReq = await getAtoms(store, { atom_ids: input });
+      const { result: rAsReq, unreturned_ids: asReqDropped } = await getAtomsPage(store, {
+        atom_ids: input,
+      });
       // The accepted prefix is contiguous from input[0]. Equivalently:
       // for every atom in rAsReq.atoms, its index in input is strictly
       // less than the smallest index of any dropped ID in input.
       const acceptedIdxs = rAsReq.atoms.map((a) => input.indexOf(a.id));
-      const droppedIdxs = rAsReq.atoms_dropped_ids.map((d) => input.indexOf(d));
+      const droppedIdxs = asReqDropped.map((d) => input.indexOf(d));
       const maxAccepted = Math.max(...acceptedIdxs);
       const minDropped = Math.min(...droppedIdxs);
       expect(maxAccepted).toBeLessThan(minDropped);
@@ -691,7 +690,7 @@ describe('get_atoms', () => {
     });
   });
 
-  it('atoms_dropped_ids includes both missing AND budget-dropped IDs in requested order', async () => {
+  it('a missing ID in the middle does not disturb the returned order', async () => {
     const store = new MemoryStorage();
     const realIds: string[] = [];
     for (let i = 0; i < 5; i++) {
@@ -702,7 +701,7 @@ describe('get_atoms', () => {
       atom_ids: [realIds[0]!, fake, realIds[1]!, realIds[2]!],
     });
     expect(r.atoms.map((a) => a.id)).toEqual([realIds[0], realIds[1], realIds[2]]);
-    expect(r.atoms_dropped_ids).toEqual([fake]);
-    expect(r.atoms_dropped).toBe(1);
+    expect(r.atoms_missing_ids).toEqual([fake]);
+    expect(r.atoms_missing).toBe(1);
   });
 });

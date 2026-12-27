@@ -754,7 +754,7 @@ describe('bounded sparse-scan MCP consumers', () => {
       });
 
       expect(result.atoms.map((atom) => atom.id)).toEqual(ids);
-      expect(result.atoms_dropped).toBe(0);
+      expect(result.atoms_deferred).toBe(0);
     } finally {
       storage.close();
     }

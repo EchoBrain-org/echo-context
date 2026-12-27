@@ -39,7 +39,7 @@ export const GET_ATOMS_MAX_IDS = 50;
 
 export const GET_ATOMS_DESCRIPTION =
   'Fetch bodies for known atom IDs from `find_clusters` or `search_memories`. Send 1–50 IDs per call; chunk larger cluster lists. The default `prefer="as_requested"` preserves input order and duplicates. Use `prefer="newest_first"` for resume flows; it de-duplicates, sorts newest first, and puts missing IDs last.\n\n' +
-  '`fields` accepts only `content` and `metadata`; identity fields and `truncations` are always returned. `view="rich"` is the default; `compact` removes low-value metadata. `format="minimal"` is accepted only for compatibility and can be omitted. Turns are returned whole; when a page fills, the tool keeps a deterministic atom prefix and returns `next_cursor`. Repeat the exact same atom_ids, fields, view, and prefer with that cursor until it becomes null. `atoms_missing` is terminal absence; `atoms_deferred` is recoverable continuation work; their sum equals legacy `atoms_dropped`. `atoms_dropped_ids` remains a bounded process-order prefix. Inspect coded warnings and per-atom `truncations`.';
+  '`fields` accepts only `content` and `metadata`; identity fields and `truncations` are always returned. `view="rich"` is the default; `compact` removes low-value metadata. Turns are returned whole; when a page fills, the tool keeps a deterministic atom prefix and returns `next_cursor`. Repeat the exact same atom_ids, fields, view, and prefer with that cursor until it becomes null. `atoms_missing_ids` do not exist; `atoms_deferred` existing atoms wait behind `next_cursor`. Inspect coded warnings and per-atom `truncations`.';
 
 const preferSchema = z.enum(['as_requested', 'newest_first']);
 const viewSchema = z.enum(['compact', 'rich']);
@@ -82,19 +82,10 @@ export interface GetAtomsResult {
   schema_version: 1;
   tool: 'get_atoms';
   atoms: GetAtomsAtom[];
-  atoms_dropped: number;
-  /** Requested IDs that didn't make it into `atoms[]`, in the iteration order
-   *  used by the caller's `prefer` mode (requested order under "as_requested";
-   *  processed/newest-first order under "newest_first"). Includes both missing
-   *  IDs (not in storage) and budget-dropped IDs. */
-  atoms_dropped_ids: string[];
-  /** Number of dropped ID values excluded from `atoms_dropped_ids` solely
-   *  to keep the complete response inside its hard byte ceiling. The exact
-   *  dropped-entry count remains available in `atoms_dropped`. */
-  atoms_dropped_ids_omitted?: number;
-  /** Requested ID entries absent from storage in this page's remaining
-   * process-order suffix. Missing IDs are terminal, not cursor work. */
+  /** Requested ID entries absent from storage. Terminal, not cursor work;
+   * reported on the first page only. */
   atoms_missing: number;
+  atoms_missing_ids: string[];
   /** Existing ID entries deferred solely by the response byte budget. */
   atoms_deferred: number;
   /** Resume at the first deferred process-order entry. Null means there is no
@@ -103,46 +94,11 @@ export interface GetAtomsResult {
   warnings: string[];
 }
 
-/** Shape a result while prioritizing useful atom bodies over an arbitrarily
- *  expensive echo of caller-supplied ID strings. `atoms_dropped` remains
- *  exact; only the tail of the redundant dropped-ID value list may be
- *  omitted. JSON escaping can make a 128-character ID cost up to 768 bytes,
- *  so character-count input limits alone cannot enforce the wire ceiling. */
-function buildBoundedResult(
-  atoms: GetAtomsAtom[],
-  allDroppedIds: readonly string[],
-  warnings: readonly string[],
-  byteCeiling: number,
-  continuation: {
-    atoms_missing: number;
-    atoms_deferred: number;
-    next_cursor: string | null;
-  },
-): GetAtomsResult {
-  const result: GetAtomsResult = {
-    schema_version: SCHEMA_VERSION,
-    tool: 'get_atoms',
-    atoms: [...atoms],
-    atoms_dropped: allDroppedIds.length,
-    atoms_dropped_ids: [...allDroppedIds],
-    atoms_missing: continuation.atoms_missing,
-    atoms_deferred: continuation.atoms_deferred,
-    next_cursor: continuation.next_cursor,
-    warnings: [...warnings],
-  };
-
-  if (jsonByteLength(result) <= byteCeiling) return result;
-  if (result.atoms_dropped_ids.length === 0) return result;
-
-  result.warnings.push(
-    '[GET_ATOMS_DROPPED_ID_CAP] atoms_dropped_ids is a bounded process-order prefix; atoms_dropped and atoms_dropped_ids_omitted retain exact omission counts',
-  );
-  result.atoms_dropped_ids_omitted = 0;
-  while (result.atoms_dropped_ids.length > 0 && jsonByteLength(result) > byteCeiling) {
-    result.atoms_dropped_ids.pop();
-    result.atoms_dropped_ids_omitted += 1;
-  }
-  return result;
+/** `getAtoms` plus the process-order IDs it did not return (missing and
+ *  deferred). Only the frozen service-v1 projection reads that list. */
+export interface GetAtomsPage {
+  result: GetAtomsResult;
+  unreturned_ids: string[];
 }
 
 const ALWAYS_KEEP_FIELDS = new Set(['id', 'source', 'timestamp', 'truncations']);
@@ -238,8 +194,7 @@ function applyCompactFields(atom: CompactAtom, fields: Set<string> | undefined):
 
 /** Build the iteration order for the prefix-drop loop, given the caller's
  *  `prefer` choice. The list returned here is the order atoms are processed
- *  AND the order their IDs land in `atoms_dropped_ids` when the budget runs
- *  out. Item 032 (`prefer="newest_first"`):
+ *  AND the order of unreturned IDs when the budget runs out. Item 032 (`prefer="newest_first"`):
  *    - duplicate IDs in input are de-duplicated to first occurrence BEFORE
  *      sorting (NEW behavior — opt-in; preserves the existing duplicates-
  *      returned-as-repeated-entries contract under `as_requested`),
@@ -317,6 +272,10 @@ async function getByIdsByteAdaptive(
 }
 
 export async function getAtoms(storage: Storage, params: GetAtomsParams): Promise<GetAtomsResult> {
+  return (await getAtomsPage(storage, params)).result;
+}
+
+export async function getAtomsPage(storage: Storage, params: GetAtomsParams): Promise<GetAtomsPage> {
   const { atom_ids, fields, prefer: preferIn } = params;
   // Schema-side validation runs at registerTool boundary; defense-in-depth
   // here for in-process callers (tests, future programmatic callers).
@@ -381,101 +340,65 @@ export async function getAtoms(storage: Storage, params: GetAtomsParams): Promis
   }
 
   const atoms: GetAtomsAtom[] = [];
-  const atomsDroppedIds: string[] = [];
   const warnings: string[] = [];
-  let firstAtomOversize = false;
-  let responseCapFired = false;
-  let responseCapIndex: number | undefined;
   // Page 1 reports every missing entry in the request exactly once, including
   // missing values positioned after the first byte-budget boundary. Cursors
   // resume only recoverable existing entries; otherwise the same terminal
   // absence would be counted again on every page.
-  const missingCount = continuationCall
-    ? 0
-    : processOrder
-        .slice(startIndex)
-        .reduce((count, id) => count + (fetchedById.has(id) ? 0 : 1), 0);
+  const missingIds = continuationCall
+    ? []
+    : processOrder.filter((id) => !fetchedById.has(id));
+  // Process-order IDs not returned if the page stops before index `stop`:
+  // missing entries ahead of it (first page only) and everything from it on.
+  const unreturnedFrom = (stop: number): string[] => [
+    ...missingIds.slice(0, missingIds.length - missingAfter(stop)),
+    ...processOrder.slice(stop).filter((id) => !continuationCall || fetchedById.has(id)),
+  ];
+  const missingAfter = (stop: number): number =>
+    continuationCall ? 0 : processOrder.slice(stop).filter((id) => !fetchedById.has(id)).length;
+  const build = (nextCursor: string | null, deferred: number): GetAtomsResult => ({
+    schema_version: SCHEMA_VERSION,
+    tool: 'get_atoms',
+    atoms,
+    atoms_missing: missingIds.length,
+    atoms_missing_ids: missingIds,
+    atoms_deferred: deferred,
+    next_cursor: nextCursor,
+    warnings,
+  });
 
-  // Build the response in PROCESS ORDER (which equals REQUESTED ORDER under
-  // `as_requested`, and equals [newest…oldest, then missing] under
-  // `newest_first`). Track the running envelope size by building a
-  // tentative object and checking JSON.stringify length — accurate but
-  // expensive. Keep tentative atoms in a list, recompute the envelope
-  // size after each addition, and drop+halt if the next atom would push
-  // us over the ceiling. Matches spec §2 step 3-5.
+  // Keep a deterministic PROCESS-ORDER prefix of existing atoms. Each
+  // candidate is sized against the worst case if the page stopped right
+  // after it: every ID not yet returned is echoed (the service-v1 shape) and
+  // 512 bytes are reserved for the cursor and warnings. Both the MCP result
+  // and the service projection therefore stay under the ceiling.
+  let capIndex: number | undefined;
   for (let i = startIndex; i < processOrder.length; i++) {
-    const id = processOrder[i]!;
-    const ev = fetchedById.get(id);
-    if (ev === undefined) {
-      if (!continuationCall) atomsDroppedIds.push(id);
-      continue;
-    }
-
-    const { atom } = projectAtom(ev, fieldsSet, view);
-
-    // Tentatively add; check envelope.
-    atoms.push(atom);
-    // Build a tentative result envelope to size-check. The envelope is
-    // sized as the WORST-CASE final shape if we stop after this atom:
-    // current `atomsDroppedIds` (real prior misses) PLUS every remaining
-    // ID in the process order (which would be drained on rollback per
-    // spec §2 step 4). This guarantees the actual final envelope — whether
-    // we keep going or roll back next iter — fits under the ceiling.
-    // Without the worst-case dropped list, an accepted near-ceiling prefix
-    // plus many missing or remaining UUIDs (~36 chars each + JSON
-    // quoting) can exceed the ceiling post-check (Cursor + Codex post-build
-    // review, 2026-05-10).
-    const remainingIds = processOrder
-      .slice(i + 1)
-      .filter((candidate) => !continuationCall || fetchedById.has(candidate));
-    const worstCaseDroppedIds = atomsDroppedIds.concat(remainingIds);
-    const tentative = buildBoundedResult(
-      atoms,
-      worstCaseDroppedIds,
-      warnings,
-      RESULT_BYTE_CEILING - 512,
-      {
-        atoms_missing: missingCount,
-        atoms_deferred: worstCaseDroppedIds.length - missingCount,
-        next_cursor: null,
-      },
-    );
-    const envBytes = jsonByteLength(tentative);
-    if (envBytes > RESULT_BYTE_CEILING - 512) {
-      // Roll back this atom AND every remaining ID per spec §2 step 4 —
-      // deterministic prefix drop in PROCESS order.
+    const ev = fetchedById.get(processOrder[i]!);
+    if (ev === undefined) continue;
+    atoms.push(projectAtom(ev, fieldsSet, view).atom);
+    const worstCase = unreturnedFrom(i + 1);
+    if (
+      jsonByteLength({ ...build(null, worstCase.length), unreturned_ids: worstCase }) >
+      RESULT_BYTE_CEILING - 512
+    ) {
       atoms.pop();
-      atomsDroppedIds.push(id);
-      for (let j = i + 1; j < processOrder.length; j++) {
-        const remainingId = processOrder[j]!;
-        if (!continuationCall || fetchedById.has(remainingId)) {
-          atomsDroppedIds.push(remainingId);
-        }
-      }
-      // Detect the "first projected atom alone would exceed the ceiling" footgun
-      // (spec §2 step 6) — surface a guidance warning.
-      if (atoms.length === 0) {
-        firstAtomOversize = true;
-      }
-      responseCapFired = true;
-      responseCapIndex = i;
+      capIndex = i;
       break;
     }
   }
 
-  const deferredCount = atomsDroppedIds.reduce(
-    (count, id) => count + (fetchedById.has(id) ? 1 : 0),
-    0,
-  );
+  const unreturnedIds = capIndex === undefined ? missingIds : unreturnedFrom(capIndex);
+  const deferredCount = unreturnedIds.filter((id) => fetchedById.has(id)).length;
+  // No cursor when even the first atom did not fit: it would loop forever.
+  const firstAtomOversize = capIndex !== undefined && atoms.length === 0;
   const nextCursor =
-    responseCapFired &&
-    !firstAtomOversize &&
-    responseCapIndex !== undefined
+    capIndex !== undefined && !firstAtomOversize
       ? encodeGetAtomsCursor({
           version: 1,
           request_digest: requestDigest,
           process_digest: processDigest,
-          next_process_index: responseCapIndex,
+          next_process_index: capIndex,
         })
       : null;
 
@@ -483,26 +406,18 @@ export async function getAtoms(storage: Storage, params: GetAtomsParams): Promis
     warnings.push(
       '[GET_ATOMS_RESPONSE_CAP] even the first projected atom exceeded the response budget; no looping cursor was emitted. Retry with fields=["content"] or fields=["metadata"], or use get_atom(id)',
     );
-  } else if (responseCapFired) {
+  } else if (capIndex !== undefined) {
     warnings.push(
       `[GET_ATOMS_RESPONSE_CAP] returned a process-order prefix; ${deferredCount} existing ID entries are deferred behind next_cursor`,
     );
   }
-  if (missingCount > 0) {
-    warnings.push(`[GET_ATOMS_MISSING_IDS] ${missingCount} requested ID entries were not found`);
+  if (missingIds.length > 0) {
+    warnings.push(
+      `[GET_ATOMS_MISSING_IDS] ${missingIds.length} requested ID entries were not found`,
+    );
   }
 
-  return buildBoundedResult(
-    atoms,
-    atomsDroppedIds,
-    warnings,
-    RESULT_BYTE_CEILING,
-    {
-      atoms_missing: missingCount,
-      atoms_deferred: deferredCount,
-      next_cursor: nextCursor,
-    },
-  );
+  return { result: build(nextCursor, deferredCount), unreturned_ids: unreturnedIds };
 }
 
 const getAtomsAtomSchema = z.object({
@@ -521,10 +436,8 @@ const getAtomsOutputSchema = {
   schema_version: z.literal(1),
   tool: z.literal('get_atoms'),
   atoms: z.array(getAtomsAtomSchema),
-  atoms_dropped: z.number().int().nonnegative(),
-  atoms_dropped_ids: z.array(z.string()),
-  atoms_dropped_ids_omitted: z.number().int().nonnegative().optional(),
   atoms_missing: z.number().int().nonnegative(),
+  atoms_missing_ids: z.array(z.string()),
   atoms_deferred: z.number().int().nonnegative(),
   next_cursor: z.string().nullable(),
   warnings: z.array(z.string()),

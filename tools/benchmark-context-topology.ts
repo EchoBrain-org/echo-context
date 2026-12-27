@@ -227,8 +227,10 @@ async function hydrateAll(
       fields: ['content'],
       view: 'compact',
     });
-    if (response.atoms_dropped !== 0) {
-      throw new Error(`get_atoms dropped ${response.atoms_dropped} benchmark IDs`);
+    if (response.atoms_missing + response.atoms_deferred !== 0) {
+      throw new Error(
+        `get_atoms left out ${response.atoms_missing + response.atoms_deferred} benchmark IDs`,
+      );
     }
     hydrated += response.atoms.length;
   }

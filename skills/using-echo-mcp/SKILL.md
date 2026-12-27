@@ -117,11 +117,9 @@ fewer atoms than `atoms_total` without losing data.
 
 ## Interpret hydration honestly
 
-- `atoms_missing`: the ID does not exist; stop retrying it.
-- `atoms_deferred`: the atom exists but did not fit; continue with
+- `atoms_missing_ids`: these IDs do not exist; stop retrying them.
+- `atoms_deferred`: existing atoms that did not fit; continue with
   `next_cursor`.
-- `atoms_dropped`: compatibility sum of missing plus deferred; do not treat the
-  whole field as terminal loss.
 - Inspect each atom's `truncations` even when no IDs are deferred.
 
 Use compact views and field projection as the primary cost controls. MCP

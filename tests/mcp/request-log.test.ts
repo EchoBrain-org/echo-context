@@ -52,7 +52,7 @@ describe('recent MCP request log', () => {
     const first = beginRecentMcpCall('search_memories', { query: 'secret query', limit: 3 }, 100);
     finishRecentMcpCall(first, 'search_memories', okResult({ matches: [], total_returned: 0, limit_applied: 3, warnings: [] }), 120);
     const second = beginRecentMcpCall('get_atoms', { atom_ids: ['atom-a', 'atom-b'], prefer: 'newest_first' }, 130);
-    finishRecentMcpCall(second, 'get_atoms', okResult({ atoms: [], atoms_dropped: 2, atoms_dropped_ids: ['atom-a', 'atom-b'], warnings: [] }), 140);
+    finishRecentMcpCall(second, 'get_atoms', okResult({ atoms: [], atoms_missing: 2, atoms_missing_ids: ['atom-a', 'atom-b'], warnings: [] }), 140);
 
     const calls = readRecentMcpCalls();
     expect(calls.map((call) => call.tool)).toEqual(['search_memories', 'get_atoms']);
@@ -115,9 +115,8 @@ describe('recent MCP request log', () => {
       'get_atoms',
       okResult({
         atoms: [],
-        atoms_dropped: 1,
-        atoms_dropped_ids: ['atom-a'],
         atoms_missing: 0,
+        atoms_missing_ids: [],
         atoms_deferred: 1,
         next_cursor: 'next-hydrate-secret-cursor',
         warnings: [],

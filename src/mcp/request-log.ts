@@ -315,10 +315,8 @@ function projectResult(tool: string, result: unknown): Record<string, unknown> {
       return {
         result_type: 'get_atoms',
         atom_count: arrayLength(structured['atoms']),
-        atoms_dropped: numberValue(structured['atoms_dropped']),
         atoms_missing: numberValue(structured['atoms_missing']),
         atoms_deferred: numberValue(structured['atoms_deferred']),
-        atom_ids_count: arrayLength(structured['atoms_dropped_ids']),
         next_cursor_present: isPresent(structured['next_cursor']),
         warnings_count: arrayLength(structured['warnings']),
         content_text_length: contentTextLength,
