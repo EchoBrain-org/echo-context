@@ -57,15 +57,11 @@ const SEGMENT_ONCE_KEYS = [
 
 /** One record whose own text is over the budget is stored as several events:
  *  text-only parts, then the segment with the rest. They share the segment's
- *  end offset, so `parts_after` tells them apart. Each is stamped a
- *  millisecond before the next, ending at the segment's own time, because
- *  storage orders by (timestamp, id) and a waiter resumes strictly after the
- *  last timestamp it was handed: parts sharing one would be read back in
- *  arbitrary order, and never handed out once the first had been. */
+ *  end offset, so `parts_after` tells them apart; nextEventTimestamp keeps
+ *  them, like any events of one file, in the order they are stored. */
 export function segmentParts<
   T extends {
     turn_index: number;
-    timestamp: string;
     user_message: string;
     assistant_message: string;
     had_tool_use: boolean;
@@ -88,7 +84,6 @@ export function segmentParts<
   const textOnly: T = { ...segment, had_tool_use: false };
   for (const key of SEGMENT_ONCE_KEYS)
     delete (textOnly as Record<string, unknown>)[key];
-  const at = Date.parse(segment.timestamp);
   return starts.map((start, index) => {
     const partsAfter = starts.length - 1 - index;
     return {
@@ -96,11 +91,26 @@ export function segmentParts<
       turn_index: segment.turn_index + index,
       [side]: text.slice(start, starts[index + 1]),
       ...(partsAfter > 0 ? { parts_after: partsAfter } : {}),
-      ...(partsAfter > 0 && !Number.isNaN(at)
-        ? { timestamp: new Date(at - partsAfter).toISOString() }
-        : {}),
     };
   });
+}
+
+/** The stored timestamps of one file's events strictly increase in the order
+ *  they are stored: an event carries the time of the last record it consumed,
+ *  raised if need be to a millisecond after the event stored before it.
+ *  Storage orders rows by (timestamp, id) and a waiter resumes strictly after
+ *  the last timestamp it was handed, so two events of one file sharing a
+ *  timestamp would read back in arbitrary order and the later-stored one
+ *  could be missed. `previous` rides in the checkpoint, so a replayed page
+ *  stamps its events as the interrupted pass did. */
+export function nextEventTimestamp(
+  timestamp: string,
+  previous: string | undefined,
+): string {
+  const floor = Date.parse(previous ?? "") + 1;
+  return Date.parse(timestamp) < floor
+    ? new Date(floor).toISOString()
+    : timestamp;
 }
 
 export function dedupStrings(values: string[]): string[] {

@@ -34,6 +34,7 @@ import {
   JSONL_QUIET_MS,
   MAX_SEGMENT_TEXT_CHARS,
   makeJsonlCheckpointSource,
+  nextEventTimestamp,
   readJsonlCheckpointSource,
   readJsonlOpenTurn,
   readJsonlRawFallback,
@@ -1810,6 +1811,8 @@ interface OffsetEntry {
   page_start?: CodexPageStart;
   raw_fallback?: JsonlRawFallback;
   open_turn?: CodexOpenTurn;
+  /** The timestamp of the last event stored from this file. */
+  last_timestamp?: string;
 }
 
 interface CodexPageStart {
@@ -2081,6 +2084,8 @@ export async function startCodexExtractor(
       turn_index: persisted?.ordinal ?? -1,
     };
     const state = persisted?.state;
+    if (typeof state?.["jsonl_last_timestamp"] === "string")
+      entry.last_timestamp = state["jsonl_last_timestamp"];
     const source = readJsonlCheckpointSource(state);
     if (source !== undefined) {
       if (source.boundary_offset !== entry.offset) {
@@ -2192,6 +2197,11 @@ export async function startCodexExtractor(
     if (entry.open_turn !== undefined) {
       state["jsonl_open_turn"] = entry.open_turn;
     }
+    // Only a stored event moves this; every other checkpoint keeps it.
+    const lastTimestamp =
+      entry.last_timestamp ?? offsetMap.get(path)?.last_timestamp;
+    if (lastTimestamp !== undefined)
+      state["jsonl_last_timestamp"] = lastTimestamp;
     await storage.upsertCaptureCheckpoint({
       extractor: CODEX_CHECKPOINT_NAMESPACE,
       resource: path,
@@ -2201,6 +2211,7 @@ export async function startCodexExtractor(
       updated_at: new Date().toISOString(),
     });
     const cached: OffsetEntry = { ...entry, source };
+    if (lastTimestamp !== undefined) cached.last_timestamp = lastTimestamp;
     if (pageStart !== undefined) cached.page_start = pageStart;
     else delete cached.page_start;
     if (inflightSource !== undefined) cached.inflight_source = inflightSource;
@@ -2410,6 +2421,7 @@ export async function startCodexExtractor(
         return;
       }
       let nextTurnIndex = cur.turn_index + 1;
+      let lastTimestamp = cur.last_timestamp;
       for (const turn of turns) {
         const turnSnapshot = readSnapshot?.rangeAt(
           readSnapshot.first_offset,
@@ -2484,9 +2496,10 @@ export async function startCodexExtractor(
           dedupeParts.push(`parts-after:${turn.parts_after}`);
           metadata["parts_after"] = turn.parts_after;
         }
+        lastTimestamp = nextEventTimestamp(turn.timestamp, lastTimestamp);
         const candidate = {
           source: `fs:${path}`,
-          timestamp: turn.timestamp,
+          timestamp: lastTimestamp,
           content: `USER: ${turn.user_message}\n\nASSISTANT: ${turn.assistant_message}`,
           metadata,
           dedupe_key: captureDedupeKey("codex", dedupeParts),
@@ -2513,6 +2526,7 @@ export async function startCodexExtractor(
         const checkpoint: OffsetEntry = {
           offset: turn.byte_offset,
           turn_index: nextTurnIndex - 1,
+          last_timestamp: lastTimestamp,
         };
         if (cur.source !== undefined) checkpoint.source = cur.source;
         // A segment of a still-open turn ends at the page's end, where the

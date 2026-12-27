@@ -33,6 +33,9 @@ import { captureStdout } from "../fixtures/stdout.js";
 /** A waiter per source, polling after every append. */
 class WaitedStorage extends MemoryStorage {
   readonly handed = new Set<string>();
+  /** Events stamped no later than the event stored before them from their file. */
+  readonly outOfOrder: string[] = [];
+  private readonly last = new Map<string, number>();
   private readonly since = new Map<string, string>();
 
   async poll(source: string): Promise<void> {
@@ -53,6 +56,10 @@ class WaitedStorage extends MemoryStorage {
     options?: Parameters<MemoryStorage["append"]>[1],
   ): Promise<EventId> {
     const id = await super.append(event, options);
+    const at = Date.parse(event.timestamp);
+    if (at <= (this.last.get(event.source) ?? 0))
+      this.outOfOrder.push(event.timestamp);
+    this.last.set(event.source, at);
     await this.poll(event.source);
     return id;
   }
@@ -65,16 +72,18 @@ interface Transcript {
   /** The file that is cut; `then` is written whole once it is complete. */
   lines: Line[];
   name?: string;
+  /** Every record carries the same timestamp instead of its own second. */
+  sameInstant?: boolean;
   then?: { name: string; lines: Line[] };
   turns: Turn[];
 }
 
 // Every record gets its own second, so no two records share a timestamp.
-function stamped(lines: Line[], from: string): Line[] {
+function stamped(lines: Line[], from: string, step = 1_000): Line[] {
   const start = Date.parse(from);
   return lines.map((line, index) => ({
     ...line,
-    timestamp: new Date(start + index * 1_000).toISOString(),
+    timestamp: new Date(start + index * step).toISOString(),
   }));
 }
 
@@ -171,6 +180,22 @@ const claudeTranscripts: Record<string, Transcript> = {
     lines: [cc.user("u1", LONG), cc.say("a1", "ok", true)],
     turns: [["u1", LONG, "ok", []]],
   },
+  "a prompt, a reply, a reply over the text budget and the next turn, all stamped at one instant":
+    {
+      sameInstant: true,
+      lines: [
+        cc.user("u1", "q1"),
+        cc.say("a1", "short"),
+        cc.say("a2", LONG),
+        cc.say("a3", "last", true),
+        cc.user("u2", "q2"),
+        cc.say("a4", "a2", true),
+      ],
+      turns: [
+        ["u1", "q1", `short${LONG}last`, []],
+        ["u2", "q2", "a2", []],
+      ],
+    },
   "a prompt typed mid-turn": {
     lines: [
       cc.user("u1", "q1"),
@@ -298,6 +323,25 @@ const codexTranscripts: Record<string, Transcript> = {
     lines: [cx.meta(), cx.user(LONG, A), cx.say("ok", A), cx.done()],
     turns: [[A, LONG, "ok", []]],
   },
+  "a prompt, a reply, a reply over the text budget and the next turn, all stamped at one instant":
+    {
+      sameInstant: true,
+      lines: [
+        cx.meta(),
+        cx.user("q1", A),
+        cx.say("short", A),
+        cx.say(LONG, A),
+        cx.say("last", A),
+        cx.done(),
+        cx.user("q2", B),
+        cx.say("a2", B),
+        cx.done(),
+      ],
+      turns: [
+        [A, "q1", `short${LONG}last`, []],
+        [B, "q2", "a2", []],
+      ],
+    },
   "a turn identified only by its turn_context, after a turn that never closed":
     {
       lines: [
@@ -454,7 +498,11 @@ describe("the segment design", () => {
     cut: number,
   ): Promise<Turn[]> {
     const run = `cut-${cut}`;
-    const first = stamped(transcript.lines, "2026-07-20T10:00:00.000Z");
+    const first = stamped(
+      transcript.lines,
+      "2026-07-20T10:00:00.000Z",
+      transcript.sameInstant === true ? 0 : 1_000,
+    );
     const firstId = (first[0]!["payload"] as Line | undefined)?.["id"];
     const path = provider.file(
       run,
@@ -489,6 +537,8 @@ describe("the segment design", () => {
     }
     await pass();
 
+    // A file's events are stamped in the order they are stored.
+    expect(storage.outOfOrder).toEqual([]);
     const events = await storage.query({ order: "asc", limit: 1_000 });
     // (d) the waiters were handed every event a waiter is ever handed: a
     // fork's copy of a turn already known wakes nobody.

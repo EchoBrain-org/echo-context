@@ -31,6 +31,7 @@ import {
   JSONL_QUIET_MS,
   MAX_SEGMENT_TEXT_CHARS,
   makeJsonlCheckpointSource,
+  nextEventTimestamp,
   readJsonlTail,
   readJsonlCheckpointSource,
   readJsonlOpenTurn,
@@ -903,6 +904,8 @@ interface ClaudeCodeOffsetEntry {
   page_start?: ClaudeCodePageStart;
   raw_fallback?: JsonlRawFallback;
   open_turn?: ClaudeCodeOpenTurn;
+  /** The timestamp of the last event stored from this file. */
+  last_timestamp?: string;
 }
 
 interface ClaudeCodePageStart {
@@ -997,6 +1000,8 @@ export async function startClaudeCodeExtractor(
       turn_index: persisted?.ordinal ?? -1,
       source: readJsonlCheckpointSource(persisted?.state),
     };
+    const lastTimestamp = persisted?.state["jsonl_last_timestamp"];
+    if (typeof lastTimestamp === "string") entry.last_timestamp = lastTimestamp;
     if (
       entry.source !== undefined &&
       entry.source.boundary_offset !== entry.offset
@@ -1086,6 +1091,9 @@ export async function startClaudeCodeExtractor(
             inflightInspection,
             entry.source?.generation ?? 0,
           );
+    // Only a stored event moves this; every other checkpoint keeps it.
+    const lastTimestamp =
+      entry.last_timestamp ?? offsetMap.get(path)?.last_timestamp;
     await storage.upsertCaptureCheckpoint({
       extractor: CLAUDE_CODE_CHECKPOINT_NAMESPACE,
       resource: path,
@@ -1103,10 +1111,14 @@ export async function startClaudeCodeExtractor(
         ...(entry.open_turn !== undefined
           ? { jsonl_open_turn: entry.open_turn }
           : {}),
+        ...(lastTimestamp !== undefined
+          ? { jsonl_last_timestamp: lastTimestamp }
+          : {}),
       },
       updated_at: new Date().toISOString(),
     });
     const cached: ClaudeCodeOffsetEntry = { ...entry, source };
+    if (lastTimestamp !== undefined) cached.last_timestamp = lastTimestamp;
     if (pageStart !== undefined) cached.page_start = pageStart;
     else delete cached.page_start;
     if (inflightSource !== undefined) cached.inflight_source = inflightSource;
@@ -1302,6 +1314,7 @@ export async function startClaudeCodeExtractor(
         return;
       }
       let nextTurnIndex = cur.turn_index + 1;
+      let lastTimestamp = cur.last_timestamp;
       for (const turn of turns) {
         const turnSnapshot = readSnapshot?.rangeAt(
           readSnapshot.first_offset,
@@ -1386,9 +1399,10 @@ export async function startClaudeCodeExtractor(
           dedupeParts.push(`parts-after:${turn.parts_after}`);
           metadata["parts_after"] = turn.parts_after;
         }
+        lastTimestamp = nextEventTimestamp(turn.timestamp, lastTimestamp);
         const candidate = {
           source: `fs:${path}`,
-          timestamp: turn.timestamp,
+          timestamp: lastTimestamp,
           content: `USER: ${turn.user_message}\n\nASSISTANT: ${turn.assistant_message}`,
           metadata,
           dedupe_key: captureDedupeKey("claude-code", dedupeParts),
@@ -1416,6 +1430,7 @@ export async function startClaudeCodeExtractor(
           offset: turn.byte_offset,
           turn_index: nextTurnIndex - 1,
           source: cur.source,
+          last_timestamp: lastTimestamp,
           ...(turn.open !== undefined ? { open_turn: turn.open } : {}),
         };
         const turnInspection =

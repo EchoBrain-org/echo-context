@@ -23,6 +23,7 @@ import {
   MAX_JSONL_RAW_FRAGMENT_BYTES,
   MAX_JSONL_READ_BYTES,
   MAX_SEGMENT_TEXT_CHARS,
+  nextEventTimestamp,
   readJsonlTail,
   segmentParts,
   visitJsonlRawFragments,
@@ -601,6 +602,26 @@ describe("wireJsonlExtractor bounded startup", () => {
   });
 });
 
+describe("nextEventTimestamp", () => {
+  it("keeps a record's time when it is after the event stored before it", () => {
+    expect(nextEventTimestamp("2026-05-01T10:00:02Z", undefined)).toBe(
+      "2026-05-01T10:00:02Z",
+    );
+    expect(
+      nextEventTimestamp("2026-05-01T10:00:02Z", "2026-05-01T10:00:01.999Z"),
+    ).toBe("2026-05-01T10:00:02Z");
+  });
+
+  it("raises a time at or before the previous event's to a millisecond after it, across offsets", () => {
+    expect(
+      nextEventTimestamp("2026-05-01T10:00:02Z", "2026-05-01T10:00:02.000Z"),
+    ).toBe("2026-05-01T10:00:02.001Z");
+    expect(
+      nextEventTimestamp("2026-05-01T19:00:00+09:00", "2026-05-01T10:00:02.005Z"),
+    ).toBe("2026-05-01T10:00:02.006Z");
+  });
+});
+
 describe("segmentParts", () => {
   const segment = (user_message: string, assistant_message: string) => ({
     turn_index: 3,
@@ -637,14 +658,11 @@ describe("segmentParts", () => {
         MAX_SEGMENT_TEXT_CHARS,
         10,
       ]);
-      // Told apart at one end offset, and stamped in order ending at the
-      // segment's own time: storage and waiters go by the timestamp.
-      expect(
-        parts.map((part) => [part.turn_index, part.parts_after, part.timestamp]),
-      ).toEqual([
-        [3, 2, "2026-05-01T10:00:01.998Z"],
-        [4, 1, "2026-05-01T10:00:01.999Z"],
-        [5, undefined, "2026-05-01T10:00:02Z"],
+      // Told apart at one end offset.
+      expect(parts.map((part) => [part.turn_index, part.parts_after])).toEqual([
+        [3, 2],
+        [4, 1],
+        [5, undefined],
       ]);
       // What the segment says once stays with its last event.
       for (const part of parts.slice(0, -1)) {
