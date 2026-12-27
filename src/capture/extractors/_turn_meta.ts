@@ -66,6 +66,20 @@ export function truncateThinking(s: string): { value: string; truncated: boolean
 
 export const MAX_TOOL_CALLS_PER_TURN = 50;
 
+// A tool's name, a call id and a file path are short in every real session.
+// Bounded here, with the limits above, they keep a segment's whole metadata
+// under what storage has left once the text budget is spent.
+const NAME_LIMIT = 200;
+const FILE_PATH_LIMIT = 1_024;
+export const MAX_FILES_PER_TURN = 100;
+
+/** The distinct files a segment references, within the bounds above. */
+export function boundFiles(files: string[]): string[] {
+  return [...new Set(files)]
+    .filter((file) => file.length <= FILE_PATH_LIMIT)
+    .slice(0, MAX_FILES_PER_TURN);
+}
+
 /** Tool-input keys whose values are file paths. Used to surface
  *  metadata.files_referenced from CC's tool_use.input and to drive
  *  cross-source file-touch matching in src/reasoning/causal.ts. */
@@ -87,8 +101,9 @@ export function buildToolCall(opts: {
   outputRaw?: string;
   is_error?: boolean;
 }): ToolCall {
-  const tc: ToolCall = { name: opts.name };
-  if (opts.call_id !== undefined) tc.call_id = opts.call_id;
+  const tc: ToolCall = { name: truncate(opts.name, NAME_LIMIT).value };
+  if (opts.call_id !== undefined)
+    tc.call_id = truncate(opts.call_id, NAME_LIMIT).value;
   if (opts.argsRaw !== undefined) {
     const t = truncateArgs(opts.argsRaw);
     tc.args = t.value;

@@ -30,7 +30,9 @@ import {
   type ExtractorHandle,
 } from "../../../src/capture/extractors/_shared.js";
 import {
+  boundFiles,
   buildToolCall,
+  MAX_FILES_PER_TURN,
   MAX_TOOL_CALLS_PER_TURN,
   truncateThinking,
 } from "../../../src/capture/extractors/_turn_meta.js";
@@ -667,20 +669,32 @@ describe("segmentParts", () => {
     ]);
   });
 
-  it("keeps the largest part, with the largest metadata the per-turn caps allow, inside storage's event budget", () => {
+  it("keeps the largest event the caps allow well inside storage's event budget", () => {
     // Three UTF-8 bytes a unit is the most text can cost; a control
     // character is the most a capped metadata character can cost in JSON.
+    const worst = "\u0001".repeat(10_000);
     const content = `USER: \n\nASSISTANT: ${"\u4e2d".repeat(MAX_SEGMENT_TEXT_CHARS)}`;
     const call = buildToolCall({
-      name: "shell",
-      call_id: "call",
-      argsRaw: "\u0001".repeat(10_000),
-      outputRaw: "\u0001".repeat(10_000),
+      name: worst,
+      call_id: worst,
+      argsRaw: worst,
+      outputRaw: worst,
     });
+    const files = boundFiles(
+      Array.from({ length: 1_000 }, (_, index) =>
+        `${index}`.padEnd(1_024, "\u0001"),
+      ),
+    );
+    expect(files).toHaveLength(MAX_FILES_PER_TURN);
+    // A path longer than any real one is not a file reference.
+    expect(boundFiles(["/a", "/a", worst, "/b"])).toEqual(["/a", "/b"]);
     const metadataJson = JSON.stringify({
       tool_calls: Array.from({ length: MAX_TOOL_CALLS_PER_TURN }, () => call),
-      thinking: truncateThinking("\u0001".repeat(10_000)).value,
+      thinking: truncateThinking(worst).value,
+      files_referenced: files,
     });
+    // The half megabyte left over is for the single values of one record
+    // (cwd, model, branch, ids), which nothing multiplies.
     expect(
       eventStoredBytes({
         id: "",
@@ -690,6 +704,6 @@ describe("segmentParts", () => {
         metadataJson,
         embeddingBytes: 0,
       }),
-    ).toBeLessThan(STORAGE_PAYLOAD_PAGE_BYTES - 1024 * 1024);
+    ).toBeLessThan(STORAGE_PAYLOAD_PAGE_BYTES - 512 * 1024);
   });
 });

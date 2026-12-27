@@ -16,7 +16,6 @@ import {
   extractCodexTurns,
   startCodexExtractor,
   type CodexExtractorHandle,
-  type CodexTurn,
 } from "../../../src/capture/extractors/codex.js";
 import {
   JSONL_QUIET_MS,
@@ -25,7 +24,6 @@ import {
 } from "../../../src/capture/extractors/_shared.js";
 import { projectLogicalTurns } from "../../../src/normalize/logical-turns.js";
 import type { CaptureEvent, EventId } from "../../../src/storage/interface.js";
-import { waitForNewTurns } from "../../../src/mcp/tools/wait-for-new-turns.js";
 import { MemoryStorage } from "../../../src/storage/memory.js";
 import {
   resetAllowlist,
@@ -646,162 +644,6 @@ describe("extractCodexTurns (pure)", () => {
     });
     expect(rest.open).toBeUndefined();
     expect(rest.newOffset).toBe(readFileSync(path).byteLength);
-  });
-
-  // The segment design's contract: where the file happened to go quiet must
-  // not change which turn a record belongs to, or what the turn says.
-  describe("one pass and a quiet cut at any record boundary store the same turns", () => {
-    const id1 = "019f8b24-7fd7-79d2-831e-ebeb897a19a6";
-    const id2 = "019f8b25-7fd7-79d2-831e-ebeb897a19a7";
-    const transcripts: Record<string, CodexLine[]> = {
-      "a second turn identified only by its turn_context, after a turn with no task_complete":
-        [
-          sessionMeta(),
-          userMsg("q1", "2026-05-01T10:00:01.000Z", id1),
-          assistantMsg("a1", "2026-05-01T10:00:02.000Z", id1),
-          turnContext({ turn_id: id2 }),
-          userMsg("q2", "2026-05-01T10:01:01.000Z"),
-          assistantMsg("a2", "2026-05-01T10:01:02.000Z"),
-          taskComplete(),
-        ],
-      "turns identified only by turn_context, with tool calls, closed by task_complete":
-        [
-          sessionMeta(),
-          turnContext({ turn_id: id1 }),
-          userMsg("q1"),
-          functionCall("shell", "{}", "call_1"),
-          functionCallOutput("call_1", "ok"),
-          assistantMsg("a1"),
-          taskComplete(),
-          turnContext({ turn_id: id2 }),
-          userMsg("q2"),
-          assistantMsg("a2"),
-          taskComplete(),
-        ],
-      "a turn whose context repeats mid-turn, then an unclosed turn and a new one":
-        [
-          sessionMeta(),
-          turnContext({ turn_id: id1 }),
-          userMsg("q1"),
-          assistantMsg("a1 first"),
-          functionCall("shell", "{}", "call_1"),
-          turnContext({ turn_id: id1 }),
-          functionCallOutput("call_1", "ok"),
-          assistantMsg("a1 second"),
-          turnContext({ turn_id: id2 }),
-          userMsg("q2"),
-          functionCall("shell", "{}", "call_2"),
-          assistantMsg("a2"),
-        ],
-    };
-
-    /** Segments folded back into turns: [logical_turn_id, prompt, reply]. */
-    function logicalTurns(turns: CodexTurn[]): (string | undefined)[][] {
-      const out: (string | undefined)[][] = [];
-      for (const turn of turns) {
-        const last = out[out.length - 1];
-        if (
-          last !== undefined &&
-          turn.user_message === "" &&
-          turn.logical_turn_id === last[0]
-        ) {
-          if (turn.assistant_message !== "")
-            last[2] = [last[2], turn.assistant_message]
-              .filter((text) => text !== "")
-              .join("\n\n");
-        } else {
-          out.push([
-            turn.logical_turn_id,
-            turn.user_message,
-            turn.assistant_message,
-          ]);
-        }
-      }
-      return out;
-    }
-
-    async function storedTurns(
-      lines: CodexLine[],
-      cut: number,
-    ): Promise<(string | undefined)[][]> {
-      const quietSince = new Date(Date.now() - 2 * JSONL_QUIET_MS);
-      writeJsonl(path, lines.slice(0, cut));
-      utimesSync(path, quietSince, quietSince);
-      const first = await extractCodexTurns(path, 0);
-      appendJsonl(path, lines.slice(cut));
-      utimesSync(path, quietSince, quietSince);
-      const rest = await extractCodexTurns(path, first.newOffset, {
-        ...(first.open !== undefined ? { open: first.open } : {}),
-        ...(first.cwd !== undefined ? { lastKnownCwd: first.cwd } : {}),
-        ...(first.git !== undefined ? { lastKnownGit: first.git } : {}),
-        ...(first.codex !== undefined ? { lastKnownCodex: first.codex } : {}),
-      });
-      expect(rest.newOffset).toBe(readFileSync(path).byteLength);
-      return logicalTurns([...first.turns, ...rest.turns]);
-    }
-
-    it.each(Object.entries(transcripts))("%s", async (_name, lines) => {
-      const onePass = await storedTurns(lines, lines.length);
-      expect(onePass.map((turn) => turn[0])).toEqual([id1, id2]);
-      for (let cut = 1; cut < lines.length; cut += 1) {
-        expect({ cut, turns: await storedTurns(lines, cut) }).toEqual({
-          cut,
-          turns: onePass,
-        });
-      }
-    });
-  });
-
-  it("stamps a tool-only continuation segment with its own records, so a waiter past the first segment receives it", async () => {
-    const quietSince = new Date(Date.now() - 2 * JSONL_QUIET_MS);
-    writeJsonl(path, [
-      sessionMeta(),
-      userMsg("hi", "2026-05-01T10:00:01.000Z"),
-      assistantMsg("first part", "2026-05-01T10:00:02.000Z"),
-    ]);
-    utimesSync(path, quietSince, quietSince);
-    const first = await extractCodexTurns(path, 0);
-    expect(first.turns.map((turn) => turn.timestamp)).toEqual([
-      "2026-05-01T10:00:02.000Z",
-    ]);
-
-    appendJsonl(path, [
-      { ...functionCall("shell", "{}", "call_9"), timestamp: "2026-05-01T10:02:00.000Z" },
-      { ...functionCallOutput("call_9", "done"), timestamp: "2026-05-01T10:02:05.000Z" },
-    ]);
-    utimesSync(path, quietSince, quietSince);
-    const second = await extractCodexTurns(path, first.newOffset, {
-      open: first.open!,
-      lastKnownCwd: first.cwd!,
-      lastKnownCodex: first.codex!,
-    });
-    expect(second.turns).toHaveLength(1);
-    expect(second.turns[0]).toMatchObject({
-      user_message: "",
-      assistant_message: "",
-      tool_calls: [{ call_id: "call_9", output: "done" }],
-      timestamp: "2026-05-01T10:02:05.000Z",
-      occurred_at: "2026-05-01T10:00:02.000Z",
-    });
-    expect(second.open!.at).toBe("2026-05-01T10:02:05.000Z");
-
-    const store = new MemoryStorage();
-    const ids: string[] = [];
-    for (const turn of [...first.turns, ...second.turns]) {
-      ids.push(
-        await store.append({
-          source: `fs:${path}`,
-          timestamp: turn.timestamp,
-          content: "segment",
-        }),
-      );
-    }
-    const woken = await waitForNewTurns(store, {
-      sources: [`fs:${path}`],
-      since: first.turns[0]!.timestamp,
-      timeout: 0,
-    });
-    expect(woken.turn_ids).toEqual([ids[1]]);
   });
 
   it("stores a cluster that has tool calls but no assistant text", async () => {

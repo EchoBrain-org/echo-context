@@ -26,7 +26,6 @@ import {
   assertJsonlSourceSnapshotCurrent,
   classifyJsonlDiscontinuity,
   createBoundedResourceCache,
-  dedupStrings,
   inspectJsonlCheckpointProof,
   inspectJsonlSource,
   JSONL_QUIET_MS,
@@ -48,6 +47,7 @@ import {
   type JsonlSourceInspection,
 } from "./_shared.js";
 import {
+  boundFiles,
   buildToolCall,
   FILE_INPUT_KEYS,
   MAX_TOOL_CALLS_PER_TURN,
@@ -433,6 +433,8 @@ export interface ClaudeCodeOpenTurn {
   initiator: ContextInitiator;
   /** When this segment starts: the prompt, or the previous segment's end. */
   at: string;
+  /** The turn has said something, in this segment or one before it. */
+  answered?: boolean;
   repo_root?: string;
   git_branch?: string;
   permission_mode?: string;
@@ -580,7 +582,7 @@ export async function extractClaudeCodeTurns(
   /** Store the open cluster as one segment ending at `endOffset`. */
   function emitPending(p: PendingCluster, endOffset: number): void {
     const t = p.turn;
-    const allFiles = dedupStrings(p.files);
+    const allFiles = boundFiles(p.files);
     const turn: ClaudeCodeTurn = {
       project,
       session_id,
@@ -717,8 +719,7 @@ export async function extractClaudeCodeTurns(
       // that the next assistant message answers.
       if (
         pending !== null &&
-        pending.userText !== "" &&
-        pending.assistantTexts.length === 0 &&
+        pending.turn.answered !== true &&
         pending.turn.initiator !== "system" &&
         initiator === "system"
       ) {
@@ -779,6 +780,7 @@ export async function extractClaudeCodeTurns(
         reconcilePendingLineage(parsed);
         pending.assistantTexts.push(parsed.text);
         pending.textChars += parsed.text.length + 2;
+        pending.turn.answered = true;
         consumeRecord(pending, lineEndOffset, parsed.timestamp);
         if (parsed.hasTool) pending.hadTool = true;
         if (parsed.files.length > 0) pending.files.push(...parsed.files);

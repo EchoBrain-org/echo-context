@@ -50,6 +50,7 @@ import {
   type JsonlSourceInspection,
 } from "./_shared.js";
 import {
+  boundFiles,
   buildToolCall,
   FILE_INPUT_KEYS,
   MAX_TOOL_CALLS_PER_TURN,
@@ -141,6 +142,8 @@ export interface CodexOpenTurn {
   local_trigger: boolean;
   /** When the next segment starts: the previous segment's end. */
   at: string;
+  /** The turn has said something, in this segment or one before it. */
+  answered?: boolean;
   /** Tool calls stored in an earlier segment whose output is still due. */
   pending_tools?: { call_id: string; name: string }[];
 }
@@ -650,6 +653,8 @@ interface PendingCluster {
   /** Prompt plus reply text so far, counted as it will be stored. */
   textChars: number;
   userTimestamp: string;
+  /** The turn has said something, in this segment or one before it. */
+  answered: boolean;
   assistantTexts: string[];
   lastLineEndOffset: number;
   hadTool: boolean;
@@ -1200,6 +1205,7 @@ export async function extractCodexTurns(
       userText: "",
       textChars: 0,
       userTimestamp: o.at,
+      answered: o.answered === true,
       assistantTexts: [],
       lastLineEndOffset: offset,
       hadTool: false,
@@ -1324,7 +1330,7 @@ export async function extractCodexTurns(
         turn.tool_calls_truncated = true;
       }
     }
-    const files = dedupStrings(pending.files);
+    const files = boundFiles(pending.files);
     if (files.length > 0) turn.files_referenced = files;
     if (pending.thinking.length > 0) {
       const t = truncateThinking(pending.thinking.join("\n\n"));
@@ -1358,6 +1364,7 @@ export async function extractCodexTurns(
     if (p.userTurnId !== undefined) next.user_turn_id = p.userTurnId;
     if (p.assistantTurnId !== undefined)
       next.assistant_turn_id = p.assistantTurnId;
+    if (p.answered) next.answered = true;
     if (waiting.length > 0) next.pending_tools = waiting;
     turns[turns.length - 1]!.open = next;
     resumedFrom = next;
@@ -1465,14 +1472,8 @@ export async function extractCodexTurns(
             identity.turnId === pending.userTurnId ||
             identity.turnId === pending.assistantTurnId);
         // Context belongs to the open turn when it names it, or when the
-        // turn is a prompt still awaiting its first answer. A resumed
-        // segment has no text yet either, but its prompt is long past.
-        if (
-          pending !== null &&
-          (repeatsOpenTurn ||
-            (pending.carriedTools === undefined &&
-              pending.assistantTexts.length === 0))
-        ) {
+        // turn is still awaiting its first answer.
+        if (pending !== null && (repeatsOpenTurn || !pending.answered)) {
           if (
             pending.contextTurnId !== undefined &&
             identity.turnId !== undefined &&
@@ -1645,8 +1646,7 @@ export async function extractCodexTurns(
       // the assistant is about to answer.
       if (
         pending !== null &&
-        pending.carriedTools === undefined &&
-        pending.assistantTexts.length === 0 &&
+        !pending.answered &&
         pending.initiator !== "system" &&
         initiator === "system"
       ) {
@@ -1687,6 +1687,7 @@ export async function extractCodexTurns(
         userText: parsed.text ?? "",
         textChars: (parsed.text ?? "").length,
         userTimestamp: parsed.timestamp ?? new Date(fileMtime).toISOString(),
+        answered: false,
         assistantTexts: [],
         lastLineEndOffset: lineEndOffset,
         hadTool: false,
@@ -1726,6 +1727,7 @@ export async function extractCodexTurns(
         }
         pending.assistantTexts.push(parsed.text!);
         pending.textChars += parsed.text!.length + 2;
+        pending.answered = true;
         consumeRecord(pending, lineEndOffset, parsed.timestamp);
         if (
           parsed.logical_identity_conflict === true ||
@@ -1755,9 +1757,15 @@ export async function extractCodexTurns(
       queuedTurnIdentity?.startOffset ?? throughOffset,
       triggerMarkerStartOffset ?? throughOffset,
     );
+    // A quiet turn that has no id yet waits for one: a first segment stored
+    // without it could never be given it. A full window cannot wait.
+    const identified =
+      p.carriedTools !== undefined ||
+      p.logicalIdentityConflict ||
+      (p.assistantTurnId ?? p.userTurnId ?? p.contextTurnId) !== undefined;
     if (
       hasOutput(p)
-        ? fillsWindow || quiet
+        ? fillsWindow || (quiet && identified)
         : fillsWindow && p.carriedTools === undefined
     ) {
       open = cut(p, endOffset);
