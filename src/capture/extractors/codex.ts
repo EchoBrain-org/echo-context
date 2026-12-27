@@ -1422,9 +1422,14 @@ export async function extractCodexTurns(
           (identity.turnId === pending.contextTurnId ||
             identity.turnId === pending.userTurnId ||
             identity.turnId === pending.assistantTurnId);
+        // Context belongs to the open turn when it names it, or when the
+        // turn is a prompt still awaiting its first answer. A resumed
+        // segment has no text yet either, but its prompt is long past.
         if (
           pending !== null &&
-          (pending.assistantTexts.length === 0 || repeatsOpenTurn)
+          (repeatsOpenTurn ||
+            (pending.carriedTools === undefined &&
+              pending.assistantTexts.length === 0))
         ) {
           if (
             pending.contextTurnId !== undefined &&
