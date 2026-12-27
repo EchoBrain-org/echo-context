@@ -218,7 +218,7 @@ function inspectLogicalCandidate(
   ) {
     return {
       inWindow: true,
-      logicalKey: `${conversation.provider}\u0000${logicalTurnId}`,
+      logicalKey: `${conversation.provider}\u0000${logicalTurnId}\u0000${atom.provenance.raw_payload_hash}`,
     };
   }
   return { inWindow: true, logicalKey: `raw\u0000${event.id}` };

@@ -61,6 +61,30 @@ describe('projectLogicalTurns', () => {
     expect(projected.atoms[0]!.provenance.raw_observation_count).toBe(3);
   });
 
+  it('keeps each exchange of one provider turn and still collapses a fork copy of it', () => {
+    const withPayload = (atom: ReturnType<typeof observation>, hash: string) => ({
+      ...atom,
+      provenance: { ...atom.provenance, raw_payload_hash: hash },
+    });
+    const projected = projectLogicalTurns([
+      withPayload(
+        observation({ id: 'opening', logicalTurnId: 'turn-1', kind: 'original' }),
+        'opening-exchange',
+      ),
+      withPayload(
+        observation({ id: 'answer', logicalTurnId: 'turn-1', kind: 'original' }),
+        'answer-exchange',
+      ),
+      withPayload(
+        observation({ id: 'answer-copy', logicalTurnId: 'turn-1', kind: 'inherited' }),
+        'answer-exchange',
+      ),
+    ]);
+
+    expect(projected.atoms.map((atom) => atom.id).sort()).toEqual(['answer', 'opening']);
+    expect(projected.collapsed_observation_count).toBe(1);
+  });
+
   it('retains one inherited-only representative when the caller admitted its occurrence', () => {
     const projected = projectLogicalTurns([
       observation({ id: 'copy-a', logicalTurnId: 'old', kind: 'inherited' }),

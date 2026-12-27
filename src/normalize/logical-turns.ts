@@ -20,7 +20,10 @@ function logicalKey(atom: NormalizedContextEvent): string | undefined {
   ) {
     return undefined;
   }
-  return `${conversation.provider}\u0000${conversation.logical_turn_id}`;
+  // One provider turn can hold several stored exchanges: the agent asks, the
+  // user answers, and the same turn ID carries on. The content hash keeps
+  // those apart while a fork's byte-identical copy still collapses.
+  return `${conversation.provider}\u0000${conversation.logical_turn_id}\u0000${atom.provenance.raw_payload_hash}`;
 }
 
 function observationPriority(atom: NormalizedContextEvent): number {
