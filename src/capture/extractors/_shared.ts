@@ -14,7 +14,10 @@ import type {
   FreshnessProbe,
 } from "../contracts.js";
 import type { Logger } from "../../logging/index.js";
+import type { Storage } from "../../storage/interface.js";
 import { BoundedLruMap } from "../../util/bounded-lru-map.js";
+import { captureDedupeKey, processExtractorCandidate } from "../pipeline.js";
+import type { CaptureSourcePolicy } from "../pipeline-core.js";
 import { _isAllowedPathIn } from "../sources.js";
 
 export type {
@@ -48,6 +51,12 @@ export const JSONL_WATCH_OPTS = {
 } as const;
 
 const JSONL_RECONCILIATION_INTERVAL_MS = 60_000;
+/** A file untouched for one whole reconciliation interval is quiet: its open
+ * turn is stored as a segment instead of waiting for a close that may never
+ * come. Only the reconciliation pass revisits a file without a write, once
+ * per interval, so that happens one to two intervals after the last write.
+ * A shorter period would split turns at ordinary model and tool pauses. */
+export const JSONL_QUIET_MS = JSONL_RECONCILIATION_INTERVAL_MS;
 
 function nativeJsonlWatcher(prefix: string): FSWatcher {
   const emitter = new EventEmitter();
@@ -120,7 +129,7 @@ export interface JsonlSourceInspection {
 
 /** Bounded proof for the exact unread byte page parsed by an extractor.
  * Callers cannot access raw bytes through this proof. The explicit fragment
- * visitor below is the sole bounded path for preserving an oversized range. */
+ * visitor below is the sole bounded path for preserving an oversized record. */
 export interface JsonlReadSnapshot {
   identity: string;
   change_token: string;
@@ -136,6 +145,8 @@ export interface JsonlReadSnapshot {
   rangeAt: (firstOffset: number, throughOffset: number) => JsonlReadSnapshot;
 }
 
+/** Progress through one JSONL record larger than a read window. The field
+ * names predate segments, when whole clusters were stored this way. */
 export interface JsonlRawFallback {
   cluster_start_offset: number;
   next_fragment: number;
@@ -500,6 +511,24 @@ export function readJsonlRawFallback(
   };
 }
 
+/** The identity of a turn left open at the checkpoint offset: written by
+ * this daemon, small, and never text. */
+export function readJsonlOpenTurn<T extends { at: string }>(
+  state: Record<string, unknown> | undefined,
+  stateKey = "jsonl_open_turn",
+): T | undefined {
+  const raw = state?.[stateKey];
+  if (raw === undefined) return undefined;
+  if (
+    typeof raw !== "object" ||
+    raw === null ||
+    typeof (raw as { at?: unknown }).at !== "string"
+  ) {
+    throw new TypeError("capture checkpoint jsonl_open_turn state is invalid");
+  }
+  return raw as T;
+}
+
 export function classifyJsonlPageProof(
   persisted: JsonlCheckpointSource,
   current: JsonlSourceInspection,
@@ -801,11 +830,15 @@ export async function readJsonlTail(
   jsonlPath: string,
   lastByteOffset: number,
   log: Logger,
+  /** Replay bound: read no further than an interrupted pass's page. */
+  throughLimit = Number.MAX_SAFE_INTEGER,
 ): Promise<{
   lines: string[];
   lineEndOffsets: number[];
   firstLineOffset: number;
   mtimeMs: number;
+  /** Unread bytes remain beyond this window's byte budget. */
+  capped: boolean;
   snapshot?: JsonlReadSnapshot;
 } | null> {
   let st: Awaited<ReturnType<typeof stat>>;
@@ -824,6 +857,7 @@ export async function readJsonlTail(
       lineEndOffsets: [],
       firstLineOffset: lastByteOffset,
       mtimeMs: st.mtimeMs,
+      capped: false,
     };
   }
 
@@ -853,11 +887,16 @@ export async function readJsonlTail(
         lineEndOffsets: [],
         firstLineOffset: lastByteOffset,
         mtimeMs,
+        capped: false,
       };
     }
 
     const unreadLength = sourceSize - lastByteOffset;
-    const unreadReadLength = Math.min(unreadLength, MAX_JSONL_READ_BYTES);
+    const unreadReadLength = Math.min(
+      unreadLength,
+      MAX_JSONL_READ_BYTES,
+      Math.max(0, throughLimit - lastByteOffset),
+    );
     const prefixStart = Math.max(
       0,
       lastByteOffset - JSONL_CHECKPOINT_BOUNDARY_BYTES,
@@ -894,12 +933,17 @@ export async function readJsonlTail(
         break;
       }
     }
-    if (lastNewline === -1 && unreadLength <= MAX_JSONL_READ_BYTES) {
+    if (
+      lastNewline === -1 &&
+      (unreadLength <= MAX_JSONL_READ_BYTES ||
+        unreadReadLength < MAX_JSONL_READ_BYTES)
+    ) {
       return {
         lines: [],
         lineEndOffsets: [],
         firstLineOffset: lastByteOffset,
         mtimeMs,
+        capped: false,
       };
     }
     // If no newline fits in one full bounded page, expose an opaque proven
@@ -1005,6 +1049,7 @@ export async function readJsonlTail(
       lineEndOffsets,
       firstLineOffset: lastByteOffset,
       mtimeMs,
+      capped: unreadLength > MAX_JSONL_READ_BYTES,
       snapshot,
     };
   } finally {
@@ -1102,6 +1147,98 @@ export async function visitJsonlRawFragments(
     index += 1;
   }
   return index;
+}
+
+/** One record larger than a read window cannot be parsed within the memory
+ * budget. Keep this page of it as raw fragment events and checkpoint past
+ * them; parsing resumes at the newline that ends the record. Dedupe keys bind
+ * path, generation, range and digest, so a replayed page stores nothing
+ * twice. */
+export async function storeOversizedRecordPage(opts: {
+  path: string;
+  snapshot: JsonlReadSnapshot;
+  record: { through: number; ended: boolean };
+  /** Progress so far, when an earlier page began this record. */
+  fallback: JsonlRawFallback | undefined;
+  generation: number;
+  namespace: string;
+  extractor: Parameters<typeof captureDedupeKey>[0];
+  storage: Storage;
+  policy: CaptureSourcePolicy<"unknown_path">;
+  log: Logger;
+  /** Persist the checkpoint at `inspection.boundary_offset`. */
+  save: (
+    inspection: JsonlSourceInspection,
+    fallback: JsonlRawFallback | undefined,
+  ) => Promise<void>;
+}): Promise<void> {
+  const { path, snapshot, record, generation, extractor } = opts;
+  const fallback = opts.fallback ?? {
+    cluster_start_offset: snapshot.first_offset,
+    next_fragment: 0,
+    group_generation: generation,
+  };
+  const proof = snapshot.rangeAt(snapshot.first_offset, record.through);
+  await withJsonlReadSnapshot(path, proof, async () => {
+    const nextFragment = await visitJsonlRawFragments(
+      path,
+      snapshot,
+      record.through,
+      fallback.next_fragment,
+      async (fragment, fragmentIndex) => {
+        const result = await processExtractorCandidate(
+          {
+            source: `fs:${path}`,
+            timestamp: new Date().toISOString(),
+            content: JSONL_RAW_FRAGMENT_CONTENT_PREFIX + fragment.base64,
+            metadata: {
+              capture_fragment: "oversized_jsonl_cluster",
+              fragment_schema: "jsonl_raw_v1",
+              extractor: opts.namespace,
+              encoding: "base64",
+              source_generation: generation,
+              group_generation: fallback.group_generation,
+              fragment_group: captureDedupeKey(extractor, [
+                "raw-jsonl-fragment-group-v1",
+                path,
+                fallback.group_generation,
+                fallback.cluster_start_offset,
+              ]),
+              cluster_start_offset: fallback.cluster_start_offset,
+              fragment_index: fragmentIndex,
+              byte_start: fragment.start_offset,
+              byte_through: fragment.through_offset,
+              byte_count: fragment.bytes,
+              sha256: fragment.sha256,
+            },
+            dedupe_key: captureDedupeKey(extractor, [
+              "raw-jsonl-fragment-v1",
+              path,
+              generation,
+              fragment.start_offset,
+              fragment.through_offset,
+              fragment.sha256,
+            ]),
+          },
+          opts.storage,
+          opts.policy,
+        );
+        if (!result.accepted) {
+          throw new Error(`raw JSONL fragment rejected: ${result.reason}`);
+        }
+      },
+    );
+    await opts.save(
+      snapshot.sourceAt(record.through),
+      record.ended ? undefined : { ...fallback, next_fragment: nextFragment },
+    );
+  });
+  opts.log.warn("oversized_record_fragmented", {
+    path,
+    record_start_offset: fallback.cluster_start_offset,
+    through_offset: record.through,
+    record_ended: record.ended,
+  });
 }
 
 /** Wire up a native watcher + serialised processing queue + boot scan for a
@@ -1416,10 +1553,18 @@ export async function wireJsonlExtractor(opts: {
       try {
         const paths = Array.from(offsetMap.keys());
         const checks = Math.min(reconciliationBatchSize, paths.length);
-        for (let index = 0; index < checks && !stopped; index += 1) {
-          const path = paths[(cachedProbeCursor + index) % paths.length];
-          if (path !== undefined && (await pathNeedsCatchUp(path)))
-            queuePath(path);
+        const rotating = paths.map(
+          (_, index) => paths[(cachedProbeCursor + index) % paths.length]!,
+        );
+        // Live sessions are the most recently used paths. Probe them every
+        // interval, and last so that they stay most recent: a file that has
+        // gone quiet has its open turn stored within two intervals.
+        for (const path of new Set([
+          ...rotating.slice(0, checks),
+          ...paths.slice(-checks),
+        ])) {
+          if (stopped) break;
+          if (await pathNeedsCatchUp(path)) queuePath(path);
         }
         if (paths.length > 0) {
           cachedProbeCursor = (cachedProbeCursor + checks) % paths.length;

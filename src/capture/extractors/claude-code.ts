@@ -28,13 +28,13 @@ import {
   dedupStrings,
   inspectJsonlCheckpointProof,
   inspectJsonlSource,
-  JSONL_RAW_FRAGMENT_CONTENT_PREFIX,
+  JSONL_QUIET_MS,
   makeJsonlCheckpointSource,
-  MAX_JSONL_READ_BYTES,
   readJsonlTail,
   readJsonlCheckpointSource,
+  readJsonlOpenTurn,
   readJsonlRawFallback,
-  visitJsonlRawFragments,
+  storeOversizedRecordPage,
   withJsonlReadSnapshot,
   wireJsonlExtractor,
   type ExtractorHandle,
@@ -102,29 +102,15 @@ export interface ClaudeCodeTurn {
   agent_id?: string;
 }
 
-/** A text-bearing user line that was discarded because a later user line
- *  arrived before any assistant reply. Surfaced to the dispatcher so it can
- *  warn once per byte_offset (instead of every JSONL re-read). */
-export interface DroppedUserLine {
-  /** Byte offset of the start of the dropped line within the JSONL. Used as
-   *  the dedup key — re-reads observe the same offset and must not re-warn. */
-  byte_offset: number;
-  /** Content-free diagnostics. Raw user prompts must never cross the logger
-   *  boundary, even as a truncated preview. */
-  byte_count: number;
-  /** `inject` = system reminder / slash-command marker / local-command echo
-   *  (high-volume noise; logged at debug). `prompt` = anything else, treated
-   *  as a possibly-real user message that never got an assistant reply. */
-  classification: "inject" | "prompt";
-  timestamp?: string;
-}
-
 export interface ExtractClaudeCodeResult {
+  /** Stored segments: a whole turn, or one readable part of a longer one. */
   turns: ClaudeCodeTurn[];
   newOffset: number;
-  droppedUsers: DroppedUserLine[];
   readSnapshot?: JsonlReadSnapshot;
-  firstUserOffset?: number;
+  /** The turn still open at `newOffset`, for the checkpoint to carry. */
+  open?: ClaudeCodeOpenTurn;
+  /** The page holds (part of) one record larger than a read window. */
+  rawRecord?: { through: number; ended: boolean };
 }
 
 const INJECT_TAG_PREFIXES = [
@@ -139,12 +125,9 @@ const INJECT_TAG_PREFIXES = [
   "<local-command-caveat>",
 ] as const;
 
-function classifyDroppedUser(text: string): "inject" | "prompt" {
+function isInjectedUserText(text: string): boolean {
   const head = text.trimStart();
-  for (const tag of INJECT_TAG_PREFIXES) {
-    if (head.startsWith(tag)) return "inject";
-  }
-  return "prompt";
+  return INJECT_TAG_PREFIXES.some((tag) => head.startsWith(tag));
 }
 
 interface ParsedToolUse {
@@ -289,6 +272,19 @@ function extractContent(content: unknown): ExtractedContent {
   };
 }
 
+/** A prompt the human typed while the agent was working. Claude Code records
+ *  it only as a `queued_command` attachment, never as a `type:"user"` line. */
+function queuedHumanPrompt(
+  obj: Record<string, unknown>,
+): { role: "user"; content: unknown } | undefined {
+  if (obj["type"] !== "attachment") return undefined;
+  const attachment = obj["attachment"] as Record<string, unknown> | null;
+  const origin = attachment?.["origin"] as Record<string, unknown> | null;
+  if (attachment?.["type"] !== "queued_command" || origin?.["kind"] !== "human")
+    return undefined;
+  return { role: "user", content: attachment["prompt"] };
+}
+
 function parseLine(line: string, byteOffset: number): ParsedLine | null {
   let raw: unknown;
   try {
@@ -303,11 +299,16 @@ function parseLine(line: string, byteOffset: number): ParsedLine | null {
   }
   if (typeof raw !== "object" || raw === null) return null;
   const obj = raw as Record<string, unknown>;
-  const message = obj["message"];
+  // A transcript line names its own role as its top-level type. The one other
+  // prompt line is a queued human prompt; lines that merely embed a message
+  // (e.g. api-request-blob) are not turns.
+  const queued = queuedHumanPrompt(obj);
+  const message = queued ?? obj["message"];
   if (typeof message !== "object" || message === null) return null;
   const msg = message as Record<string, unknown>;
   const role = msg["role"];
   if (role !== "user" && role !== "assistant") return null;
+  if (queued === undefined && obj["type"] !== role) return null;
   const ec = extractContent(msg["content"]);
   const ts = obj["timestamp"];
   const cwd = obj["cwd"];
@@ -414,154 +415,131 @@ function hasClaudeLineageConflict(
   );
 }
 
-interface AccumulatedClaudeLineage extends ClaudeStableLineage {
-  poisoned: boolean;
+/** What a later segment needs to be stored under the same turn as the
+ *  segment before it. Carried in the checkpoint, so never text. */
+export interface ClaudeCodeOpenTurn {
+  logical_turn_id?: string;
+  session_id?: string;
+  is_sidechain?: boolean;
+  agent_id?: string;
+  thread_kind: ClaudeThreadKind;
+  initiator: ContextInitiator;
+  /** When this segment starts: the prompt, or the previous segment's end. */
+  at: string;
+  repo_root?: string;
+  git_branch?: string;
+  permission_mode?: string;
+  cli_version?: string;
+  /** Tool calls stored in an earlier segment whose results are still due. */
+  pending_tools?: { id: string; name: string }[];
 }
 
-function accumulateClaudeLineage(
-  current: AccumulatedClaudeLineage | undefined,
-  observed: ParsedLine,
-): AccumulatedClaudeLineage {
-  const next: AccumulatedClaudeLineage = current ?? { poisoned: false };
-  if (
-    observed.sessionIdMalformed ||
-    observed.isSidechainMalformed ||
-    observed.agentIdMalformed
-  ) {
-    next.poisoned = true;
-  }
-  for (const key of [
-    "sessionId",
-    "isSidechain",
-    "agentId",
-  ] as const satisfies readonly (keyof ClaudeStableLineage)[]) {
-    const value = observed[key];
-    if (value === undefined) continue;
-    if (next[key] !== undefined && next[key] !== value) {
-      next.poisoned = true;
-    } else {
-      (next as Record<keyof ClaudeStableLineage, string | boolean | undefined>)[
-        key
-      ] = value;
-    }
-  }
-  return next;
-}
-
-function accumulatedClaudeLineageConflicts(
-  accumulated: AccumulatedClaudeLineage | undefined,
-  expected: ClaudeStableLineage,
-): boolean {
-  if (accumulated === undefined) return false;
-  return (
-    accumulated.poisoned ||
-    (accumulated.sessionId !== undefined &&
-      accumulated.sessionId !== expected.sessionId) ||
-    (accumulated.isSidechain !== undefined &&
-      accumulated.isSidechain !== expected.isSidechain) ||
-    (accumulated.agentId !== undefined &&
-      accumulated.agentId !== expected.agentId)
-  );
+export interface ClaudeCodeResume {
+  /** The turn left open at `lastByteOffset` by an earlier segment. */
+  open?: ClaudeCodeOpenTurn;
+  /** Re-read exactly the page an interrupted pass was storing. */
+  replayThrough?: number;
+  /** `lastByteOffset` is inside a record larger than one read window. */
+  inRawRecord?: boolean;
 }
 
 export async function extractClaudeCodeTurns(
   jsonlPath: string,
   lastByteOffset: number,
+  resume: ClaudeCodeResume = {},
 ): Promise<ExtractClaudeCodeResult> {
-  const tail = await readJsonlTail(jsonlPath, lastByteOffset, log);
-  if (tail === null)
-    return { turns: [], newOffset: lastByteOffset, droppedUsers: [] };
+  const unchanged: ExtractClaudeCodeResult = {
+    turns: [],
+    newOffset: lastByteOffset,
+    ...(resume.open !== undefined ? { open: resume.open } : {}),
+  };
+  const tail = await readJsonlTail(
+    jsonlPath,
+    lastByteOffset,
+    log,
+    resume.replayThrough,
+  );
+  if (tail === null || tail.snapshot === undefined) return unchanged;
   const {
     lines,
     lineEndOffsets,
     firstLineOffset,
     mtimeMs: fileMtime,
+    capped,
     snapshot: readSnapshot,
   } = tail;
-  if (lines.length === 0)
+  if (lines.length === 0 || resume.inRawRecord === true) {
     return {
-      turns: [],
-      newOffset: lastByteOffset,
-      droppedUsers: [],
-      ...(readSnapshot !== undefined ? { readSnapshot } : {}),
+      ...unchanged,
+      readSnapshot,
+      rawRecord: {
+        through: lineEndOffsets[0] ?? readSnapshot.through_offset,
+        ended: lines.length > 0,
+      },
     };
+  }
+  const throughOffset = lineEndOffsets[lineEndOffsets.length - 1]!;
+  // Quiet: the file ends here and has not been written for a while. An
+  // interrupted pass may already have stored its open turn as a segment
+  // ending at this page's end, so its replay must make the same cut.
+  const quiet =
+    resume.replayThrough !== undefined ||
+    (!capped && Date.now() - fileMtime >= JSONL_QUIET_MS);
   const session_id = deriveSessionId(jsonlPath);
   const project = deriveProject(jsonlPath);
 
   const turns: ClaudeCodeTurn[] = [];
   interface PendingCluster {
+    turn: ClaudeCodeOpenTurn;
+    /** Empty for a segment that continues an already stored turn. */
     userText: string;
-    userByteOffset: number;
-    userTimestamp: string;
+    startOffset: number;
     timestamp: string;
     assistantTexts: string[];
-    assistantLastLineEndOffset: number;
+    lastLineEndOffset: number;
     hadTool: boolean;
     files: string[];
     toolUses: ParsedToolUse[];
     toolResults: ParsedToolResult[];
     thinking: string[];
-    repo_root?: string;
-    gitBranch?: string;
-    permissionMode?: string;
-    version?: string;
     model?: string;
-    rawSessionId?: string;
-    userUuid?: string;
-    isSidechain?: boolean;
-    agentId?: string;
-    threadKind: ClaudeThreadKind;
-    initiator: ContextInitiator;
   }
-  let pending: PendingCluster | null = null;
-  const droppedUsers: DroppedUserLine[] = [];
-  // "Between" buffers accumulate side-effects from lines that arrive when no
-  // cluster is open (e.g., orphan tool_results before any user line). They
-  // get folded into the next cluster's pending state at user-line time.
-  let hadToolBetween = false;
-  let filesBetween: string[] = [];
-  let toolUsesBetween: ParsedToolUse[] = [];
-  let toolResultsBetween: ParsedToolResult[] = [];
-  let thinkingBetween: string[] = [];
-  let lineageBetween: AccumulatedClaudeLineage | undefined;
-  let betweenStartOffset: number | null = null;
+  let pending: PendingCluster | null =
+    resume.open === undefined
+      ? null
+      : {
+          turn: { ...resume.open },
+          userText: "",
+          startOffset: lastByteOffset,
+          timestamp: resume.open.at,
+          assistantTexts: [],
+          lastLineEndOffset: lastByteOffset,
+          hadTool: false,
+          files: [],
+          toolUses: [],
+          toolResults: [],
+          thinking: [],
+        };
   let lineStartOffset = firstLineOffset;
-  // Tracks the END of the last line that contributed to an EMITTED turn.
-  // Pending-cluster lines (user + assistants without a closing next-user) are
-  // intentionally NOT past confirmedThroughOffset, so the next pass re-reads
-  // them and rebuilds the pending cluster from scratch (idempotent).
+  // Everything before this offset is stored or needs no storing. An open
+  // cluster stays behind it, and is re-read, until a segment is emitted.
   let confirmedThroughOffset = lastByteOffset;
   let currentCwd: string | undefined;
-  let firstUserOffset: number | undefined;
+  let open: ClaudeCodeOpenTurn | undefined;
 
-  function hasBetweenState(): boolean {
-    return (
-      hadToolBetween ||
-      filesBetween.length > 0 ||
-      toolUsesBetween.length > 0 ||
-      toolResultsBetween.length > 0 ||
-      thinkingBetween.length > 0
-    );
-  }
-
+  /** With no turn open, a line needs nothing more from a later pass. */
   function markSafeThrough(offset: number): void {
-    if (
-      pending === null &&
-      !hasBetweenState() &&
-      offset > confirmedThroughOffset
-    ) {
-      confirmedThroughOffset = offset;
-    }
+    if (pending === null) confirmedThroughOffset = offset;
   }
 
   function reconcilePendingLineage(parsed: ParsedLine): void {
-    if (pending === null || pending.threadKind === "unknown") return;
+    if (pending === null || pending.turn.thread_kind === "unknown") return;
     if (
       hasClaudeLineageConflict(
         {
-          sessionId: pending.rawSessionId,
-          isSidechain: pending.isSidechain,
-          agentId: pending.agentId,
+          sessionId: pending.turn.session_id,
+          isSidechain: pending.turn.is_sidechain,
+          agentId: pending.turn.agent_id,
         },
         parsed,
       )
@@ -570,67 +548,85 @@ export async function extractClaudeCodeTurns(
       // from this comparison. Conflicting stable session evidence makes the
       // whole turn's lineage unusable and must never be recovered by a later
       // matching record in the same cluster.
-      pending.threadKind = "unknown";
+      pending.turn.thread_kind = "unknown";
     }
   }
 
-  function emitPendingIfComplete(): void {
-    if (pending === null) return;
-    if (pending.assistantTexts.length === 0) return;
-    const allFiles = dedupStrings(pending.files);
+  /** Earlier segments' tool calls whose results arrived in this one. */
+  function resolvedCarriedTools(p: PendingCluster): ParsedToolUse[] {
+    return (p.turn.pending_tools ?? [])
+      .filter((c) => p.toolResults.some((r) => r.tool_use_id === c.id))
+      .map((c) => ({ ...c, input: undefined }));
+  }
+
+  function hasOutput(p: PendingCluster): boolean {
+    return (
+      p.assistantTexts.length > 0 ||
+      p.toolUses.length > 0 ||
+      resolvedCarriedTools(p).length > 0
+    );
+  }
+
+  /** Store the open cluster as one segment ending at `endOffset`. */
+  function emitPending(p: PendingCluster, endOffset: number): void {
+    const t = p.turn;
+    const allFiles = dedupStrings(p.files);
     const turn: ClaudeCodeTurn = {
       project,
       session_id,
       turn_index: turns.length,
-      user_message: pending.userText,
-      assistant_message: pending.assistantTexts.join("\n\n"),
+      user_message: p.userText,
+      assistant_message: p.assistantTexts.join("\n\n"),
       mtime: fileMtime,
-      timestamp: pending.timestamp,
-      had_tool_use: pending.hadTool,
-      byte_offset: pending.assistantLastLineEndOffset,
+      timestamp: p.timestamp,
+      had_tool_use: p.hadTool,
+      byte_offset: endOffset,
     };
-    turn.thread_kind = pending.threadKind;
-    if (pending.threadKind === "root" && pending.rawSessionId !== undefined) {
-      turn.root_thread_id = pending.rawSessionId;
-      turn.thread_id = pending.rawSessionId;
+    turn.thread_kind = t.thread_kind;
+    if (t.thread_kind === "root" && t.session_id !== undefined) {
+      turn.root_thread_id = t.session_id;
+      turn.thread_id = t.session_id;
     } else if (
-      pending.threadKind === "subagent" &&
-      pending.rawSessionId !== undefined &&
-      pending.agentId !== undefined
+      t.thread_kind === "subagent" &&
+      t.session_id !== undefined &&
+      t.agent_id !== undefined
     ) {
-      turn.root_thread_id = pending.rawSessionId;
-      turn.thread_id = pending.agentId;
-      turn.agent_id = pending.agentId;
+      turn.root_thread_id = t.session_id;
+      turn.thread_id = t.agent_id;
+      turn.agent_id = t.agent_id;
     }
-    if (pending.userUuid !== undefined) turn.logical_turn_id = pending.userUuid;
-    turn.occurred_at = pending.userTimestamp;
-    turn.observed_at = pending.timestamp;
-    turn.initiator = pending.initiator;
+    if (t.logical_turn_id !== undefined)
+      turn.logical_turn_id = t.logical_turn_id;
+    turn.occurred_at = t.at;
+    turn.observed_at = p.timestamp;
+    turn.initiator = t.initiator;
     turn.observation_kind =
       turn.thread_kind === "root" ||
-      (turn.thread_kind === "subagent" && pending.initiator === "agent")
+      (turn.thread_kind === "subagent" && t.initiator === "agent")
         ? "original"
         : "unknown";
-    if (pending.repo_root !== undefined) turn.repo_root = pending.repo_root;
+    if (t.repo_root !== undefined) turn.repo_root = t.repo_root;
     if (allFiles.length > 0) turn.files_referenced = allFiles;
-    const tc = matchToolCalls(pending.toolUses, pending.toolResults);
+    const tc = matchToolCalls(
+      [...resolvedCarriedTools(p), ...p.toolUses],
+      p.toolResults,
+    );
     if (tc.calls.length > 0) {
       turn.tool_calls = tc.calls;
       turn.tool_call_total = tc.total;
       if (tc.truncated) turn.tool_calls_truncated = true;
     }
-    if (pending.thinking.length > 0) {
-      const t = truncateThinking(pending.thinking.join("\n\n"));
-      turn.thinking = t.value;
+    if (p.thinking.length > 0) {
+      const thinking = truncateThinking(p.thinking.join("\n\n"));
+      turn.thinking = thinking.value;
     }
-    if (pending.gitBranch !== undefined)
-      turn.git_branch_jsonl = pending.gitBranch;
-    if (pending.permissionMode !== undefined)
-      turn.permission_mode = pending.permissionMode;
-    if (pending.version !== undefined) turn.cli_version = pending.version;
-    if (pending.model !== undefined) turn.model = pending.model;
+    if (t.git_branch !== undefined) turn.git_branch_jsonl = t.git_branch;
+    if (t.permission_mode !== undefined)
+      turn.permission_mode = t.permission_mode;
+    if (t.cli_version !== undefined) turn.cli_version = t.cli_version;
+    if (p.model !== undefined) turn.model = p.model;
     turns.push(turn);
-    confirmedThroughOffset = pending.assistantLastLineEndOffset;
+    confirmedThroughOffset = endOffset;
   }
 
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
@@ -646,11 +642,13 @@ export async function extractClaudeCodeTurns(
 
     if (parsed.text === "") {
       // Side-effects (tool_use, tool_result, thinking blocks) accumulate into
-      // the open cluster if there is one; otherwise into the "between" buffers
-      // so they fold into whatever cluster opens next.
+      // the open cluster. With no turn open they belong to none.
       if (pending !== null) {
         reconcilePendingLineage(parsed);
-        if (parsed.hasTool) pending.hadTool = true;
+        if (parsed.hasTool) {
+          pending.hadTool = true;
+          pending.lastLineEndOffset = lineEndOffset;
+        }
         if (parsed.files.length > 0) pending.files.push(...parsed.files);
         if (parsed.toolUses.length > 0)
           pending.toolUses.push(...parsed.toolUses);
@@ -658,27 +656,6 @@ export async function extractClaudeCodeTurns(
           pending.toolResults.push(...parsed.toolResults);
         if (parsed.thinking.length > 0)
           pending.thinking.push(...parsed.thinking);
-      } else {
-        const carriesBetweenState =
-          parsed.hasTool ||
-          parsed.files.length > 0 ||
-          parsed.toolUses.length > 0 ||
-          parsed.toolResults.length > 0 ||
-          parsed.thinking.length > 0;
-        if (carriesBetweenState && !hasBetweenState()) {
-          betweenStartOffset = lineStartOffset;
-        }
-        if (carriesBetweenState) {
-          lineageBetween = accumulateClaudeLineage(lineageBetween, parsed);
-        }
-        if (parsed.hasTool) hadToolBetween = true;
-        if (parsed.files.length > 0) filesBetween.push(...parsed.files);
-        if (parsed.toolUses.length > 0)
-          toolUsesBetween.push(...parsed.toolUses);
-        if (parsed.toolResults.length > 0)
-          toolResultsBetween.push(...parsed.toolResults);
-        if (parsed.thinking.length > 0)
-          thinkingBetween.push(...parsed.thinking);
       }
       markSafeThrough(lineEndOffset);
       lineStartOffset = lineEndOffset;
@@ -686,8 +663,7 @@ export async function extractClaudeCodeTurns(
     }
 
     if (parsed.role === "user") {
-      if (firstUserOffset === undefined) firstUserOffset = lineStartOffset;
-      let threadKind = classifyClaudeThreadKind({
+      const threadKind = classifyClaudeThreadKind({
         sessionId: parsed.sessionId,
         logicalTurnId: parsed.uuid,
         isSidechain: parsed.isSidechain,
@@ -698,16 +674,6 @@ export async function extractClaudeCodeTurns(
           parsed.isSidechainMalformed ||
           parsed.agentIdMalformed,
       });
-      if (
-        threadKind !== "unknown" &&
-        accumulatedClaudeLineageConflicts(lineageBetween, {
-          sessionId: parsed.sessionId,
-          isSidechain: parsed.isSidechain,
-          agentId: parsed.agentId,
-        })
-      ) {
-        threadKind = "unknown";
-      }
       const fallbackInitiator: Exclude<ContextInitiator, "system"> =
         parsed.isSidechain === true
           ? parsed.agentId !== undefined
@@ -724,66 +690,51 @@ export async function extractClaudeCodeTurns(
       // that the next assistant message answers.
       if (
         pending !== null &&
+        pending.userText !== "" &&
         pending.assistantTexts.length === 0 &&
-        pending.initiator !== "system" &&
+        pending.turn.initiator !== "system" &&
         initiator === "system"
       ) {
         reconcilePendingLineage(parsed);
         lineStartOffset = lineEndOffset;
         continue;
       }
-      // A new text-bearing user line closes any prior cluster.
-      if (pending !== null) {
-        if (pending.assistantTexts.length > 0) {
-          emitPendingIfComplete();
-        } else {
-          const dropped: DroppedUserLine = {
-            byte_offset: pending.userByteOffset,
-            byte_count: Buffer.byteLength(pending.userText),
-            classification: classifyDroppedUser(pending.userText),
-          };
-          if (pending.timestamp !== undefined)
-            dropped.timestamp = pending.timestamp;
-          droppedUsers.push(dropped);
-        }
+      // A new text-bearing user line closes any prior cluster. A prompt
+      // that got no reply is still a prompt and is stored on its own; an
+      // injected line (reminder, command echo) that got none is not.
+      if (
+        pending !== null &&
+        (hasOutput(pending) ||
+          (pending.userText !== "" && !isInjectedUserText(pending.userText)))
+      ) {
+        emitPending(pending, pending.lastLineEndOffset);
       }
-      const safePendingStart = betweenStartOffset ?? lineStartOffset;
-      if (safePendingStart > confirmedThroughOffset) {
-        confirmedThroughOffset = safePendingStart;
-      }
+      confirmedThroughOffset = lineStartOffset;
+      const at = parsed.timestamp ?? new Date(fileMtime).toISOString();
       pending = {
+        turn: { thread_kind: threadKind, initiator, at },
         userText: parsed.text,
-        userByteOffset: lineStartOffset,
-        userTimestamp: parsed.timestamp ?? new Date(fileMtime).toISOString(),
-        timestamp: parsed.timestamp ?? new Date(fileMtime).toISOString(),
+        startOffset: lineStartOffset,
+        timestamp: at,
         assistantTexts: [],
-        assistantLastLineEndOffset: lineEndOffset,
-        hadTool: hadToolBetween || parsed.hasTool,
-        files: [...filesBetween, ...parsed.files],
-        toolUses: [...toolUsesBetween, ...parsed.toolUses],
-        toolResults: [...toolResultsBetween, ...parsed.toolResults],
-        thinking: [...thinkingBetween, ...parsed.thinking],
-        threadKind,
-        initiator,
+        lastLineEndOffset: lineEndOffset,
+        hadTool: parsed.hasTool,
+        files: parsed.files,
+        toolUses: parsed.toolUses,
+        toolResults: parsed.toolResults,
+        thinking: parsed.thinking,
       };
-      if (parsed.sessionId !== undefined)
-        pending.rawSessionId = parsed.sessionId;
-      if (parsed.uuid !== undefined) pending.userUuid = parsed.uuid;
+      const turn = pending.turn;
+      if (parsed.sessionId !== undefined) turn.session_id = parsed.sessionId;
+      if (parsed.uuid !== undefined) turn.logical_turn_id = parsed.uuid;
       if (parsed.isSidechain !== undefined)
-        pending.isSidechain = parsed.isSidechain;
-      if (parsed.agentId !== undefined) pending.agentId = parsed.agentId;
-      if (currentCwd !== undefined) pending.repo_root = currentCwd;
-      if (parsed.gitBranch !== undefined) pending.gitBranch = parsed.gitBranch;
+        turn.is_sidechain = parsed.isSidechain;
+      if (parsed.agentId !== undefined) turn.agent_id = parsed.agentId;
+      if (currentCwd !== undefined) turn.repo_root = currentCwd;
+      if (parsed.gitBranch !== undefined) turn.git_branch = parsed.gitBranch;
       if (parsed.permissionMode !== undefined)
-        pending.permissionMode = parsed.permissionMode;
-      if (parsed.version !== undefined) pending.version = parsed.version;
-      hadToolBetween = false;
-      filesBetween = [];
-      toolUsesBetween = [];
-      toolResultsBetween = [];
-      thinkingBetween = [];
-      lineageBetween = undefined;
-      betweenStartOffset = null;
+        turn.permission_mode = parsed.permissionMode;
+      if (parsed.version !== undefined) turn.cli_version = parsed.version;
     } else {
       // text-bearing assistant
       if (pending === null) {
@@ -792,7 +743,7 @@ export async function extractClaudeCodeTurns(
       } else {
         reconcilePendingLineage(parsed);
         pending.assistantTexts.push(parsed.text);
-        pending.assistantLastLineEndOffset = lineEndOffset;
+        pending.lastLineEndOffset = lineEndOffset;
         if (parsed.timestamp !== undefined)
           pending.timestamp = parsed.timestamp;
         if (parsed.hasTool) pending.hadTool = true;
@@ -804,15 +755,13 @@ export async function extractClaudeCodeTurns(
         if (parsed.thinking.length > 0)
           pending.thinking.push(...parsed.thinking);
         if (parsed.model !== undefined) pending.model = parsed.model;
-        if (pending.gitBranch === undefined && parsed.gitBranch !== undefined) {
-          pending.gitBranch = parsed.gitBranch;
-        }
-        if (pending.version === undefined && parsed.version !== undefined) {
-          pending.version = parsed.version;
-        }
+        if (parsed.gitBranch !== undefined)
+          pending.turn.git_branch ??= parsed.gitBranch;
+        if (parsed.version !== undefined)
+          pending.turn.cli_version ??= parsed.version;
         if (parsed.isEndTurn) {
           // stop_reason=end_turn — assistant is done; close the cluster now.
-          emitPendingIfComplete();
+          emitPending(pending, lineEndOffset);
           pending = null;
           markSafeThrough(lineEndOffset);
         }
@@ -821,16 +770,44 @@ export async function extractClaudeCodeTurns(
     lineStartOffset = lineEndOffset;
   }
 
-  // Intentionally do NOT emit pending here. A cluster only counts as closed
-  // when the next user line appears; emitting at EOF risks double-emission
-  // when the next pass sees more assistant lines arrive (for active sessions)
-  // or losing-then-recapturing content as orphans.
+  if (pending !== null) {
+    // The cluster is still open at the end of the page. Store it as a segment
+    // when it fills a whole window from its own start, so reading can only
+    // move on past it, or when the file has gone quiet with something to
+    // show; the turn's identity then rides in the checkpoint so the next
+    // segment joins the same turn.
+    const p: PendingCluster = pending;
+    const fillsWindow = capped && confirmedThroughOffset === lastByteOffset;
+    if (
+      hasOutput(p) ? fillsWindow || quiet : fillsWindow && p.userText !== ""
+    ) {
+      emitPending(p, throughOffset);
+      const resolved = new Set(p.toolResults.map((r) => r.tool_use_id));
+      const waiting = [...(p.turn.pending_tools ?? []), ...p.toolUses]
+        .filter((use) => !resolved.has(use.id))
+        .slice(-MAX_TOOL_CALLS_PER_TURN)
+        .map(({ id, name }) => ({ id, name }));
+      open = { ...p.turn, at: p.timestamp };
+      if (waiting.length > 0) open.pending_tools = waiting;
+      else delete open.pending_tools;
+    } else if (p.userText === "") {
+      // A continuation not yet worth a segment. Skip lines that added
+      // nothing; otherwise re-read from the last segment's end next pass.
+      open = resume.open;
+      if (
+        !hasOutput(p) &&
+        (capped || (p.toolResults.length === 0 && p.thinking.length === 0))
+      ) {
+        confirmedThroughOffset = throughOffset;
+      }
+    }
+  }
+
   return {
     turns,
     newOffset: confirmedThroughOffset,
-    droppedUsers,
-    ...(readSnapshot !== undefined ? { readSnapshot } : {}),
-    ...(firstUserOffset !== undefined ? { firstUserOffset } : {}),
+    readSnapshot,
+    ...(open !== undefined ? { open } : {}),
   };
 }
 
@@ -875,12 +852,26 @@ interface ClaudeCodeOffsetEntry {
   inflight_source?: JsonlCheckpointSource;
   page_start?: ClaudeCodePageStart;
   raw_fallback?: JsonlRawFallback;
+  open_turn?: ClaudeCodeOpenTurn;
 }
 
 interface ClaudeCodePageStart {
   offset: number;
   turn_index: number;
   raw_fallback?: JsonlRawFallback;
+  open_turn?: ClaudeCodeOpenTurn;
+}
+
+/** The parts of a checkpoint that describe what is open at its offset. */
+function openState(
+  entry: ClaudeCodePageStart | undefined,
+): Pick<ClaudeCodeOffsetEntry, "raw_fallback" | "open_turn"> {
+  return {
+    ...(entry?.raw_fallback !== undefined
+      ? { raw_fallback: entry.raw_fallback }
+      : {}),
+    ...(entry?.open_turn !== undefined ? { open_turn: entry.open_turn } : {}),
+  };
 }
 
 function readClaudeCodePageStart(
@@ -917,20 +908,19 @@ function readClaudeCodePageStart(
     );
   }
   if (rawFallback !== undefined) pageStart.raw_fallback = rawFallback;
+  const openTurn = readJsonlOpenTurn<ClaudeCodeOpenTurn>(value, "open_turn");
+  if (openTurn !== undefined) pageStart.open_turn = openTurn;
   return pageStart;
 }
 
 function claudeCodePageStart(
   entry: ClaudeCodeOffsetEntry,
 ): ClaudeCodePageStart {
-  const pageStart: ClaudeCodePageStart = {
+  return {
     offset: entry.offset,
     turn_index: entry.turn_index,
+    ...openState(entry),
   };
-  if (entry.raw_fallback !== undefined) {
-    pageStart.raw_fallback = entry.raw_fallback;
-  }
-  return pageStart;
 }
 
 export type ClaudeCodeExtractorHandle = ExtractorHandle;
@@ -999,6 +989,8 @@ export async function startClaudeCodeExtractor(
       );
     }
     if (rawFallback !== undefined) entry.raw_fallback = rawFallback;
+    const openTurn = readJsonlOpenTurn<ClaudeCodeOpenTurn>(persisted?.state);
+    if (openTurn !== undefined) entry.open_turn = openTurn;
     if (
       inflightSource !== undefined &&
       (entry.source === undefined ||
@@ -1058,6 +1050,9 @@ export async function startClaudeCodeExtractor(
         ...(entry.raw_fallback !== undefined
           ? { jsonl_raw_fallback: entry.raw_fallback }
           : {}),
+        ...(entry.open_turn !== undefined
+          ? { jsonl_open_turn: entry.open_turn }
+          : {}),
       },
       updated_at: new Date().toISOString(),
     });
@@ -1068,68 +1063,6 @@ export async function startClaudeCodeExtractor(
     else delete cached.inflight_source;
     offsetMap.set(path, cached);
   }
-
-  async function appendRawFallbackFragments(
-    path: string,
-    snapshot: JsonlReadSnapshot,
-    throughOffset: number,
-    fallback: JsonlRawFallback,
-    generation: number,
-  ): Promise<number> {
-    return visitJsonlRawFragments(
-      path,
-      snapshot,
-      throughOffset,
-      fallback.next_fragment,
-      async (fragment, fragmentIndex) => {
-        const result = await processExtractorCandidate(
-          {
-            source: `fs:${path}`,
-            timestamp: new Date().toISOString(),
-            content: JSONL_RAW_FRAGMENT_CONTENT_PREFIX + fragment.base64,
-            metadata: {
-              capture_fragment: "oversized_jsonl_cluster",
-              fragment_schema: "jsonl_raw_v1",
-              extractor: CLAUDE_CODE_CHECKPOINT_NAMESPACE,
-              encoding: "base64",
-              source_generation: generation,
-              group_generation: fallback.group_generation,
-              fragment_group: captureDedupeKey("claude-code", [
-                "raw-jsonl-fragment-group-v1",
-                path,
-                fallback.group_generation,
-                fallback.cluster_start_offset,
-              ]),
-              cluster_start_offset: fallback.cluster_start_offset,
-              fragment_index: fragmentIndex,
-              byte_start: fragment.start_offset,
-              byte_through: fragment.through_offset,
-              byte_count: fragment.bytes,
-              sha256: fragment.sha256,
-            },
-            dedupe_key: captureDedupeKey("claude-code", [
-              "raw-jsonl-fragment-v1",
-              path,
-              generation,
-              fragment.start_offset,
-              fragment.through_offset,
-              fragment.sha256,
-            ]),
-          },
-          storage,
-          capturePolicy,
-        );
-        if (!result.accepted) {
-          throw new Error(`raw JSONL fragment rejected: ${result.reason}`);
-        }
-      },
-    );
-  }
-
-  // Per-file watermark: the highest byte_offset of a dropped-user line we've
-  // already logged. Without this, every chokidar `change` event re-walks the
-  // unconfirmed tail and re-detects the same drops, spamming warnings.
-  const dropWatermark = createBoundedResourceCache<number>();
 
   async function rewindChangedRead(
     path: string,
@@ -1170,15 +1103,9 @@ export async function startClaudeCodeExtractor(
         ? durableEntry.turn_index
         : (boundedPageStart?.turn_index ?? durableEntry.turn_index),
       source: makeJsonlCheckpointSource(current, generation),
+      ...openState(retryAtDurableBoundary ? durableEntry : boundedPageStart),
     };
-    const retryMetadata = retryAtDurableBoundary
-      ? durableEntry
-      : boundedPageStart;
-    if (retryMetadata?.raw_fallback !== undefined) {
-      retry.raw_fallback = retryMetadata.raw_fallback;
-    }
     await saveCheckpoint(path, retry, current);
-    dropWatermark.delete(path);
     log.warn("jsonl_read_retry", {
       path,
       retry_offset: retryOffset,
@@ -1239,16 +1166,12 @@ export async function startClaudeCodeExtractor(
           ? cur.turn_index
           : (boundedPageStart?.turn_index ?? cur.turn_index),
         source: makeJsonlCheckpointSource(sourceAtResume, generation),
+        ...openState(retryAtDurable ? cur : boundedPageStart),
       };
-      const resetMetadata = retryAtDurable ? cur : boundedPageStart;
-      if (resetMetadata?.raw_fallback !== undefined) {
-        reset.raw_fallback = resetMetadata.raw_fallback;
-      }
       cur = reset;
       // Persist the new generation before emitting anything. If this pass is
       // interrupted, replay uses the same deterministic generation key.
       await saveCheckpoint(path, cur, sourceAtResume);
-      dropWatermark.delete(path);
       log.warn("jsonl_source_reset", {
         path,
         classification: discontinuity,
@@ -1265,8 +1188,17 @@ export async function startClaudeCodeExtractor(
     // the latest durable boundary by the time control reaches the catch.
     let latestDurableEntry = cur;
     let latestDurableInspection = sourceAtResume;
-    const { turns, newOffset, droppedUsers, readSnapshot, firstUserOffset } =
-      await extractClaudeCodeTurns(path, cur.offset);
+    // A checkpoint that still names an inflight page was interrupted while
+    // storing it; replay that exact page so every segment gets its old key.
+    const replayThrough = cur.inflight_source?.page_through_offset;
+    const { turns, newOffset, readSnapshot, open, rawRecord } =
+      await extractClaudeCodeTurns(path, cur.offset, {
+        ...(cur.open_turn !== undefined ? { open: cur.open_turn } : {}),
+        ...(replayThrough !== undefined && replayThrough > cur.offset
+          ? { replayThrough }
+          : {}),
+        ...(cur.raw_fallback !== undefined ? { inRawRecord: true } : {}),
+      });
     try {
       await assertJsonlSourceSnapshotCurrent(path, sourceAtResume);
       const pageStart: ClaudeCodePageStart | undefined =
@@ -1293,123 +1225,31 @@ export async function startClaudeCodeExtractor(
           latestDurableInspection = durableStartInspection!;
         });
       }
-      let rawFallback = cur.raw_fallback;
-      if (
-        rawFallback !== undefined &&
-        readSnapshot !== undefined &&
-        firstUserOffset === cur.offset
-      ) {
-        const resumed: ClaudeCodeOffsetEntry = { ...cur };
-        delete resumed.raw_fallback;
-        const resumedInspection = readSnapshot.sourceAt(cur.offset);
-        await withJsonlReadSnapshot(path, readSnapshot, async () => {
-          await saveCheckpoint(
-            path,
-            resumed,
-            resumedInspection,
-            pageStart,
-            inflightInspection,
-          );
-        });
-        cur = resumed;
-        latestDurableEntry = offsetMap.get(path) ?? resumed;
-        latestDurableInspection = resumedInspection;
-        rawFallback = undefined;
-      }
-      const startsRawFallback =
-        rawFallback === undefined &&
-        readSnapshot !== undefined &&
-        newOffset === cur.offset &&
-        readSnapshot.size - cur.offset > MAX_JSONL_READ_BYTES;
-      if (
-        readSnapshot !== undefined &&
-        (rawFallback !== undefined || startsRawFallback)
-      ) {
-        const activeFallback = rawFallback ?? {
-          cluster_start_offset: cur.offset,
-          next_fragment: 0,
-          group_generation: cur.source?.generation ?? 0,
-        };
-        const resumesAtUser =
-          rawFallback !== undefined &&
-          firstUserOffset !== undefined &&
-          firstUserOffset > cur.offset;
-        const throughOffset = resumesAtUser
-          ? firstUserOffset
-          : readSnapshot.through_offset;
-        if (throughOffset > cur.offset) {
-          const rawInspection = readSnapshot.sourceAt(throughOffset);
-          const rawProof = readSnapshot.rangeAt(
-            readSnapshot.first_offset,
-            throughOffset,
-          );
-          let nextFragment = activeFallback.next_fragment;
-          await withJsonlReadSnapshot(path, rawProof, async () => {
-            nextFragment = await appendRawFallbackFragments(
-              path,
-              readSnapshot,
-              throughOffset,
-              activeFallback,
-              cur.source?.generation ?? 0,
-            );
-            const rawCheckpoint: ClaudeCodeOffsetEntry = {
+      if (readSnapshot !== undefined && rawRecord !== undefined) {
+        await storeOversizedRecordPage({
+          path,
+          snapshot: readSnapshot,
+          record: rawRecord,
+          fallback: cur.raw_fallback,
+          generation: cur.source?.generation ?? 0,
+          namespace: CLAUDE_CODE_CHECKPOINT_NAMESPACE,
+          extractor: "claude-code",
+          storage,
+          policy: capturePolicy,
+          log,
+          save: async (inspection, fallback) => {
+            const entry: ClaudeCodeOffsetEntry = {
               ...cur,
-              offset: throughOffset,
-              ...(resumesAtUser
-                ? {}
-                : {
-                    raw_fallback: {
-                      cluster_start_offset: activeFallback.cluster_start_offset,
-                      next_fragment: nextFragment,
-                      group_generation: activeFallback.group_generation,
-                    },
-                  }),
+              offset: inspection.boundary_offset,
             };
-            if (resumesAtUser) delete rawCheckpoint.raw_fallback;
-            await saveCheckpoint(path, rawCheckpoint, rawInspection, pageStart);
-            latestDurableEntry = offsetMap.get(path) ?? rawCheckpoint;
-            latestDurableInspection = rawInspection;
-          });
-          log.warn("oversized_cluster_fragmented", {
-            path,
-            cluster_start_offset: activeFallback.cluster_start_offset,
-            through_offset: throughOffset,
-            fragments_written: nextFragment - activeFallback.next_fragment,
-            resumed_at_user: resumesAtUser,
-          });
-          return;
-        }
-      }
-      const wm = dropWatermark.get(path) ?? -1;
-      const fresh = droppedUsers.filter((d) => d.byte_offset > wm);
-      if (fresh.length > 0) {
-        const session_id = deriveSessionId(path);
-        const prompts = fresh.filter((d) => d.classification === "prompt");
-        const injects = fresh.filter((d) => d.classification === "inject");
-        if (prompts.length > 0) {
-          log.warn("user_prompt_dropped_without_assistant_reply", {
-            session_id,
-            count: prompts.length,
-            classification: "prompt",
-            total_bytes: prompts.reduce((sum, d) => sum + d.byte_count, 0),
-            first_byte_offset: prompts[0]!.byte_offset,
-            last_byte_offset: prompts[prompts.length - 1]!.byte_offset,
-          });
-        }
-        if (injects.length > 0) {
-          log.debug("user_inject_dropped", {
-            session_id,
-            count: injects.length,
-            classification: "inject",
-            total_bytes: injects.reduce((sum, d) => sum + d.byte_count, 0),
-            first_byte_offset: injects[0]!.byte_offset,
-            last_byte_offset: injects[injects.length - 1]!.byte_offset,
-          });
-        }
-        let maxOffset = wm;
-        for (const d of fresh)
-          if (d.byte_offset > maxOffset) maxOffset = d.byte_offset;
-        dropWatermark.set(path, maxOffset);
+            if (fallback !== undefined) entry.raw_fallback = fallback;
+            else delete entry.raw_fallback;
+            await saveCheckpoint(path, entry, inspection, pageStart);
+            latestDurableEntry = offsetMap.get(path) ?? entry;
+            latestDurableInspection = inspection;
+          },
+        });
+        return;
       }
       let nextTurnIndex = cur.turn_index + 1;
       for (const turn of turns) {
@@ -1518,6 +1358,9 @@ export async function startClaudeCodeExtractor(
           offset: turn.byte_offset,
           turn_index: nextTurnIndex - 1,
           source: cur.source,
+          ...(open !== undefined && turn.byte_offset === newOffset
+            ? { open_turn: open }
+            : {}),
         };
         const turnInspection =
           readSnapshot?.sourceAt(turn.byte_offset) ?? sourceAtResume;
@@ -1543,10 +1386,11 @@ export async function startClaudeCodeExtractor(
         offset: newOffset,
         turn_index: nextTurnIndex - 1,
         source: cur.source,
+        ...(cur.raw_fallback !== undefined
+          ? { raw_fallback: cur.raw_fallback }
+          : {}),
+        ...(open !== undefined ? { open_turn: open } : {}),
       };
-      if (cur.raw_fallback !== undefined) {
-        pageCheckpoint.raw_fallback = cur.raw_fallback;
-      }
       const pageInspection =
         readSnapshot?.sourceAt(newOffset) ?? sourceAtResume;
       const persistPage = async () => {

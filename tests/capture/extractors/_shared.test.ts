@@ -281,6 +281,30 @@ describe("wireJsonlExtractor bounded startup", () => {
     ]);
   });
 
+  it("reports a window cut short by the byte budget and bounds a replay to an earlier page", async () => {
+    const prefix = mkdtempSync(join(tmpdir(), "echo-shared-replay-"));
+    dirs.push(prefix);
+    const path = join(prefix, "replay.jsonl");
+    const line = `${"x".repeat(1024 * 1024 - 1)}\n`;
+    writeFileSync(path, line.repeat(3));
+
+    const whole = await readJsonlTail(path, 0, silentLog);
+    expect(whole?.lines).toHaveLength(3);
+    expect(whole?.capped).toBe(false);
+
+    // A pass interrupted after reading two lines replays exactly those two,
+    // however far the file has grown since.
+    writeFileSync(path, line.repeat(6));
+    const replay = await readJsonlTail(path, 0, silentLog, 2 * line.length);
+    expect(replay?.lines).toHaveLength(2);
+    expect(replay?.snapshot?.through_offset).toBe(2 * line.length);
+    expect(replay?.capped).toBe(true);
+
+    const next = await readJsonlTail(path, 2 * line.length, silentLog);
+    expect(next?.lines).toHaveLength(4);
+    expect(next?.capped).toBe(false);
+  });
+
   it("exposes one oversized JSONL record as bounded, exact raw fragments", async () => {
     const prefix = mkdtempSync(join(tmpdir(), "echo-shared-read-budget-"));
     dirs.push(prefix);

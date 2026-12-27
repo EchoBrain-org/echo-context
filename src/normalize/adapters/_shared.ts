@@ -31,13 +31,25 @@ export function sha256Hex(input: string): string {
   return createHash('sha256').update(input, 'utf8').digest('hex');
 }
 
+/** What tells one stored exchange from another. Segments of a turn that
+ * hold only tool calls all read "USER: \n\nASSISTANT: ", so for an exchange
+ * with no assistant text the tool-call ids are part of its payload. */
+function payloadIdentity(event: CaptureEvent): string {
+  const calls = event.metadata?.['tool_calls'];
+  if (!event.content.endsWith('\n\nASSISTANT: ') || !Array.isArray(calls)) {
+    return event.content;
+  }
+  const ids = calls.map((call) => (call as { call_id?: unknown } | null)?.call_id);
+  return `${event.content}${JSON.stringify(ids)}`;
+}
+
 export function buildProvenance(
   event: CaptureEvent,
   extractorVersion: string,
 ): ProvenanceRef {
   return {
     source_event_id: event.id,
-    raw_payload_hash: sha256Hex(event.content),
+    raw_payload_hash: sha256Hex(payloadIdentity(event)),
     extractor_version: extractorVersion,
   };
 }

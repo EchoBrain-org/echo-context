@@ -4,6 +4,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -17,7 +18,7 @@ import {
   type CodexExtractorHandle,
 } from "../../../src/capture/extractors/codex.js";
 import {
-  JSONL_RAW_FRAGMENT_CONTENT_PREFIX,
+  JSONL_QUIET_MS,
   JsonlSourceChangedError,
   MAX_JSONL_READ_BYTES,
 } from "../../../src/capture/extractors/_shared.js";
@@ -506,29 +507,160 @@ describe("extractCodexTurns (pure)", () => {
     expect(r.newOffset).toBe(Buffer.byteLength(`${JSON.stringify(meta)}\n`));
   });
 
-  it("stops at a bounded page when one logical cluster exceeds the budget", async () => {
+  it("stores a cluster larger than the read window as readable segments of one turn", async () => {
     const huge = "x".repeat(1_500_000);
+    const turnId = "019f8b24-7fd7-79d2-831e-ebeb897a19a6";
     writeJsonl(path, [
       sessionMeta(),
-      userMsg("oversized question"),
-      assistantMsg(huge),
-      assistantMsg(huge),
-      assistantMsg(huge),
+      userMsg("oversized question", "2026-05-01T10:00:01.000Z", turnId),
+      assistantMsg(huge, "2026-05-01T10:00:02.000Z", turnId),
+      assistantMsg(huge, "2026-05-01T10:00:03.000Z", turnId),
+      assistantMsg(huge, "2026-05-01T10:00:04.000Z", turnId),
       taskComplete(),
       userMsg("bounded question"),
       assistantMsg("bounded answer"),
       taskComplete(),
     ]);
 
-    const prefix = await extractCodexTurns(path, 0);
-    const result = await extractCodexTurns(path, prefix.newOffset);
+    // The first window ends inside the turn, but the turn does not begin
+    // the window: read it again from its own start before cutting it.
+    const head = await extractCodexTurns(path, 0);
+    expect(head.turns).toEqual([]);
+    expect(head.newOffset).toBe(
+      Buffer.byteLength(`${JSON.stringify(sessionMeta())}\n`),
+    );
+    const first = await extractCodexTurns(path, head.newOffset, {
+      lastKnownCwd: head.cwd!,
+      lastKnownCodex: head.codex!,
+    });
 
-    expect(result.turns).toEqual([]);
-    expect(result.newOffset).toBe(prefix.newOffset);
-    expect(result.firstUserOffset).toBe(prefix.newOffset);
     expect(
-      result.readSnapshot!.through_offset - result.readSnapshot!.first_offset,
+      first.readSnapshot!.through_offset - first.readSnapshot!.first_offset,
     ).toBeLessThanOrEqual(MAX_JSONL_READ_BYTES);
+    expect(first.turns).toHaveLength(1);
+    expect(first.turns[0]).toMatchObject({
+      user_message: "oversized question",
+      assistant_message: `${huge}\n\n${huge}`,
+      logical_turn_id: turnId,
+      observation_kind: "original",
+    });
+    expect(first.newOffset).toBe(first.turns[0]!.byte_offset);
+    expect(first.newOffset).toBe(first.readSnapshot!.through_offset);
+    // The open turn carried between passes is identity only, never text.
+    expect(first.open).toMatchObject({
+      user_turn_id: turnId,
+      assistant_turn_id: turnId,
+    });
+    const carried = JSON.stringify(first.open);
+    expect(carried.length).toBeLessThan(1_000);
+    expect(carried).not.toContain("oversized question");
+    expect(carried).not.toContain("xxxx");
+
+    const second = await extractCodexTurns(path, first.newOffset, {
+      open: first.open!,
+      lastKnownCwd: first.cwd!,
+      lastKnownCodex: first.codex!,
+    });
+
+    expect(
+      second.turns.map((turn) => [
+        turn.user_message,
+        turn.assistant_message,
+        turn.logical_turn_id,
+      ]),
+    ).toEqual([
+      ["", huge, turnId],
+      ["bounded question", "bounded answer", undefined],
+    ]);
+    expect(second.turns[0]).toMatchObject({
+      observation_kind: "original",
+      occurred_at: first.turns[0]!.observed_at,
+      cwd: "/Users/x/proj",
+    });
+    expect(second.open).toBeUndefined();
+    expect(second.newOffset).toBe(readFileSync(path).byteLength);
+  });
+
+  it("stores a trailing cluster once the file has been quiet and continues the same turn", async () => {
+    const turnId = "019f8b24-7fd7-79d2-831e-ebeb897a19a6";
+    const quietSince = new Date(Date.now() - 2 * JSONL_QUIET_MS);
+    writeJsonl(path, [
+      sessionMeta(),
+      userMsg("hi", "2026-05-01T10:00:01.000Z", turnId),
+    ]);
+    utimesSync(path, quietSince, quietSince);
+    // A prompt with no reply yet is not a segment, however quiet the file.
+    expect((await extractCodexTurns(path, 0)).turns).toEqual([]);
+
+    appendJsonl(path, [
+      assistantMsg("first part", "2026-05-01T10:00:02.000Z", turnId),
+      functionCall("shell", "{}", "call_9"),
+    ]);
+    // Fresh writes: the turn may still be growing, so nothing is stored.
+    expect((await extractCodexTurns(path, 0)).turns).toEqual([]);
+
+    utimesSync(path, quietSince, quietSince);
+    const quiet = await extractCodexTurns(path, 0);
+    expect(quiet.turns).toHaveLength(1);
+    expect(quiet.turns[0]).toMatchObject({
+      user_message: "hi",
+      assistant_message: "first part",
+      logical_turn_id: turnId,
+      tool_calls: [{ name: "shell", call_id: "call_9" }],
+    });
+    expect(quiet.turns[0]!.tool_calls![0]).not.toHaveProperty("output");
+    expect(quiet.newOffset).toBe(readFileSync(path).byteLength);
+    expect(quiet.open).toMatchObject({
+      assistant_turn_id: turnId,
+      pending_tools: [{ call_id: "call_9", name: "shell" }],
+    });
+    const resume = {
+      open: quiet.open!,
+      lastKnownCwd: quiet.cwd!,
+      lastKnownCodex: quiet.codex!,
+    };
+
+    // Nothing new: the stored segment is not stored again.
+    expect(
+      await extractCodexTurns(path, quiet.newOffset, resume),
+    ).toMatchObject({ turns: [], newOffset: quiet.newOffset });
+
+    appendJsonl(path, [
+      functionCallOutput("call_9", "done"),
+      assistantMsg("second part", "2026-05-01T10:00:05.000Z", turnId),
+      taskComplete(),
+    ]);
+    const rest = await extractCodexTurns(path, quiet.newOffset, resume);
+    expect(rest.turns).toHaveLength(1);
+    expect(rest.turns[0]).toMatchObject({
+      user_message: "",
+      assistant_message: "second part",
+      logical_turn_id: turnId,
+      cwd: "/Users/x/proj",
+      // The output of the tool call the first segment stored.
+      tool_calls: [{ name: "shell", call_id: "call_9", output: "done" }],
+    });
+    expect(rest.open).toBeUndefined();
+    expect(rest.newOffset).toBe(readFileSync(path).byteLength);
+  });
+
+  it("stores a cluster that has tool calls but no assistant text", async () => {
+    writeJsonl(path, [
+      sessionMeta(),
+      userMsg("run it"),
+      functionCall("shell", "{}", "call_1"),
+      functionCallOutput("call_1", "ok"),
+      userMsg("never mind"),
+      assistantMsg("fine"),
+      taskComplete(),
+    ]);
+    const { turns } = await extractCodexTurns(path, 0);
+    expect(turns).toHaveLength(2);
+    expect(turns[0]).toMatchObject({
+      user_message: "run it",
+      assistant_message: "",
+      tool_calls: [{ name: "shell", call_id: "call_1", output: "ok" }],
+    });
   });
 
   it("emits the first cluster as a turn once a SECOND user arrives", async () => {
@@ -2746,60 +2878,45 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     expect(projected.atoms[0]?.time.observed_at).toBe("2026-07-22T15:00:00Z");
   });
 
-  it("preserves an oversized multi-line cluster exactly across a crash and restart", async () => {
+  it("stores a cluster larger than the read window as segments of one turn, exactly once, across a crash and restart", async () => {
     const huge = "x".repeat(1_500_000);
-    const metadataBytes = Buffer.from(`${JSON.stringify(sessionMeta())}\n`);
-    const oversizedBytes = Buffer.from(
-      [
-        userMsg("oversized question"),
-        assistantMsg(huge),
-        assistantMsg(huge),
-        assistantMsg(huge),
-        taskComplete(),
-      ]
-        .map((line) => JSON.stringify(line))
-        .join("\n") + "\n",
-    );
-    const boundedUserBytes = Buffer.from(
-      `${JSON.stringify(userMsg("bounded question"))}\n`,
-    );
-    const boundedRestBytes = Buffer.from(
-      [assistantMsg("bounded answer"), taskComplete()]
-        .map((line) => JSON.stringify(line))
-        .join("\n") + "\n",
-    );
-    const boundedBytes = Buffer.concat([boundedUserBytes, boundedRestBytes]);
-    const continuationBytes = Buffer.from(
-      `${JSON.stringify(assistantMsg("oversized continuation"))}\n`,
-    );
+    const turnId = "019f8b24-7fd7-79d2-831e-ebeb897a19a6";
+    const at = (second: number) => `2026-05-01T10:00:0${second}.000Z`;
+    const bytesOf = (lines: CodexLine[]) =>
+      Buffer.from(lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
+    const oversizedBytes = bytesOf([
+      sessionMeta(),
+      userMsg("oversized question", at(1), turnId),
+      assistantMsg(huge, at(2), turnId),
+      assistantMsg(huge, at(3), turnId),
+      assistantMsg(huge, at(4), turnId),
+    ]);
+    const closingBytes = bytesOf([
+      assistantMsg("oversized continuation", at(5), turnId),
+      taskComplete(at(6)),
+    ]);
+    const boundedUserBytes = bytesOf([userMsg("bounded question", at(7))]);
+    const boundedRestBytes = bytesOf([
+      assistantMsg("bounded answer", at(8)),
+      taskComplete(at(9)),
+    ]);
     expect(oversizedBytes.byteLength).toBeGreaterThan(MAX_JSONL_READ_BYTES);
-    const sourceBeforeBoundary = Buffer.concat([metadataBytes, oversizedBytes]);
-    const completedOversizedBytes = Buffer.concat([
-      oversizedBytes,
-      continuationBytes,
-    ]);
-    const source = Buffer.concat([
-      sourceBeforeBoundary,
-      continuationBytes,
-      boundedBytes,
-    ]);
-    writeFileSync(path, sourceBeforeBoundary);
+    writeFileSync(path, oversizedBytes);
+    const firstSegment = `USER: oversized question\n\nASSISTANT: ${huge}\n\n${huge}`;
+    const firstSegmentEnd = oversizedBytes.lastIndexOf("\n", -2) + 1;
+    const query = () =>
+      flaky.query({ source: `fs:${path}`, order: "asc", limit: 500 });
+    const checkpointOf = () =>
+      flaky.getCaptureCheckpoint({ extractor: "codex", resource: path });
 
-    const flaky = new AppendThenFailStorage(JSONL_RAW_FRAGMENT_CONTENT_PREFIX);
+    // Crash after the first segment is stored, before its checkpoint.
+    const flaky = new AppendThenFailStorage("oversized question");
     storage = flaky;
     handle = await startCodexExtractor(flaky, { sessionsPrefix });
     await handle.initialCatchUp;
     expect(handle.getHealth().state).toBe("unhealthy");
-    const crashed = await flaky.query({
-      source: `fs:${path}`,
-      order: "asc",
-      limit: 500,
-    });
-    const firstFragment = crashed.find(
-      (event) =>
-        event.metadata?.["capture_fragment"] === "oversized_jsonl_cluster",
-    );
-    expect(firstFragment).toBeDefined();
+    const crashed = await query();
+    expect(crashed.map((event) => event.content)).toEqual([firstSegment]);
 
     await handle.stop();
     handle = null;
@@ -2810,80 +2927,46 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
       state: "healthy",
       errorCount: 0,
     });
+    expect((await query()).map((event) => event.id)).toEqual([crashed[0]!.id]);
+    const activeCheckpoint = await checkpointOf();
+    expect(activeCheckpoint?.position).toBe(firstSegmentEnd);
+    expect(activeCheckpoint?.state).not.toHaveProperty("jsonl_raw_fallback");
+    // The open turn rides in the checkpoint as identity, never as text.
+    expect(activeCheckpoint?.state["jsonl_open_turn"]).toMatchObject({
+      assistant_turn_id: turnId,
+    });
+    expect(JSON.stringify(activeCheckpoint?.state)).not.toContain("xxxx");
+    expect(JSON.stringify(activeCheckpoint?.state)).not.toContain(
+      "oversized question",
+    );
 
-    const activeEvents = await flaky.query({
-      source: `fs:${path}`,
-      order: "asc",
-      limit: 500,
-    });
-    const raw = expectExactRawJsonlFragments({
-      events: activeEvents,
-      expected: oversizedBytes,
-      expectedExtractor: "codex",
-      expectedStart: metadataBytes.byteLength,
-    });
-    expect(raw.ids.filter((id) => id === firstFragment!.id)).toHaveLength(1);
-    const activeCheckpoint = await flaky.getCaptureCheckpoint({
-      extractor: "codex",
-      resource: path,
-    });
-    expect(activeCheckpoint?.position).toBe(sourceBeforeBoundary.byteLength);
-    expect(activeCheckpoint?.state).toHaveProperty("jsonl_raw_fallback");
-
-    const idsBeforeBoundaryRestart = activeEvents
-      .map((event) => event.id)
-      .sort();
     await handle.stop();
     handle = null;
     handle = await startCodexExtractor(flaky, { sessionsPrefix });
     await handle.initialCatchUp;
-    expect(handle.getHealth()).toMatchObject({
-      state: "healthy",
-      errorCount: 0,
-    });
-    const boundaryRestarted = await flaky.query({
-      source: `fs:${path}`,
-      order: "asc",
-      limit: 500,
-    });
-    expect(boundaryRestarted.map((event) => event.id).sort()).toEqual(
-      idsBeforeBoundaryRestart,
-    );
-    const boundaryRestartedCheckpoint = await flaky.getCaptureCheckpoint({
-      extractor: "codex",
-      resource: path,
-    });
-    expect(boundaryRestartedCheckpoint?.state["jsonl_raw_fallback"]).toEqual(
-      activeCheckpoint?.state["jsonl_raw_fallback"],
+    expect((await query()).map((event) => event.id)).toEqual([crashed[0]!.id]);
+    expect((await checkpointOf())?.state["jsonl_open_turn"]).toEqual(
+      activeCheckpoint?.state["jsonl_open_turn"],
     );
 
+    // The turn closes, and the next prompt arrives only partly written.
     const partialUserLength = Math.floor(boundedUserBytes.byteLength / 2);
     appendFileSync(
       path,
       Buffer.concat([
-        continuationBytes,
+        closingBytes,
         boundedUserBytes.subarray(0, partialUserLength),
       ]),
     );
-    const partialCheckpointPosition =
-      sourceBeforeBoundary.byteLength + continuationBytes.byteLength;
-    await waitFor(async () => {
-      const checkpoint = await flaky.getCaptureCheckpoint({
-        extractor: "codex",
-        resource: path,
-      });
-      return checkpoint?.position === partialCheckpointPosition;
-    });
-    const partialCheckpoint = await flaky.getCaptureCheckpoint({
-      extractor: "codex",
-      resource: path,
-    });
-    expect(partialCheckpoint?.state).toHaveProperty("jsonl_raw_fallback");
-    expect(
-      (await flaky.query({ source: `fs:${path}`, limit: 500 })).some((event) =>
-        event.content.includes("bounded question"),
-      ),
-    ).toBe(false);
+    const closedLength = oversizedBytes.byteLength + closingBytes.byteLength;
+    await waitFor(
+      async () => (await checkpointOf())?.position === closedLength,
+    );
+    expect((await query()).map((event) => event.content)).toEqual([
+      firstSegment,
+      `USER: \n\nASSISTANT: ${huge}\n\noversized continuation`,
+    ]);
+    expect((await checkpointOf())?.state).not.toHaveProperty("jsonl_open_turn");
 
     appendFileSync(
       path,
@@ -2892,38 +2975,33 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
         boundedRestBytes,
       ]),
     );
-    await waitFor(async () => {
-      const checkpoint = await flaky.getCaptureCheckpoint({
-        extractor: "codex",
-        resource: path,
-      });
-      return checkpoint?.position === source.byteLength;
-    });
-    const events = await flaky.query({
-      source: `fs:${path}`,
-      order: "asc",
-      limit: 500,
-    });
-    expectExactRawJsonlFragments({
-      events,
-      expected: completedOversizedBytes,
-      expectedExtractor: "codex",
-      expectedStart: metadataBytes.byteLength,
-    });
-    const semantic = events.filter(
-      (event) =>
-        event.content === "USER: bounded question\n\nASSISTANT: bounded answer",
+    const sourceLength =
+      closedLength + boundedUserBytes.byteLength + boundedRestBytes.byteLength;
+    await waitFor(
+      async () => (await checkpointOf())?.position === sourceLength,
     );
-    expect(semantic).toHaveLength(1);
-    expect(semantic[0]?.metadata?.["turn_index"]).toBe(0);
-    const checkpoint = await flaky.getCaptureCheckpoint({
-      extractor: "codex",
-      resource: path,
-    });
-    expect(checkpoint?.position).toBe(source.byteLength);
-    expect(checkpoint?.state).not.toHaveProperty("jsonl_raw_fallback");
+    const events = await query();
+    expect(events.map((event) => event.content)).toEqual([
+      firstSegment,
+      `USER: \n\nASSISTANT: ${huge}\n\noversized continuation`,
+      "USER: bounded question\n\nASSISTANT: bounded answer",
+    ]);
+    expect(
+      events.map((event) => [
+        event.metadata?.["logical_turn_id"],
+        event.metadata?.["turn_index"],
+      ]),
+    ).toEqual([
+      [turnId, 0],
+      [turnId, 1],
+      [undefined, 2],
+    ]);
+    expect(
+      events.some(
+        (event) => event.metadata?.["capture_fragment"] !== undefined,
+      ),
+    ).toBe(false);
 
-    const idsBeforeCleanRestart = events.map((event) => event.id).sort();
     await handle.stop();
     handle = null;
     handle = await startCodexExtractor(flaky, { sessionsPrefix });
@@ -2932,15 +3010,82 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
       state: "healthy",
       errorCount: 0,
     });
-    const restarted = await flaky.query({
-      source: `fs:${path}`,
-      order: "asc",
-      limit: 500,
-    });
-    expect(restarted.map((event) => event.id).sort()).toEqual(
-      idsBeforeCleanRestart,
+    expect((await query()).map((event) => event.id)).toEqual(
+      events.map((event) => event.id),
     );
   }, 20_000);
+
+  it("stores a trailing cluster after the quiet period, exactly once across a crash and later growth", async () => {
+    const turnId = "019f8b24-7fd7-79d2-831e-ebeb897a19a6";
+    const at = (second: number) => `2026-05-01T10:00:0${second}.000Z`;
+    writeJsonl(path, [
+      sessionMeta(),
+      userMsg("Q1", at(1), turnId),
+      assistantMsg("partial answer", at(2), turnId),
+    ]);
+    const query = () => flaky.query({ source: `fs:${path}`, order: "asc" });
+
+    // A file still being written keeps its open turn unread.
+    const flaky = new AppendThenFailStorage("partial answer");
+    storage = flaky;
+    handle = await startCodexExtractor(flaky, { sessionsPrefix });
+    await handle.initialCatchUp;
+    expect(await query()).toEqual([]);
+    await handle.stop();
+    handle = null;
+
+    // Quiet: the segment is stored, and the daemon dies before its checkpoint.
+    const quietSince = new Date(Date.now() - 2 * JSONL_QUIET_MS);
+    utimesSync(path, quietSince, quietSince);
+    handle = await startCodexExtractor(flaky, { sessionsPrefix });
+    await handle.initialCatchUp;
+    expect(handle.getHealth().state).toBe("unhealthy");
+    const crashed = await query();
+    expect(crashed.map((event) => event.content)).toEqual([
+      "USER: Q1\n\nASSISTANT: partial answer",
+    ]);
+    await handle.stop();
+    handle = null;
+
+    // The session carries on before the daemon is back.
+    appendJsonl(path, [
+      assistantMsg("later text", at(3), turnId),
+      taskComplete(at(4)),
+      userMsg("Q2", at(5)),
+      assistantMsg("A2", at(6)),
+      taskComplete(at(7)),
+    ]);
+    flaky.allowCheckpoints();
+    handle = await startCodexExtractor(flaky, { sessionsPrefix });
+    await handle.initialCatchUp;
+    expect(handle.getHealth()).toMatchObject({
+      state: "healthy",
+      errorCount: 0,
+    });
+    const events = await query();
+    expect(events.map((event) => event.content)).toEqual([
+      "USER: Q1\n\nASSISTANT: partial answer",
+      "USER: \n\nASSISTANT: later text",
+      "USER: Q2\n\nASSISTANT: A2",
+    ]);
+    expect(events[0]!.id).toBe(crashed[0]!.id);
+    expect(events.map((event) => event.metadata?.["logical_turn_id"])).toEqual([
+      turnId,
+      turnId,
+      undefined,
+    ]);
+    // Segments of one turn stay apart in grouped discovery.
+    const projected = projectLogicalTurns(
+      events.map((event) => normalizeEvent(event)!),
+    );
+    expect(projected.atoms).toHaveLength(3);
+    const checkpoint = await flaky.getCaptureCheckpoint({
+      extractor: "codex",
+      resource: path,
+    });
+    expect(checkpoint?.position).toBe(readFileSync(path).byteLength);
+    expect(checkpoint?.state).not.toHaveProperty("jsonl_open_turn");
+  });
 
   it("preserves one JSONL record larger than a read page before resuming turns", async () => {
     const oversizedRecord = Buffer.from(

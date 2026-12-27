@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeEvent } from '../../../src/context-adapters/normalization.js';
+import { projectLogicalTurns } from '../../../src/normalize/logical-turns.js';
 import { claudeCodeFixture } from '../fixtures/claude-code.js';
 
 describe('claude-code adapter', () => {
@@ -122,5 +123,40 @@ describe('claude-code adapter', () => {
     expect(out.provenance.source_event_id).toBe(claudeCodeFixture.id);
     expect(out.provenance.extractor_version).toBe('claude-code@2');
     expect(out.provenance.raw_payload_hash).toMatch(/^[0-9a-f]{64}$/);
+  });
+});
+
+describe('claude-code adapter: segments of one turn', () => {
+  const segment = (id: string, content: string, callIds: string[]) => {
+    const atom = normalizeEvent({
+      ...claudeCodeFixture,
+      id,
+      content,
+      metadata: {
+        ...claudeCodeFixture.metadata,
+        logical_turn_id: 'turn-1',
+        observation_kind: 'original',
+        tool_calls: callIds.map((call_id) => ({ name: 'Bash', call_id })),
+      },
+    });
+    if (atom === null) throw new Error('expected adapter to match');
+    return atom;
+  };
+
+  it('accepts a continuation: an empty USER part and the assistant text', () => {
+    const atom = segment('e1', 'USER: \n\nASSISTANT: carried on', []);
+    expect(atom.action.input).toBe('');
+    expect(atom.action.output).toBe('carried on');
+  });
+
+  it('keeps tool-only segments apart by their tool calls, and a copy collapsed', () => {
+    const empty = 'USER: \n\nASSISTANT: ';
+    const projected = projectLogicalTurns([
+      segment('e1', empty, ['call-a']),
+      segment('e2', empty, ['call-b']),
+      segment('e3', empty, ['call-b']),
+    ]);
+    expect(projected.atoms.map((atom) => atom.id).sort()).toEqual(['e1', 'e2']);
+    expect(projected.collapsed_observation_count).toBe(1);
   });
 });
