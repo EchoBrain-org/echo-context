@@ -493,7 +493,6 @@ export async function extractClaudeCodeTurns(
     turn: ClaudeCodeOpenTurn;
     /** Empty for a segment that continues an already stored turn. */
     userText: string;
-    startOffset: number;
     timestamp: string;
     assistantTexts: string[];
     lastLineEndOffset: number;
@@ -510,7 +509,6 @@ export async function extractClaudeCodeTurns(
       : {
           turn: { ...resume.open },
           userText: "",
-          startOffset: lastByteOffset,
           timestamp: resume.open.at,
           assistantTexts: [],
           lastLineEndOffset: lastByteOffset,
@@ -714,7 +712,6 @@ export async function extractClaudeCodeTurns(
       pending = {
         turn: { thread_kind: threadKind, initiator, at },
         userText: parsed.text,
-        startOffset: lineStartOffset,
         timestamp: at,
         assistantTexts: [],
         lastLineEndOffset: lineEndOffset,
