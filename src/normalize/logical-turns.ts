@@ -10,7 +10,9 @@ export interface LogicalTurnProjection {
   inherited_only_count: number;
 }
 
-function logicalKey(atom: NormalizedContextEvent): string | undefined {
+/** The identity under which observations collapse, or undefined when the
+ * observation carries no trustworthy identity and stays a physical row. */
+export function logicalTurnKey(atom: NormalizedContextEvent): string | undefined {
   const conversation = atom.conversation;
   if (
     conversation === undefined ||
@@ -71,7 +73,7 @@ export function projectLogicalTurns(
   const groups = new Map<string, NormalizedContextEvent[]>();
   const unkeyed: NormalizedContextEvent[] = [];
   for (const atom of observations) {
-    const key = logicalKey(atom);
+    const key = logicalTurnKey(atom);
     if (key === undefined) {
       unkeyed.push(atom);
       continue;
