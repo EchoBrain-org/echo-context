@@ -602,6 +602,7 @@ describe("wireJsonlExtractor bounded startup", () => {
 describe("segmentParts", () => {
   const segment = (user_message: string, assistant_message: string) => ({
     turn_index: 3,
+    timestamp: "2026-05-01T10:00:02Z",
     user_message,
     assistant_message,
     had_tool_use: true,
@@ -611,52 +612,51 @@ describe("segmentParts", () => {
     tool_call_total: 1,
     files_referenced: ["/a"],
     thinking: "hm",
+    open: { at: "2026-05-01T10:00:02Z" },
+    ...({} as { parts_after?: number }),
   });
 
   it("stores a segment whose text fits the budget as itself", () => {
-    const whole = segment("q", "x".repeat(MAX_SEGMENT_TEXT_CHARS - 1));
+    const whole = segment("q", "x".repeat(MAX_SEGMENT_TEXT_CHARS));
     expect(segmentParts(whole)).toEqual([whole]);
   });
 
-  it("cuts text over the budget into ordered parts that lose nothing and say the metadata once", () => {
-    const user = "u".repeat(MAX_SEGMENT_TEXT_CHARS + 10);
-    const assistant = "a".repeat(2 * MAX_SEGMENT_TEXT_CHARS);
-    const whole = segment(user, assistant);
-    const parts = segmentParts(whole);
+  it.each(["user_message", "assistant_message"] as const)(
+    "stores one record's %s over the budget as ordered parts that lose nothing",
+    (side) => {
+      const text = "a".repeat(2 * MAX_SEGMENT_TEXT_CHARS + 10);
+      const whole =
+        side === "user_message" ? segment(text, "") : segment("", text);
+      const parts = segmentParts(whole);
 
-    expect(parts.map((part) => part.turn_index)).toEqual([3, 4, 5, 6]);
-    for (const part of parts) {
+      expect(parts.map((part) => part[side]).join("")).toBe(text);
+      expect(parts.map((part) => part[side].length)).toEqual([
+        MAX_SEGMENT_TEXT_CHARS,
+        MAX_SEGMENT_TEXT_CHARS,
+        10,
+      ]);
+      // Told apart at one end offset, and stamped in order ending at the
+      // segment's own time: storage and waiters go by the timestamp.
       expect(
-        part.user_message.length + part.assistant_message.length,
-      ).toBeLessThanOrEqual(MAX_SEGMENT_TEXT_CHARS);
-      expect(part).toMatchObject({ byte_offset: 99, logical_turn_id: "t1" });
-    }
-    // The prompt is stored to its end before the reply starts.
-    expect(parts.map((part) => part.user_message).join("")).toBe(user);
-    expect(parts.map((part) => part.assistant_message).join("")).toBe(
-      assistant,
-    );
-    expect(parts[0]!.assistant_message).toBe("");
-    expect(parts[1]!.user_message).toBe("u".repeat(10));
-    expect(parts[2]!.user_message).toBe("");
-    for (const part of parts.slice(0, -1)) {
-      expect(part.had_tool_use).toBe(false);
-      for (const key of [
-        "tool_calls",
-        "tool_call_total",
-        "files_referenced",
-        "thinking",
-      ]) {
-        expect(part).not.toHaveProperty(key);
+        parts.map((part) => [part.turn_index, part.parts_after, part.timestamp]),
+      ).toEqual([
+        [3, 2, "2026-05-01T10:00:01.998Z"],
+        [4, 1, "2026-05-01T10:00:01.999Z"],
+        [5, undefined, "2026-05-01T10:00:02Z"],
+      ]);
+      // What the segment says once stays with its last event.
+      for (const part of parts.slice(0, -1)) {
+        expect(part).toMatchObject({
+          byte_offset: 99,
+          logical_turn_id: "t1",
+          had_tool_use: false,
+        });
+        for (const key of ["tool_calls", "files_referenced", "thinking", "open"])
+          expect(part).not.toHaveProperty(key);
       }
-    }
-    expect(parts[3]).toEqual({
-      ...whole,
-      turn_index: 6,
-      user_message: "",
-      assistant_message: parts[3]!.assistant_message,
-    });
-  });
+      expect(parts[2]).toEqual({ ...whole, turn_index: 5, [side]: "a".repeat(10) });
+    },
+  );
 
   it("never cuts a surrogate pair in half", () => {
     const text = `${"x".repeat(MAX_SEGMENT_TEXT_CHARS - 1)}\u{1F600}${"y".repeat(8)}`;

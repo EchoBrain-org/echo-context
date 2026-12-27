@@ -22,7 +22,6 @@ import {
   JSONL_QUIET_MS,
   JsonlSourceChangedError,
   MAX_JSONL_READ_BYTES,
-  MAX_SEGMENT_TEXT_CHARS,
 } from "../../../src/capture/extractors/_shared.js";
 import { projectLogicalTurns } from "../../../src/normalize/logical-turns.js";
 import type { CaptureEvent, EventId } from "../../../src/storage/interface.js";
@@ -2890,59 +2889,6 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     restoreFsPaths(originalFsPaths);
     rmSync(dir, { recursive: true, force: true });
   });
-
-  it("stores a quiet turn whose prompt nearly fills the read window as events storage accepts", async () => {
-    const turnId = "019f8b24-7fd7-79d2-831e-ebeb897a19a6";
-    const lines = (prompt: string) =>
-      [
-        sessionMeta(),
-        userMsg(prompt, "2026-05-01T10:00:01.000Z", turnId),
-        assistantMsg("answer", "2026-05-01T10:00:02.000Z", turnId),
-      ]
-        .map((line) => JSON.stringify(line))
-        .join("\n") + "\n";
-    // Every record fits the read window, and so does the whole file; the
-    // event that held all of its text would not fit storage's event budget.
-    const prompt = "x".repeat(
-      MAX_JSONL_READ_BYTES - 10 - Buffer.byteLength(lines("")),
-    );
-    writeFileSync(path, lines(prompt));
-    const quietSince = new Date(Date.now() - 2 * JSONL_QUIET_MS);
-    utimesSync(path, quietSince, quietSince);
-
-    handle = await startCodexExtractor(storage, { sessionsPrefix });
-    await handle.initialCatchUp;
-
-    expect(handle.getHealth()).toMatchObject({ lastError: null, errorCount: 0 });
-    const events = (await storage.query({ order: "asc", limit: 500 })).sort(
-      (a, b) =>
-        (a.metadata!["turn_index"] as number) -
-        (b.metadata!["turn_index"] as number),
-    );
-    const texts = events.map((event) => event.content);
-    expect(texts.length).toBe(
-      Math.ceil((prompt.length + "answer".length) / MAX_SEGMENT_TEXT_CHARS),
-    );
-    for (const text of texts) {
-      expect(text.length).toBeLessThanOrEqual(MAX_SEGMENT_TEXT_CHARS + 32);
-    }
-    // The prompt runs through every event; the reply follows in the last.
-    const split = texts.map((text) => text.slice(6).split("\n\nASSISTANT: "));
-    expect(split.map(([user]) => user).join("")).toBe(prompt);
-    expect(split.map(([, assistant]) => assistant)).toEqual([
-      ...texts.slice(1).map(() => ""),
-      "answer",
-    ]);
-    expect(
-      new Set(events.map((event) => event.metadata?.["logical_turn_id"])),
-    ).toEqual(new Set([turnId]));
-    const checkpoint = await storage.getCaptureCheckpoint({
-      extractor: "codex",
-      resource: path,
-    });
-    expect(checkpoint?.position).toBe(readFileSync(path).byteLength);
-    expect(checkpoint?.state).toHaveProperty("jsonl_open_turn");
-  }, 20_000);
 
   it("accepts its configured custom sessions root without widening the global fs allowlist", async () => {
     resetAllowlist();

@@ -947,12 +947,14 @@ describe("extractClaudeCodeTurns (pure)", () => {
 
   it("stores a cluster larger than the read window as readable segments of one turn", async () => {
     const path = join(dir, "sess.jsonl");
-    const huge = "x".repeat(1_500_000);
-    writeJsonlFresh(path, [
+    // Records of 1.5 MB whose text stays inside one event's text budget.
+    const huge = "x".repeat(100_000);
+    const bulk = { bulk: "b".repeat(1_400_000) };
+    writeJsonlFresh<unknown>(path, [
       userText("s1", "u1", "oversized question"),
-      assistantText("s1", "a1", huge),
-      assistantText("s1", "a2", huge),
-      assistantText("s1", "a3", huge),
+      { ...assistantText("s1", "a1", huge), ...bulk },
+      { ...assistantText("s1", "a2", huge), ...bulk },
+      { ...assistantText("s1", "a3", huge), ...bulk },
       userText("s1", "u2", "bounded question"),
       assistantEndTurn("s1", "a4", "bounded answer"),
     ]);
@@ -962,29 +964,13 @@ describe("extractClaudeCodeTurns (pure)", () => {
     expect(
       first.readSnapshot!.through_offset - first.readSnapshot!.first_offset,
     ).toBeLessThanOrEqual(MAX_JSONL_READ_BYTES);
-    // One segment, whose text takes several events: each within the text
-    // budget, all ending where the segment ends, nothing lost between them.
-    const textOf = (turns: typeof first.turns) => [
-      turns.map((turn) => turn.user_message).join(""),
-      turns.map((turn) => turn.assistant_message).join(""),
-    ];
-    expect(first.turns).toHaveLength(
-      Math.ceil((18 + 2 * huge.length + 2) / MAX_SEGMENT_TEXT_CHARS),
-    );
-    expect(textOf(first.turns)).toEqual([
-      "oversized question",
-      `${huge}\n\n${huge}`,
-    ]);
-    for (const [index, part] of first.turns.entries()) {
-      expect(part).toMatchObject({
-        logical_turn_id: "u1",
-        turn_index: index,
-        byte_offset: first.newOffset,
-      });
-      expect(
-        part.user_message.length + part.assistant_message.length,
-      ).toBeLessThanOrEqual(MAX_SEGMENT_TEXT_CHARS);
-    }
+    expect(first.turns).toHaveLength(1);
+    expect(first.turns[0]).toMatchObject({
+      user_message: "oversized question",
+      assistant_message: `${huge}\n\n${huge}`,
+      logical_turn_id: "u1",
+    });
+    expect(first.newOffset).toBe(first.turns[0]!.byte_offset);
     expect(first.newOffset).toBe(first.readSnapshot!.through_offset);
     // The open turn carried between passes is identity only, never text.
     expect(first.open).toMatchObject({ logical_turn_id: "u1" });
@@ -997,16 +983,16 @@ describe("extractClaudeCodeTurns (pure)", () => {
       open: first.open!,
     });
 
-    const bounded = second.turns.pop()!;
-    expect(textOf(second.turns)).toEqual(["", huge]);
-    expect(new Set(second.turns.map((turn) => turn.logical_turn_id))).toEqual(
-      new Set(["u1"]),
-    );
-    expect(bounded).toMatchObject({
-      user_message: "bounded question",
-      assistant_message: "bounded answer",
-      logical_turn_id: "u2",
-    });
+    expect(
+      second.turns.map((turn) => [
+        turn.user_message,
+        turn.assistant_message,
+        turn.logical_turn_id,
+      ]),
+    ).toEqual([
+      ["", huge, "u1"],
+      ["bounded question", "bounded answer", "u2"],
+    ]);
     expect(second.turns[0]!.occurred_at).toBe(first.turns[0]!.observed_at);
     expect(second.open).toBeUndefined();
     expect(second.newOffset).toBe(readFileSync(path).byteLength);
@@ -1723,7 +1709,10 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
   it("stores a turn whose text nearly fills the read window as events storage accepts, exactly once across a crash between them", async () => {
     const path = join(projDir, "window-of-text.jsonl");
     const lines = (answer: string) =>
-      [userText("s1", "u1", "q"), assistantEndTurn("s1", "a1", answer)]
+      [
+        userText("s1", "u1", "q", "2026-04-30T10:00:00Z"),
+        assistantEndTurn("s1", "a1", answer, "2026-04-30T10:00:09Z"),
+      ]
         .map((line) => JSON.stringify(line))
         .join("\n") + "\n";
     // Every record fits the read window, and so does the whole file; the
@@ -1732,17 +1721,14 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
       MAX_JSONL_READ_BYTES - 10 - Buffer.byteLength(lines("")),
     );
     writeFileSync(path, lines(answer));
-    const stored = async () =>
-      (await flaky.query({ order: "asc", limit: 500 })).sort(
-        (a, b) =>
-          (a.metadata!["turn_index"] as number) -
-          (b.metadata!["turn_index"] as number),
-      );
+    // Storage's own order, by timestamp: the order a reader gets.
+    const stored = () => flaky.query({ order: "asc", limit: 500 });
     const checkpointOf = () =>
       flaky.getCaptureCheckpoint({ extractor: "claude_code", resource: path });
 
-    // Crash after the first event of the turn is stored.
-    const flaky = new AppendThenFailStorage("USER: q");
+    // The prompt is one segment; the reply is one record over the text
+    // budget, stored as parts. Crash after the first part is stored.
+    const flaky = new AppendThenFailStorage("ASSISTANT: x");
     storage = flaky;
     handle = await startClaudeCodeExtractor(flaky, { projectsPrefix });
     await handle.initialCatchUp;
@@ -1750,8 +1736,14 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
       "synthetic crash after append before checkpoint",
     );
     const crashed = await stored();
-    expect(crashed).toHaveLength(1);
-    expect((await checkpointOf())?.position).toBe(0);
+    expect(crashed.map((event) => event.content.slice(0, 22))).toEqual([
+      "USER: q\n\nASSISTANT: ",
+      "USER: \n\nASSISTANT: xxx",
+    ]);
+    // The prompt's segment is durable; the reply's is not until its last part.
+    expect((await checkpointOf())?.position).toBe(
+      Buffer.byteLength(lines("").split("\n")[0]!) + 1,
+    );
 
     await handle.stop();
     handle = null;
@@ -1761,9 +1753,11 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     expect(handle.getHealth()).toMatchObject({ lastError: null, errorCount: 0 });
     const events = await stored();
     expect(events).toHaveLength(
-      Math.ceil((1 + answer.length) / MAX_SEGMENT_TEXT_CHARS),
+      1 + Math.ceil(answer.length / MAX_SEGMENT_TEXT_CHARS),
     );
-    expect(events[0]!.id).toBe(crashed[0]!.id);
+    expect(events.slice(0, 2).map((event) => event.id)).toEqual(
+      crashed.map((event) => event.id),
+    );
     const texts = events.map((event) => event.content);
     for (const text of texts) {
       expect(text.length).toBeLessThanOrEqual(MAX_SEGMENT_TEXT_CHARS + 32);

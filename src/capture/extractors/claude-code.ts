@@ -30,6 +30,7 @@ import {
   inspectJsonlCheckpointProof,
   inspectJsonlSource,
   JSONL_QUIET_MS,
+  MAX_SEGMENT_TEXT_CHARS,
   makeJsonlCheckpointSource,
   readJsonlTail,
   readJsonlCheckpointSource,
@@ -71,6 +72,10 @@ export interface ClaudeCodeTurn {
   timestamp: string;
   had_tool_use: boolean;
   byte_offset: number;
+  /** Set on all but the last event of one record stored as several. */
+  parts_after?: number;
+  /** The turn this segment leaves open, for the checkpoint at its end. */
+  open?: ClaudeCodeOpenTurn;
   repo_root?: string;
   files_referenced?: string[];
   tool_calls?: ToolCall[];
@@ -495,6 +500,8 @@ export async function extractClaudeCodeTurns(
     turn: ClaudeCodeOpenTurn;
     /** Empty for a segment that continues an already stored turn. */
     userText: string;
+    /** Prompt plus reply text so far, counted as it will be stored. */
+    textChars: number;
     timestamp: string;
     assistantTexts: string[];
     lastLineEndOffset: number;
@@ -505,21 +512,24 @@ export async function extractClaudeCodeTurns(
     thinking: string[];
     model?: string;
   }
+  /** The cluster that carries on, from `offset`, the turn `open` left there. */
+  const resumed = (open: ClaudeCodeOpenTurn, offset: number): PendingCluster => ({
+    turn: { ...open },
+    userText: "",
+    textChars: 0,
+    timestamp: open.at,
+    assistantTexts: [],
+    lastLineEndOffset: offset,
+    hadTool: false,
+    files: [],
+    toolUses: [],
+    toolResults: [],
+    thinking: [],
+  });
+  // The open turn an unfinished continuation was resumed from.
+  let resumedFrom = resume.open;
   let pending: PendingCluster | null =
-    resume.open === undefined
-      ? null
-      : {
-          turn: { ...resume.open },
-          userText: "",
-          timestamp: resume.open.at,
-          assistantTexts: [],
-          lastLineEndOffset: lastByteOffset,
-          hadTool: false,
-          files: [],
-          toolUses: [],
-          toolResults: [],
-          thinking: [],
-        };
+    resumedFrom === undefined ? null : resumed(resumedFrom, lastByteOffset);
   let lineStartOffset = firstLineOffset;
   // Everything before this offset is stored or needs no storing. An open
   // cluster stays behind it, and is re-read, until a segment is emitted.
@@ -629,6 +639,23 @@ export async function extractClaudeCodeTurns(
     confirmedThroughOffset = endOffset;
   }
 
+  /** Store the open cluster as a segment of a turn that goes on; the turn's
+   *  identity then rides in the checkpoint so the next segment joins it. */
+  function cut(p: PendingCluster, endOffset: number): ClaudeCodeOpenTurn {
+    emitPending(p, endOffset);
+    const resolved = new Set(p.toolResults.map((r) => r.tool_use_id));
+    const waiting = [...(p.turn.pending_tools ?? []), ...p.toolUses]
+      .filter((use) => !resolved.has(use.id))
+      .slice(-MAX_TOOL_CALLS_PER_TURN)
+      .map(({ id, name }) => ({ id, name }));
+    const open: ClaudeCodeOpenTurn = { ...p.turn, at: p.timestamp };
+    if (waiting.length > 0) open.pending_tools = waiting;
+    else delete open.pending_tools;
+    turns[turns.length - 1]!.open = open;
+    resumedFrom = open;
+    return open;
+  }
+
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
     const line = lines[lineIndex]!;
     const lineEndOffset = lineEndOffsets[lineIndex]!;
@@ -714,6 +741,7 @@ export async function extractClaudeCodeTurns(
       pending = {
         turn: { thread_kind: threadKind, initiator, at },
         userText: parsed.text,
+        textChars: parsed.text.length,
         timestamp: at,
         assistantTexts: [],
         lastLineEndOffset: lineEndOffset,
@@ -740,8 +768,17 @@ export async function extractClaudeCodeTurns(
         log.warn("orphan_assistant", { session_id });
         markSafeThrough(lineEndOffset);
       } else {
+        // A segment's text stays within one event's budget: cut before the
+        // record that would take it past, as a full window cuts.
+        if (
+          pending.textChars > 0 &&
+          pending.textChars + parsed.text.length > MAX_SEGMENT_TEXT_CHARS
+        ) {
+          pending = resumed(cut(pending, lineStartOffset), lineStartOffset);
+        }
         reconcilePendingLineage(parsed);
         pending.assistantTexts.push(parsed.text);
+        pending.textChars += parsed.text.length + 2;
         consumeRecord(pending, lineEndOffset, parsed.timestamp);
         if (parsed.hasTool) pending.hadTool = true;
         if (parsed.files.length > 0) pending.files.push(...parsed.files);
@@ -771,26 +808,17 @@ export async function extractClaudeCodeTurns(
     // The cluster is still open at the end of the page. Store it as a segment
     // when it fills a whole window from its own start, so reading can only
     // move on past it, or when the file has gone quiet with something to
-    // show; the turn's identity then rides in the checkpoint so the next
-    // segment joins the same turn.
+    // show.
     const p: PendingCluster = pending;
     const fillsWindow = capped && confirmedThroughOffset === lastByteOffset;
     if (
       hasOutput(p) ? fillsWindow || quiet : fillsWindow && p.userText !== ""
     ) {
-      emitPending(p, throughOffset);
-      const resolved = new Set(p.toolResults.map((r) => r.tool_use_id));
-      const waiting = [...(p.turn.pending_tools ?? []), ...p.toolUses]
-        .filter((use) => !resolved.has(use.id))
-        .slice(-MAX_TOOL_CALLS_PER_TURN)
-        .map(({ id, name }) => ({ id, name }));
-      open = { ...p.turn, at: p.timestamp };
-      if (waiting.length > 0) open.pending_tools = waiting;
-      else delete open.pending_tools;
+      open = cut(p, throughOffset);
     } else if (p.userText === "") {
       // A continuation not yet worth a segment. Skip lines that added
       // nothing; otherwise re-read from the last segment's end next pass.
-      open = resume.open;
+      open = resumedFrom;
       if (
         !hasOutput(p) &&
         (capped || (p.toolResults.length === 0 && p.thinking.length === 0))
@@ -1249,7 +1277,7 @@ export async function startClaudeCodeExtractor(
         return;
       }
       let nextTurnIndex = cur.turn_index + 1;
-      for (const [index, turn] of turns.entries()) {
+      for (const turn of turns) {
         const turnSnapshot = readSnapshot?.rangeAt(
           readSnapshot.first_offset,
           turn.byte_offset,
@@ -1327,17 +1355,10 @@ export async function startClaudeCodeExtractor(
         if ((cur.source?.generation ?? 0) > 0) {
           dedupeParts.push(`source-generation:${cur.source!.generation}`);
         }
-        // Parts of one segment share its end offset; all but the last are
-        // told apart by how many parts are still to come.
-        let partsAfter = 0;
-        while (
-          turns[index + 1 + partsAfter]?.byte_offset === turn.byte_offset
-        ) {
-          partsAfter += 1;
-        }
-        if (partsAfter > 0) {
-          dedupeParts.push(`parts-after:${partsAfter}`);
-          metadata["parts_after"] = partsAfter;
+        // Parts of one record share its segment's end offset.
+        if (turn.parts_after !== undefined) {
+          dedupeParts.push(`parts-after:${turn.parts_after}`);
+          metadata["parts_after"] = turn.parts_after;
         }
         const candidate = {
           source: `fs:${path}`,
@@ -1364,14 +1385,12 @@ export async function startClaudeCodeExtractor(
         // Checkpoint each processed turn so a later mid-batch failure resumes
         // after durable work instead of replaying the whole batch. A segment
         // is durable once its last part is.
-        if (partsAfter > 0) continue;
+        if (turn.parts_after !== undefined) continue;
         const checkpoint: ClaudeCodeOffsetEntry = {
           offset: turn.byte_offset,
           turn_index: nextTurnIndex - 1,
           source: cur.source,
-          ...(open !== undefined && turn.byte_offset === newOffset
-            ? { open_turn: open }
-            : {}),
+          ...(turn.open !== undefined ? { open_turn: turn.open } : {}),
         };
         const turnInspection =
           readSnapshot?.sourceAt(turn.byte_offset) ?? sourceAtResume;
