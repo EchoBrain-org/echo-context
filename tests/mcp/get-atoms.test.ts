@@ -74,6 +74,84 @@ describe('get_atoms', () => {
     expect(Buffer.byteLength(JSON.stringify(solo), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
   });
 
+  // Sizes on both sides of the per-turn budget (64,000) and the result
+  // ceiling (80,000); escape-heavy text costs two wire bytes per character.
+  const BODIES: Array<[string, string]> = [60_000, 79_000, 80_000, 90_000, 110_000, 200_000].flatMap(
+    (n): Array<[string, string]> => [
+      [`${n} plain`, 'p'.repeat(n)],
+      [`${n} escape-heavy`, '\\'.repeat(n)],
+    ],
+  );
+
+  it.each(BODIES)('a single requested ID is never lost: %s', async (_label, body) => {
+    const store = new MemoryStorage();
+    const id = await store.append(evShape(1, { content: body }));
+    for (const fields of [undefined, ['content']]) {
+      const solo = await getAtoms(store, { atom_ids: [id], fields });
+      const size = Buffer.byteLength(JSON.stringify(solo), 'utf8');
+      expect(size).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+      expect(solo.atoms.map((a) => a.id)).toEqual([id]);
+      const atom = solo.atoms[0]!;
+      if (atom.truncations.includes('content')) {
+        // Clipped only because it cannot fit: the result is full, not half empty.
+        expect(atom.content_bytes_elided).toBeGreaterThan(0);
+        expect(size).toBeGreaterThan(RESULT_BYTE_CEILING - 1_024);
+      } else {
+        expect(atom.content).toBe(body);
+      }
+    }
+  });
+
+  it.each(BODIES)('a multi-ID page never loses a turn silently: %s', async (_label, body) => {
+    const store = new MemoryStorage();
+    const ids = [
+      await store.append(evShape(1)),
+      await store.append(evShape(2, { content: body })),
+      await store.append(evShape(3)),
+    ];
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await getAtoms(store, { atom_ids: ids, cursor });
+      expect(Buffer.byteLength(JSON.stringify(page), 'utf8')).toBeLessThanOrEqual(
+        RESULT_BYTE_CEILING,
+      );
+      expect(page.atoms.length).toBeGreaterThan(0);
+      for (const atom of page.atoms) {
+        seen.push(atom.id);
+        if (atom.content !== (atom.id === ids[1] ? body : atom.content)) {
+          expect(atom.truncations).toContain('content');
+          // The per-turn budget is used, not half of it.
+          expect(Buffer.byteLength(JSON.stringify(atom.content), 'utf8')).toBeGreaterThan(63_000);
+        }
+      }
+      cursor = page.next_cursor ?? undefined;
+    } while (cursor !== undefined);
+    expect(seen).toEqual(ids);
+  });
+
+  it('the first turn of a page is clipped to the room left by the longest ID echo, never dropped', async () => {
+    const store = new MemoryStorage();
+    const metadata = Object.fromEntries(
+      Array.from({ length: 40 }, (_, i) => [`k${i}`, 'm'.repeat(90)]),
+    );
+    const id = await store.append(evShape(1, { content: 'c'.repeat(70_000), metadata }));
+    const missing = Array.from({ length: 49 }, (_, i) => String(i).padStart(128, 'z'));
+    for (const atom_ids of [[id, ...missing], [...missing, id]]) {
+      const page = await getAtomsPage(store, { atom_ids });
+      const wire = { ...page.result, unreturned_ids: page.unreturned_ids };
+      expect(Buffer.byteLength(JSON.stringify(wire), 'utf8')).toBeLessThanOrEqual(
+        RESULT_BYTE_CEILING,
+      );
+      expect(page.result.atoms.map((a) => a.id)).toEqual([id]);
+      expect(page.result.atoms[0]!.truncations).toContain('content');
+      expect(
+        Buffer.byteLength(JSON.stringify(page.result.atoms[0]!.content), 'utf8'),
+      ).toBeGreaterThan(55_000);
+      expect(page.result.next_cursor).toBeNull();
+    }
+  });
+
   it('truncations is always present (empty when nothing clipped)', async () => {
     const store = new MemoryStorage();
     const id1 = await store.append(evShape(1));

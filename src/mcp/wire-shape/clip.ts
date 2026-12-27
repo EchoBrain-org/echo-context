@@ -90,18 +90,18 @@ function clipString(s: string, cap: number): ClipResult {
   return { value: head + marker(bytes_elided) + tail, bytes_elided };
 }
 
-/** Bound the serialized JSON cost of a string, including escape expansion.
- * A raw UTF-8 cap alone is insufficient for paths containing many backslashes
- * or control characters because JSON.stringify can multiply their wire cost. */
+/** Keep as much of a string as its serialized JSON budget holds. Escapes
+ * (backslashes, control characters) and the marker cost wire bytes beyond the
+ * retained source bytes, so the retained size shrinks by the measured
+ * overshoot until the clipped value fits. */
 export function clipJsonString(value: string, jsonBudget: number): ClipResult {
   if (jsonByteLength(value) <= jsonBudget) return { value, bytes_elided: 0 };
-  let retainedBytes = Math.max(16, Math.floor(jsonBudget / 2));
-  let clipped = clipString(value, retainedBytes);
-  while (jsonByteLength(clipped.value) > jsonBudget && retainedBytes > 16) {
-    retainedBytes = Math.max(16, Math.floor(retainedBytes / 2));
-    clipped = clipString(value, retainedBytes);
+  for (let retainedBytes = jsonBudget; ; ) {
+    const clipped = clipString(value, retainedBytes);
+    const cost = jsonByteLength(clipped.value);
+    if (cost <= jsonBudget || retainedBytes <= 16) return clipped;
+    retainedBytes = Math.max(16, Math.floor((retainedBytes * jsonBudget) / cost));
   }
-  return clipped;
 }
 
 export interface ClippedMetadata {

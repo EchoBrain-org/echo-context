@@ -47,6 +47,19 @@ describe('projectMatch — content cap', () => {
     expect(m.bytes_elided).toBeGreaterThan(0);
   });
 
+  it('a turn barely over the budget keeps the budget, not half of it', () => {
+    for (const unit of ['a', '\\', '\n', '\u0001']) {
+      const cost = Buffer.byteLength(JSON.stringify(unit), 'utf8') - 2;
+      const m = projectMatch(
+        ev({ content: unit.repeat(Math.ceil((WIRE_SHAPE_CAPS.match_content + 1_000) / cost)) }),
+      );
+      const wire = Buffer.byteLength(JSON.stringify(m.content), 'utf8');
+      expect(wire).toBeLessThanOrEqual(WIRE_SHAPE_CAPS.match_content);
+      expect(wire).toBeGreaterThan(WIRE_SHAPE_CAPS.match_content - 64);
+      expect(m.truncations).toEqual(['content']);
+    }
+  });
+
   it('clips multibyte content by UTF-8 bytes without splitting a code point', () => {
     const m = projectMatch(ev({ content: '😀'.repeat(WIRE_SHAPE_CAPS.match_content / 2) }));
     expect(Buffer.byteLength(m.content, 'utf8')).toBeLessThanOrEqual(

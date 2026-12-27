@@ -360,28 +360,36 @@ export async function getAtomsPage(storage: Storage, params: GetAtomsParams): Pr
     warnings,
   });
 
-  // Keep a deterministic PROCESS-ORDER prefix of existing atoms. Each
-  // candidate is sized against the worst case if the page stopped right
-  // after it: every ID not yet returned is echoed (the service-v1 shape) and
-  // 512 bytes are reserved for the cursor and warnings. Both the MCP result
-  // and the service projection therefore stay under the ceiling.
+  // Keep a deterministic PROCESS-ORDER prefix of existing atoms. A page is
+  // sized as the worst case if it stopped right there: every ID not yet
+  // returned is echoed (the service-v1 shape) and 512 bytes are reserved for
+  // the cursor and warnings. Both the MCP result and the service projection
+  // therefore stay under the ceiling.
+  const PAGE_BYTES = RESULT_BYTE_CEILING - 512;
+  const pageBytes = (stop: number): number => {
+    const worstCase = unreturnedFrom(stop);
+    return jsonByteLength({ ...build(null, worstCase.length), unreturned_ids: worstCase });
+  };
   let capIndex: number | undefined;
   for (let i = startIndex; i < processOrder.length; i++) {
     const ev = fetchedById.get(processOrder[i]!);
     if (ev === undefined) continue;
-    atoms.push(projectAtom(ev, fieldsSet, view));
-    // A single requested turn has the page to itself: give its content the
-    // room the other atoms would have used, so it is clipped only when it
-    // cannot fit one result at all.
-    if (atom_ids.length === 1 && atoms[0]!.truncations.includes('content')) {
-      const spare = RESULT_BYTE_CEILING - 512 - jsonByteLength(build(null, 0));
-      atoms[0] = projectAtom(ev, fieldsSet, view, WIRE_SHAPE_CAPS.match_content + spare);
-    }
-    const worstCase = unreturnedFrom(i + 1);
-    if (
-      jsonByteLength({ ...build(null, worstCase.length), unreturned_ids: worstCase }) >
-      RESULT_BYTE_CEILING - 512
-    ) {
+    const first = atoms.length === 0;
+    atoms.push(projectAtom(ev, fieldsSet, view, first ? 0 : undefined));
+    // The first atom of a page cannot be deferred, so its content gets the
+    // room the page has around everything else (measured with the content
+    // clipped away). A single requested turn gets all of that room, so it is
+    // clipped only when it cannot fit one result at all; in a multi-ID
+    // request the per-turn budget still applies.
+    if (first) {
+      const room = PAGE_BYTES - pageBytes(i + 1) + jsonByteLength(atoms[0]!.content ?? '');
+      atoms[0] = projectAtom(
+        ev,
+        fieldsSet,
+        view,
+        atom_ids.length === 1 ? room : Math.min(room, WIRE_SHAPE_CAPS.match_content),
+      );
+    } else if (pageBytes(i + 1) > PAGE_BYTES) {
       atoms.pop();
       capIndex = i;
       break;
@@ -390,10 +398,10 @@ export async function getAtomsPage(storage: Storage, params: GetAtomsParams): Pr
 
   const unreturnedIds = unreturnedFrom(capIndex ?? processOrder.length);
   const deferredCount = unreturnedIds.filter((id) => fetchedById.has(id)).length;
-  // No cursor when even the first atom did not fit: it would loop forever.
-  const firstAtomOversize = capIndex !== undefined && atoms.length === 0;
+  // A page that stopped early always holds its first atom, so the cursor
+  // always advances.
   const nextCursor =
-    capIndex !== undefined && !firstAtomOversize
+    capIndex !== undefined
       ? encodeGetAtomsCursor({
           version: 1,
           request_digest: requestDigest,
@@ -402,11 +410,7 @@ export async function getAtomsPage(storage: Storage, params: GetAtomsParams): Pr
         })
       : null;
 
-  if (firstAtomOversize) {
-    warnings.push(
-      '[GET_ATOMS_RESPONSE_CAP] even the first projected atom exceeded the response budget; no looping cursor was emitted. Retry with fields=["content"] or fields=["metadata"]',
-    );
-  } else if (capIndex !== undefined) {
+  if (capIndex !== undefined) {
     warnings.push(
       `[GET_ATOMS_RESPONSE_CAP] returned a process-order prefix; ${deferredCount} existing ID entries are deferred behind next_cursor`,
     );
