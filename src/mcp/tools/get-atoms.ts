@@ -350,13 +350,9 @@ export async function getAtomsPage(storage: Storage, params: GetAtomsParams): Pr
     ? []
     : processOrder.filter((id) => !fetchedById.has(id));
   // Process-order IDs not returned if the page stops before index `stop`:
-  // missing entries ahead of it (first page only) and everything from it on.
-  const unreturnedFrom = (stop: number): string[] => [
-    ...missingIds.slice(0, missingIds.length - missingAfter(stop)),
-    ...processOrder.slice(stop).filter((id) => !continuationCall || fetchedById.has(id)),
-  ];
-  const missingAfter = (stop: number): number =>
-    continuationCall ? 0 : processOrder.slice(stop).filter((id) => !fetchedById.has(id)).length;
+  // existing entries from it on, and (first page only) every missing entry.
+  const unreturnedFrom = (stop: number): string[] =>
+    processOrder.filter((id, i) => (fetchedById.has(id) ? i >= stop : !continuationCall));
   const build = (nextCursor: string | null, deferred: number): GetAtomsResult => ({
     schema_version: SCHEMA_VERSION,
     tool: 'get_atoms',
@@ -396,7 +392,7 @@ export async function getAtomsPage(storage: Storage, params: GetAtomsParams): Pr
     }
   }
 
-  const unreturnedIds = capIndex === undefined ? missingIds : unreturnedFrom(capIndex);
+  const unreturnedIds = unreturnedFrom(capIndex ?? processOrder.length);
   const deferredCount = unreturnedIds.filter((id) => fetchedById.has(id)).length;
   // No cursor when even the first atom did not fit: it would loop forever.
   const firstAtomOversize = capIndex !== undefined && atoms.length === 0;
