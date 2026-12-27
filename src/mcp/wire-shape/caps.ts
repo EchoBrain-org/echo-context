@@ -4,8 +4,8 @@
 // wire imports from here.
 
 /** Hard ceiling on the UTF-8 bytes of every tool result's JSON. Overflow
- *  continues through the tool's cursor. Kept below the smallest result a
- *  current client is known to inline (86,857 bytes). */
+ *  continues through the tool's cursor. Kept below the largest result a
+ *  current client was observed to inline (86,857 bytes). */
 export const RESULT_BYTE_CEILING = 80_000;
 
 export const WIRE_SHAPE_CAPS = {
