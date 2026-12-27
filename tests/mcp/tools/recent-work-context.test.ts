@@ -846,7 +846,7 @@ describe('storage-cap warning + raw-FS filter (item 022 Bugs B + C)', () => {
     const r = await getRecentWorkContext(store, { since: SINCE, until: UNTIL });
     const capWarnings = r.warnings.filter((w) => w.includes('storage cap hit'));
     expect(capWarnings).toHaveLength(1);
-    expect(capWarnings[0]).toContain('Raise limit or narrow');
+    expect(capWarnings[0]).toContain('Narrow since/until or repo_path');
   });
 
   it('storage-cap warning does NOT fire when events.length < cap', async () => {

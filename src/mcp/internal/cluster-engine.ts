@@ -543,13 +543,13 @@ async function runRecentWorkContextPass(
   // Storage-cap silent-truncation guard. When the storage query returned
   // exactly `limit * STORAGE_OVERFETCH` rows, additional in-window atoms may
   // have been silently dropped at the storage layer; surface a single warning
-  // so the consumer can raise `limit` or narrow `(since, until)`.
+  // so the consumer can narrow the window.
   if (storagePage.logicalCandidateCount >= storageCap) {
     response.truncation.truncated = true;
     response.warnings.push(
       'storage cap hit (logical candidates >= limit * STORAGE_OVERFETCH); ' +
         'logical turns in window may be truncated. ' +
-        'Raise limit or narrow (since, until) to retain them.',
+        'Narrow since/until or repo_path to retain them.',
     );
   }
   if (storagePage.onTimeTruncationReason !== undefined) {

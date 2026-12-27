@@ -2427,6 +2427,6 @@
     "truncated": true
   },
   "warnings": [
-    "limit dropped 1 entire cluster(s); raise `limit` or narrow the (since, until) window to retain them"
+    "limit dropped 1 entire cluster(s); narrow since/until or repo_path to retain them"
   ]
 }

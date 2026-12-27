@@ -166,7 +166,7 @@ export function buildRecentWorkContext(
   if (clustersDropped > 0) {
     warnings.push(
       `limit dropped ${clustersDropped} entire cluster(s); ` +
-        'raise `limit` or narrow the (since, until) window to retain them',
+        'narrow since/until or repo_path to retain them',
     );
   }
 
