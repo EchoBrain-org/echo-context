@@ -782,18 +782,19 @@ describe('find_clusters — cluster engine contract', () => {
     ).rejects.toThrow(/repo_path/);
   });
 
-  it('warns on offset-less timestamps and stays quiet on explicit offsets', async () => {
+  it('rejects offset-less timestamps and accepts explicit offsets', async () => {
     const store = new MemoryStorage();
-    const naive = await findClusters(store, {
-      since: '2026-05-09T00:00:00',
-      until: '2026-05-10T00:00:00.000Z',
-    });
-    expect(naive.warnings.filter((w) => w.startsWith('[TZ]'))).toHaveLength(1);
+    await expect(
+      findClusters(store, { since: '2026-05-09T00:00:00', until: '2026-05-10T00:00:00.000Z' }),
+    ).rejects.toThrow(/since must be a valid ISO 8601 timestamp with an explicit offset/);
+    await expect(
+      findClusters(store, { group_by: 'project', until: '2026-05-10T00:00:00' }),
+    ).rejects.toThrow(/until must be a valid ISO 8601 timestamp with an explicit offset/);
     const explicit = await findClusters(store, {
       since: '2026-05-09T00:00:00.000Z',
       until: '2026-05-10T00:00:00+00:00',
     });
-    expect(explicit.warnings.some((w) => w.startsWith('[TZ]'))).toBe(false);
+    expect(explicit.warnings).toEqual([]);
   });
 
   it('counts every source in the window', async () => {

@@ -17,7 +17,7 @@ import {
   StorageScanBudgetExceededError,
 } from '../../storage/budgets.js';
 import { withFsExclusion } from '../util/fs-exclusion.js';
-import { hasTzMarker, isoString, TZ_NAIVE_WARNING } from '../util/iso8601.js';
+import { assertIsoWithOffset, isoStringWithOffset } from '../util/iso8601.js';
 import {
   assertAbsoluteRepoPath,
   resolveRepoPath,
@@ -126,9 +126,7 @@ export interface SearchResult {
      *  verify which exact metadata-equality keys were forwarded. */
     metadata_match: Record<string, MetadataMatchValue> | null;
   };
-  /** V1.5.7 (Gap 6): non-blocking advisories. Mirrors
-   *  `RecentWorkContextResponse.warnings`. Today emits the TZ-naive
-   *  warning; future small advisories live here too. Always present
+  /** Non-blocking coded advisories. Always present
    *  (possibly empty) so consumers can do `r.warnings.length > 0` without
    *  optional-chaining. */
   warnings: string[];
@@ -604,6 +602,8 @@ export async function searchMemories(
     metadata_match,
   } = params;
   const limitApplied = clampLimit(limit);
+  assertIsoWithOffset('search_memories', 'since', since);
+  assertIsoWithOffset('search_memories', 'until', until);
 
   // Item 037 / AC3: validate + normalise repo_path before any storage call.
   // Throwing here surfaces through the MCP envelope handler as `isError`
@@ -774,18 +774,7 @@ export async function searchMemories(
     scanBudgetExhausted = scan.budgetExhausted;
   }
 
-  // V1.5.7 (Gap 6): same TZ-naive warning as get_recent_work_context. The
-  // schema regex ISO8601_RE is intentionally permissive (accepts naive
-  // strings); the warning surfaces the parse-as-local-time foot-gun on
-  // non-UTC machines without breaking callers that pass naive strings on
-  // purpose.
   const warnings: string[] = [];
-  if (
-    (since !== undefined && !hasTzMarker(since)) ||
-    (until !== undefined && !hasTzMarker(until))
-  ) {
-    warnings.push(TZ_NAIVE_WARNING);
-  }
   if (scanBudgetExhausted) {
     warnings.push(
       `[SEARCH_SCAN_BUDGET] scan budget reached: ${SEARCH_SCAN_MAX_ROWS} rows / ${SEARCH_SCAN_MAX_BYTES} bytes / ${SEARCH_SCAN_MAX_PAGES} pages maximum; pass next_cursor to continue`,
@@ -931,8 +920,8 @@ export function registerSearchMemories(server: McpServer, storage: Storage): voi
           .describe(
             'Exact captured-source filter. Pass only one of source, source_prefix, or source_app.',
           ),
-        since: isoString.optional(),
-        until: isoString.optional(),
+        since: isoStringWithOffset.optional(),
+        until: isoStringWithOffset.optional(),
         cursor: z.string().max(4096).optional(),
         limit: z.number().int().min(1).max(MAX_LIMIT).optional(),
         repo_path: z

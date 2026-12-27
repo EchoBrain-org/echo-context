@@ -28,7 +28,7 @@ import {
 import type { CaptureEvent, QueryFilter, Storage } from '../../storage/interface.js';
 import { canonicalizeTimestamp, compareTimestampInstants } from '../../util/timestamp.js';
 import { withFsExclusion } from '../util/fs-exclusion.js';
-import { hasTzMarker, isoStringWithOffset, TZ_NAIVE_WARNING } from '../util/iso8601.js';
+import { assertIsoWithOffset, isoStringWithOffset } from '../util/iso8601.js';
 import { strictInputSchema } from '../util/strict-input.js';
 import {
   assertAbsoluteRepoPath,
@@ -448,8 +448,6 @@ function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
   });
 }
 
-const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}(?::?\d{2})?)?$/;
-
 export interface WaitForNewTurnsOptions {
   /** Override the 1s default poll interval. Used by tests to keep them
    *  fast; production never overrides. NOT exposed via the MCP schema —
@@ -486,15 +484,12 @@ export async function waitForNewTurns(
   if (hasSources && params.sources!.length > WAIT_MAX_SOURCES) {
     throw new Error(`wait_for_new_turns: sources exceeds max ${WAIT_MAX_SOURCES} per call`);
   }
-  if (params.since === undefined || !ISO_RE.test(params.since)) {
+  if (params.since === undefined) {
     throw new Error('wait_for_new_turns: since must be a valid ISO 8601 timestamp');
   }
+  assertIsoWithOffset('wait_for_new_turns', 'since', params.since);
   const since = canonicalizeTimestamp(params.since);
-  // B3: the MCP schema requires an explicit offset, but in-process callers
-  // reach here unchecked — surface the same [TZ] warning the sibling
-  // retrieval tools emit for a local-time parse.
   const warnings: string[] = [];
-  if (!hasTzMarker(params.since)) warnings.push(TZ_NAIVE_WARNING);
 
   // Item 037 / AC5: validate + normalise repo_path before the poll loop
   // so a bad input fails immediately rather than after the first timeout.

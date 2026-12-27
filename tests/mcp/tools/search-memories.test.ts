@@ -571,11 +571,8 @@ describe('searchMemories — historical raw filesystem events are excluded', () 
   });
 });
 
-// Gap 6 (V1.5.7, surfaced 2026-05-08 17:01 PDT v1.5-livetest): the TZ-naive
-// warning is emitted by get_recent_work_context but was silent on
-// search_memories despite the two tools sharing the same regex. Lifted into
-// `src/mcp/util/iso8601.ts`; both tools now emit the same TZ_NAIVE_WARNING.
-describe('searchMemories Gap 6 — TZ-naive timestamp warning parity', () => {
+// Offset-less timestamps parse as local time; every tool rejects them.
+describe('searchMemories — warnings and timestamp offsets', () => {
   it('warnings is always present (empty when no advisories)', async () => {
     const store = new MemoryStorage();
     await store.append({
@@ -588,18 +585,14 @@ describe('searchMemories Gap 6 — TZ-naive timestamp warning parity', () => {
     expect(r.warnings).toEqual([]);
   });
 
-  it('emits TZ_NAIVE_WARNING when `since` lacks a TZ marker', async () => {
+  it('rejects an offset-less `since` or `until`', async () => {
     const store = new MemoryStorage();
-    const r = await searchMemories(store, { since: '2026-05-08T22:00:00' });
-    expect(r.warnings.length).toBe(1);
-    expect(r.warnings[0]).toMatch(/lacks a TZ specifier/);
-  });
-
-  it('emits TZ_NAIVE_WARNING when `until` lacks a TZ marker', async () => {
-    const store = new MemoryStorage();
-    const r = await searchMemories(store, { until: '2026-05-08T22:00:00' });
-    expect(r.warnings.length).toBe(1);
-    expect(r.warnings[0]).toMatch(/lacks a TZ specifier/);
+    await expect(searchMemories(store, { since: '2026-05-08T22:00:00' })).rejects.toThrow(
+      /since must be a valid ISO 8601 timestamp with an explicit offset/,
+    );
+    await expect(searchMemories(store, { until: '2026-05-08T22:00:00' })).rejects.toThrow(
+      /until must be a valid ISO 8601 timestamp with an explicit offset/,
+    );
   });
 
   it('does NOT emit when both inputs carry a TZ marker (Z, +HH:MM)', async () => {
@@ -609,40 +602,6 @@ describe('searchMemories Gap 6 — TZ-naive timestamp warning parity', () => {
       until: '2026-05-08T23:00:00+00:00',
     });
     expect(r.warnings).toEqual([]);
-  });
-
-  it('idempotent — single warning even when both inputs are naive', async () => {
-    const store = new MemoryStorage();
-    const r = await searchMemories(store, {
-      since: '2026-05-08T22:00:00',
-      until: '2026-05-08T23:00:00',
-    });
-    expect(r.warnings.length).toBe(1);
-  });
-
-  it('naive window filters as local time and still emits the [TZ] warning', async () => {
-    const store = new MemoryStorage();
-    await store.append({
-      source: 'fs:x',
-      timestamp: new Date('2026-05-08T22:30:00').toISOString(),
-      content: 'inside local window',
-    });
-    await store.append({
-      source: 'fs:x',
-      timestamp: new Date('2026-05-08T23:30:00').toISOString(),
-      content: 'outside local window',
-    });
-
-    const r = await searchMemories(store, {
-      source: 'fs:x',
-      since: '2026-05-08T22:00:00',
-      until: '2026-05-08T23:00:00',
-      limit: 5,
-    });
-
-    expect(r.matches.map((m) => m.content)).toEqual(['inside local window']);
-    expect(r.warnings).toHaveLength(1);
-    expect(r.warnings[0]).toMatch(/^\[TZ\]/);
   });
 });
 

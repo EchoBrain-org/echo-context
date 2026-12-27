@@ -75,9 +75,7 @@ and checking the shard tail for a completed append.
 ## Preserve timestamps
 
 Send explicit offsets (`Z`, `±HH:MM`, or `±HHMM`) and copy response timestamps
-verbatim. The strict runtime rejects an offset-less `since` for
-`wait_for_new_turns`; `search_memories` and `find_clusters` accept one with a
-`[TZ]` warning.
+verbatim. Every tool rejects an offset-less `since` or `until`.
 
 Never send a future `since` to `wait_for_new_turns`. If an accidental future
 input produces `[NEXT_SINCE_CLAMP]`, retry from the intended non-future bound

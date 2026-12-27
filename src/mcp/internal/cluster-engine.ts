@@ -28,7 +28,7 @@ import type {
   ResponseFormat,
 } from '../../trace/types.js';
 import { withFsExclusion } from '../util/fs-exclusion.js';
-import { hasTzMarker, TZ_NAIVE_WARNING } from '../util/iso8601.js';
+import { assertIsoWithOffset } from '../util/iso8601.js';
 import {
   assertAbsoluteRepoPath,
   resolveRepoPath,
@@ -604,6 +604,8 @@ export async function getRecentWorkContext(
   params: RecentWorkContextParams,
   now: Date = new Date(),
 ): Promise<RecentWorkContextResponse> {
+  assertIsoWithOffset('find_clusters', 'since', params.since);
+  assertIsoWithOffset('find_clusters', 'until', params.until);
   const limit = clampLimit(params.limit);
   const windowMs = DEFAULT_WINDOW_HOURS * 60 * 60 * 1000;
   const until = params.until ?? now.toISOString();
@@ -702,14 +704,6 @@ export async function getRecentWorkContext(
           'Pass explicit `since`/`until` to suppress this fallback.',
       );
     }
-  }
-
-  // TZ-naive warning — caller passed timestamps without TZ markers.
-  if (
-    (params.since !== undefined && !hasTzMarker(params.since)) ||
-    (params.until !== undefined && !hasTzMarker(params.until))
-  ) {
-    response.warnings.push(TZ_NAIVE_WARNING);
   }
 
   if (format === 'minimal') {
