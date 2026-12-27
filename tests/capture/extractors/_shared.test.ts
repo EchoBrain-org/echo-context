@@ -12,7 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FSWatcher } from "chokidar";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   assertJsonlReadSnapshotCurrent,
   assertJsonlSourceSnapshotCurrent,
@@ -58,6 +58,7 @@ describe("wireJsonlExtractor bounded startup", () => {
       await handle.stop();
       handle = null;
     }
+    vi.useRealTimers();
     for (const dir of dirs.splice(0))
       rmSync(dir, { recursive: true, force: true });
   });
@@ -216,6 +217,54 @@ describe("wireJsonlExtractor bounded startup", () => {
     expect(calls.filter((path) => path === paths[1])).toHaveLength(1);
     expect(calls).toEqual(expect.arrayContaining(paths));
     expect(handle.getHealth().queueDepth).toBeLessThanOrEqual(2);
+  });
+
+  it("probes the most recently used path every reconciliation interval, after the rotating batch", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const prefix = mkdtempSync(join(tmpdir(), "echo-shared-recent-"));
+    dirs.push(prefix);
+    const paths = ["one", "two", "three", "four"].map((name) =>
+      join(prefix, `${name}.jsonl`),
+    );
+    const offsetMap = new Map<string, { offset: number }>();
+    for (const path of paths) {
+      writeFileSync(path, '{"before":true}\n');
+      offsetMap.set(path, { offset: statSync(path).size });
+    }
+    const watcher = new FakeWatcher();
+    const probed: string[] = [];
+    const calls: string[] = [];
+    handle = await wireJsonlExtractor({
+      prefix,
+      offsetMap,
+      log: silentLog,
+      reconciliationBatchSize: 1,
+      watcherFactory: () => watcher.asFsWatcher(),
+      isCheckpointCurrent: async (path) => {
+        probed.push(path);
+        return true;
+      },
+      handle: async (path) => {
+        calls.push(path);
+        offsetMap.set(path, { offset: statSync(path).size });
+      },
+    });
+    watcher.emit("ready");
+    await handle.initialCatchUp;
+    expect(calls).toEqual([]);
+
+    // A live session is the most recently used path. Its file changes with
+    // no watcher event, as when it goes quiet with a turn still open.
+    const live = paths[3]!;
+    appendFileSync(live, '{"after":true}\n');
+    probed.length = 0;
+    vi.advanceTimersByTime(60_000);
+    await waitFor(() => calls.includes(live));
+
+    // One interval, batch size one: the rotating cursor reaches only the
+    // oldest path, and the live path is probed straight after it.
+    expect(probed.slice(0, 2)).toEqual([paths[0], live]);
+    expect(new Set(calls)).toEqual(new Set([live]));
   });
 
   it("accepts mixed Windows separators without widening the watched root", async () => {
