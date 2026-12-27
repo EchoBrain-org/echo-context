@@ -987,7 +987,7 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
     expect(r.matches[0]!.metadata?.['granola_atom_type']).toBe('summary');
   });
 
-  it('source_prefix wins on conflict and query_echo records both raw inputs', async () => {
+  it('rejects conflicting source selectors through the live server', async () => {
     handle = await startMcpServer(store, { port: 0 });
     const result = (await withClient(handle.url, async (c) =>
       c.callTool({
@@ -997,13 +997,9 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
           source_prefix: 'cursor-chat:',
         },
       }),
-    )) as CallToolResultLike;
-    const parsed = JSON.parse(result.content![0]!.text) as SearchResult;
-    // source_prefix wins (3 cursor-chat events in the fixture).
-    expect(parsed.matches.length).toBeGreaterThan(0);
-    expect(parsed.matches.every((m) => m.source.startsWith('cursor-chat:'))).toBe(true);
-    expect(parsed.query_echo.source_app).toBe('codex');
-    expect(parsed.query_echo.source_prefix).toBe('cursor-chat:');
+    )) as CallToolResultLike & { isError?: boolean };
+    expect(result.isError).toBe(true);
+    expect(result.content![0]!.text).toMatch(/pass only one of source/);
   });
 
   it('paginates a 60-row recency-only result via next_cursor (no query)', async () => {
@@ -1386,35 +1382,20 @@ describe('searchMemories — AC0 source (exact) + metadata_match', () => {
     );
   });
 
-  it('(b) `source` + `source_prefix` together: `source` wins (more-specific)', async () => {
+  it('(b) rejects more than one source selector', async () => {
     const store = await seedSiblingSources();
-    // source_prefix would normally catch both rollouts; source wins.
-    const r = await searchMemories(store, {
-      source: 'fs:/Users/x/.codex/sessions/rollout-A.jsonl',
-      source_prefix: 'fs:/Users/x/.codex/sessions/',
-      limit: 50,
-    });
-    expect(r.total_returned).toBe(4);
-    expect(r.matches.every((m) => m.source === 'fs:/Users/x/.codex/sessions/rollout-A.jsonl')).toBe(
-      true,
-    );
-  });
-
-  it('(c) `source` + `source_prefix` + `source_app` together: `source` wins', async () => {
-    const store = await seedSiblingSources();
-    const r = await searchMemories(store, {
-      source: 'fs:/Users/x/.codex/sessions/rollout-A.jsonl',
-      source_prefix: 'fs:/Users/x/.codex/sessions/',
-      source_app: 'codex',
-      limit: 50,
-    });
-    expect(r.total_returned).toBe(4);
-    expect(r.matches.every((m) => m.source === 'fs:/Users/x/.codex/sessions/rollout-A.jsonl')).toBe(
-      true,
-    );
-    expect(r.query_echo.source_app).toBe('codex');
-    expect(r.query_echo.source_prefix).toBe('fs:/Users/x/.codex/sessions/');
-    expect(r.query_echo.source).toBe('fs:/Users/x/.codex/sessions/rollout-A.jsonl');
+    const source = 'fs:/Users/x/.codex/sessions/rollout-A.jsonl';
+    const source_prefix = 'fs:/Users/x/.codex/sessions/';
+    for (const selectors of [
+      { source, source_prefix },
+      { source, source_app: 'codex' as const },
+      { source_prefix, source_app: 'codex' as const },
+      { source, source_prefix, source_app: 'codex' as const },
+    ]) {
+      await expect(searchMemories(store, { ...selectors, limit: 50 })).rejects.toThrow(
+        /pass only one of source, source_prefix, or source_app/,
+      );
+    }
   });
 
   it('(d) `metadata_match: {composer_id: X}` filters correctly', async () => {

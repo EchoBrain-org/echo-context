@@ -36,7 +36,7 @@ export { CursorDecodeError, decodeCursor, encodeCursor, type DecodedCursor } fro
 
 export const SEARCH_MEMORIES_DESCRIPTION =
   "Search the user's captured ECHO memories with case-insensitive literal substring matching; this is NOT a semantic search. Use exact phrases, paths, SHAs, IDs, or error text. Results are newest first.\n\n" +
-  'Choose at most one source selector: `source` (one exact captured source), `source_prefix` (all sources beginning with a prefix), or `source_app` (`cursor`, `claude_code`, `codex`, `git`, `granola`). `cursor` covers historical Cursor records; this runtime does not capture new ones. For compatibility, multiple selectors still use `source > source_prefix > source_app` and emit a warning naming ignored selectors. `repo_path` and `metadata_match` add AND filters.\n\n' +
+  'Choose at most one source selector: `source` (one exact captured source), `source_prefix` (all sources beginning with a prefix), or `source_app` (`cursor`, `claude_code`, `codex`, `git`, `granola`). `cursor` covers historical Cursor records; this runtime does not capture new ones. `repo_path` and `metadata_match` add AND filters.\n\n' +
   'Pass `next_cursor` back unchanged as `cursor`. A non-null cursor can mean more matches, a bounded scan continuation, or response-budget trimming; inspect coded `warnings`. `next_cursor: null` means the scanned window ended, but a manifest-cap warning can still make older Granola coverage incomplete. Per-match `truncations` and metadata omission fields are trust signals.';
 
 export const DEFAULT_LIMIT = 10;
@@ -111,11 +111,6 @@ export interface SearchResult {
     query: string | null;
     source_app: SourceApp | null;
     source_prefix: string | null;
-    /** Item 038 / AC0: the exact-match `source` filter, when set. The 3-way
-     *  precedence (`source` > `source_prefix` > `source_app`) is resolved
-     *  inside the handler — query_echo surfaces ALL three input fields
-     *  verbatim so the caller can see which one(s) were passed and which
-     *  ended up applied. */
     source: string | null;
     since: string | null;
     until: string | null;
@@ -145,8 +140,7 @@ export interface SearchMemoriesParams {
   query?: string;
   source_app?: SourceApp;
   source_prefix?: string;
-  /** Item 038 / AC0: exact-source filter. Most specific of the 3-way source
-   *  axis; when set, `source_prefix` and `source_app` are ignored. Used by
+  /** Exact-source filter; at most one source selector per call. Used by
    *  the descriptor-spread composition (`search_memories(source: desc.source,
    *  ...desc.filter)`) where `echo_resolve_mru` returns an exact path. */
   source?: string;
@@ -622,11 +616,9 @@ export async function searchMemories(
     normalisedRepoPath = resolvedRepoPath.normalized_path;
   }
 
-  // Item 038 / AC0: 3-way source precedence — `source` (exact) wins over
-  // `source_prefix` (LIKE) wins over `source_app` (LIKE on canonical app
-  // prefix). The losing axes are ignored, NOT merged or errored. All three
-  // are echoed in `query_echo` so the caller can see what they passed and
-  // (by elimination) which one was applied.
+  if ([source, source_prefix, source_app].filter((selector) => selector !== undefined).length > 1) {
+    throw new Error('search_memories: pass only one of source, source_prefix, or source_app');
+  }
   let effectiveSource: string | undefined;
   let effectivePrefix: string | undefined;
   let effectiveSourceFamily: SourceApp | undefined;
@@ -788,18 +780,6 @@ export async function searchMemories(
   // non-UTC machines without breaking callers that pass naive strings on
   // purpose.
   const warnings: string[] = [];
-  const sourceSelectors = [
-    source !== undefined ? 'source' : null,
-    source_prefix !== undefined ? 'source_prefix' : null,
-    source_app !== undefined ? 'source_app' : null,
-  ].filter((selector): selector is string => selector !== null);
-  if (sourceSelectors.length > 1) {
-    const applied = source !== undefined ? 'source' : 'source_prefix';
-    const ignored = sourceSelectors.filter((selector) => selector !== applied);
-    warnings.push(
-      `[SOURCE_SELECTOR_PRECEDENCE] applied ${applied}; ignored ${ignored.join(', ')}. Pass one source selector per call.`,
-    );
-  }
   if (
     (since !== undefined && !hasTzMarker(since)) ||
     (until !== undefined && !hasTzMarker(until))
@@ -949,7 +929,7 @@ export function registerSearchMemories(server: McpServer, storage: Storage): voi
           .max(4096)
           .optional()
           .describe(
-            'Exact captured-source filter. Pass only one of source, source_prefix, or source_app; legacy mixed calls preserve precedence and emit a warning.',
+            'Exact captured-source filter. Pass only one of source, source_prefix, or source_app.',
           ),
         since: isoString.optional(),
         until: isoString.optional(),
