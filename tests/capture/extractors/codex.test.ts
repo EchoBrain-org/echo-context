@@ -2449,17 +2449,55 @@ describe("extractCodexTurns (pure)", () => {
     ]);
   });
 
-  it("marks tool_calls.is_error when output indicates non-zero exit", async () => {
+  it("stores custom_tool_call `input` and list-shaped output", async () => {
+    const line = (payload: Record<string, unknown>): CodexLine => ({
+      timestamp: "2026-05-01T10:00:01.500Z",
+      type: "response_item",
+      payload,
+    });
     writeJsonl(path, [
       sessionMeta(),
-      userMsg("try"),
-      functionCall("exec_command", "{}", "c1"),
-      functionCallOutput("c1", "Process exited with code 1\nbroken"),
-      assistantMsg("failed"),
+      userMsg("run it"),
+      line({
+        type: "custom_tool_call",
+        status: "completed",
+        call_id: "c1",
+        name: "exec",
+        input: "const r = await tools.exec_command({cmd: 'ls'});",
+      }),
+      line({
+        type: "custom_tool_call_output",
+        call_id: "c1",
+        output: [
+          { type: "input_text", text: "Script completed" },
+          { type: "input_image", image_url: "data:image/png;base64,AAAA" },
+          { type: "input_text", text: "foo.txt" },
+        ],
+      }),
+      functionCall("wait_agent", '{"timeout_ms":1000}', "c2"),
+      line({
+        type: "function_call_output",
+        call_id: "c2",
+        output: [{ type: "input_text", text: "Wall time: 1s" }],
+      }),
+      assistantMsg("done"),
       userMsg("next"),
     ]);
     const r = await extractCodexTurns(path, 0);
-    expect(r.turns[0]?.tool_calls?.[0]?.is_error).toBe(true);
+    expect(r.turns[0]?.tool_calls).toEqual([
+      {
+        name: "exec",
+        call_id: "c1",
+        args: "const r = await tools.exec_command({cmd: 'ls'});",
+        output: "Script completed\nfoo.txt",
+      },
+      {
+        name: "wait_agent",
+        call_id: "c2",
+        args: '{"timeout_ms":1000}',
+        output: "Wall time: 1s",
+      },
+    ]);
   });
 
   it("extracts reasoning blocks into thinking field", async () => {

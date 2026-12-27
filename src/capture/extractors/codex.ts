@@ -189,7 +189,6 @@ interface ParsedLine {
   tool_call_args?: string;
   tool_call_id?: string;
   tool_output?: string;
-  tool_is_error?: boolean;
   reasoning_text?: string;
 }
 
@@ -554,10 +553,9 @@ function parseLine(line: string): ParsedLine | null {
   if (ptype === "function_call" || ptype === "custom_tool_call") {
     const out: ParsedLine = { kind: "tool_call", timestamp };
     if (isNonEmptyString(p["name"])) out.tool_call_name = p["name"];
-    const args = p["arguments"];
+    // function_call carries `arguments`; custom_tool_call carries `input`.
+    const args = p["arguments"] ?? p["input"];
     if (typeof args === "string") out.tool_call_args = args;
-    else if (args !== undefined && args !== null)
-      out.tool_call_args = JSON.stringify(args);
     if (isNonEmptyString(p["call_id"])) out.tool_call_id = p["call_id"];
     return out;
   }
@@ -565,24 +563,18 @@ function parseLine(line: string): ParsedLine | null {
   if (ptype === "function_call_output" || ptype === "custom_tool_call_output") {
     const out: ParsedLine = { kind: "tool_output", timestamp };
     if (isNonEmptyString(p["call_id"])) out.tool_call_id = p["call_id"];
+    // Output is a plain string or a list of {type:"input_text", text} items
+    // (image items carry no text and are skipped).
     const o = p["output"];
     if (typeof o === "string") {
       out.tool_output = o;
-    } else if (typeof o === "object" && o !== null) {
-      const od = o as Record<string, unknown>;
-      if (typeof od["content"] === "string") out.tool_output = od["content"];
-      else if (typeof od["text"] === "string") out.tool_output = od["text"];
-      const md = od["metadata"];
-      if (typeof md === "object" && md !== null) {
-        const ec = (md as Record<string, unknown>)["exit_code"];
-        if (typeof ec === "number" && ec !== 0) out.tool_is_error = true;
+    } else if (Array.isArray(o)) {
+      const parts: string[] = [];
+      for (const item of o) {
+        const text = (item as Record<string, unknown> | null)?.["text"];
+        if (typeof text === "string") parts.push(text);
       }
-    }
-    if (
-      out.tool_output !== undefined &&
-      /Process exited with code (?!0\b)\d+/.test(out.tool_output)
-    ) {
-      out.tool_is_error = true;
+      if (parts.length > 0) out.tool_output = parts.join("\n");
     }
     return out;
   }
@@ -624,7 +616,6 @@ interface PendingToolCall {
   args?: string;
   call_id?: string;
   output?: string;
-  is_error?: boolean;
 }
 
 interface PendingCluster {
@@ -1231,7 +1222,6 @@ export async function extractCodexTurns(
           call_id: p.call_id,
           argsRaw: p.args,
           outputRaw: p.output,
-          is_error: p.is_error,
         }),
       );
     }
@@ -1434,7 +1424,6 @@ export async function extractCodexTurns(
           )
             continue;
           if (parsed.tool_output !== undefined) tc.output = parsed.tool_output;
-          if (parsed.tool_is_error === true) tc.is_error = true;
           break;
         }
       }
