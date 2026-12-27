@@ -22,11 +22,22 @@ import {
   makeJsonlCheckpointSource,
   MAX_JSONL_RAW_FRAGMENT_BYTES,
   MAX_JSONL_READ_BYTES,
+  MAX_SEGMENT_TEXT_CHARS,
   readJsonlTail,
+  segmentParts,
   visitJsonlRawFragments,
   wireJsonlExtractor,
   type ExtractorHandle,
 } from "../../../src/capture/extractors/_shared.js";
+import {
+  buildToolCall,
+  MAX_TOOL_CALLS_PER_TURN,
+  truncateThinking,
+} from "../../../src/capture/extractors/_turn_meta.js";
+import {
+  eventStoredBytes,
+  STORAGE_PAYLOAD_PAGE_BYTES,
+} from "../../../src/storage/budgets.js";
 import type { Logger } from "../../../src/logging/index.js";
 import { waitFor } from "../../fixtures/jsonl.js";
 
@@ -585,5 +596,100 @@ describe("wireJsonlExtractor bounded startup", () => {
       errorCount: 1,
     });
     expect(handle.getHealth().lastError).toMatch(/made no checkpoint progress/);
+  });
+});
+
+describe("segmentParts", () => {
+  const segment = (user_message: string, assistant_message: string) => ({
+    turn_index: 3,
+    user_message,
+    assistant_message,
+    had_tool_use: true,
+    byte_offset: 99,
+    logical_turn_id: "t1",
+    tool_calls: [{ name: "shell" }],
+    tool_call_total: 1,
+    files_referenced: ["/a"],
+    thinking: "hm",
+  });
+
+  it("stores a segment whose text fits the budget as itself", () => {
+    const whole = segment("q", "x".repeat(MAX_SEGMENT_TEXT_CHARS - 1));
+    expect(segmentParts(whole)).toEqual([whole]);
+  });
+
+  it("cuts text over the budget into ordered parts that lose nothing and say the metadata once", () => {
+    const user = "u".repeat(MAX_SEGMENT_TEXT_CHARS + 10);
+    const assistant = "a".repeat(2 * MAX_SEGMENT_TEXT_CHARS);
+    const whole = segment(user, assistant);
+    const parts = segmentParts(whole);
+
+    expect(parts.map((part) => part.turn_index)).toEqual([3, 4, 5, 6]);
+    for (const part of parts) {
+      expect(
+        part.user_message.length + part.assistant_message.length,
+      ).toBeLessThanOrEqual(MAX_SEGMENT_TEXT_CHARS);
+      expect(part).toMatchObject({ byte_offset: 99, logical_turn_id: "t1" });
+    }
+    // The prompt is stored to its end before the reply starts.
+    expect(parts.map((part) => part.user_message).join("")).toBe(user);
+    expect(parts.map((part) => part.assistant_message).join("")).toBe(
+      assistant,
+    );
+    expect(parts[0]!.assistant_message).toBe("");
+    expect(parts[1]!.user_message).toBe("u".repeat(10));
+    expect(parts[2]!.user_message).toBe("");
+    for (const part of parts.slice(0, -1)) {
+      expect(part.had_tool_use).toBe(false);
+      for (const key of [
+        "tool_calls",
+        "tool_call_total",
+        "files_referenced",
+        "thinking",
+      ]) {
+        expect(part).not.toHaveProperty(key);
+      }
+    }
+    expect(parts[3]).toEqual({
+      ...whole,
+      turn_index: 6,
+      user_message: "",
+      assistant_message: parts[3]!.assistant_message,
+    });
+  });
+
+  it("never cuts a surrogate pair in half", () => {
+    const text = `${"x".repeat(MAX_SEGMENT_TEXT_CHARS - 1)}\u{1F600}${"y".repeat(8)}`;
+    const parts = segmentParts(segment("", text));
+    expect(parts.map((part) => part.assistant_message)).toEqual([
+      "x".repeat(MAX_SEGMENT_TEXT_CHARS - 1),
+      `\u{1F600}${"y".repeat(8)}`,
+    ]);
+  });
+
+  it("keeps the largest part, with the largest metadata the per-turn caps allow, inside storage's event budget", () => {
+    // Three UTF-8 bytes a unit is the most text can cost; a control
+    // character is the most a capped metadata character can cost in JSON.
+    const content = `USER: \n\nASSISTANT: ${"\u4e2d".repeat(MAX_SEGMENT_TEXT_CHARS)}`;
+    const call = buildToolCall({
+      name: "shell",
+      call_id: "call",
+      argsRaw: "\u0001".repeat(10_000),
+      outputRaw: "\u0001".repeat(10_000),
+    });
+    const metadataJson = JSON.stringify({
+      tool_calls: Array.from({ length: MAX_TOOL_CALLS_PER_TURN }, () => call),
+      thinking: truncateThinking("\u0001".repeat(10_000)).value,
+    });
+    expect(
+      eventStoredBytes({
+        id: "",
+        source: "",
+        timestamp: "",
+        content,
+        metadataJson,
+        embeddingBytes: 0,
+      }),
+    ).toBeLessThan(STORAGE_PAYLOAD_PAGE_BYTES - 1024 * 1024);
   });
 });

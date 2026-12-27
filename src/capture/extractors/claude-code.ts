@@ -35,6 +35,7 @@ import {
   readJsonlCheckpointSource,
   readJsonlOpenTurn,
   readJsonlRawFallback,
+  segmentParts,
   storeOversizedRecordPage,
   withJsonlReadSnapshot,
   wireJsonlExtractor,
@@ -624,7 +625,7 @@ export async function extractClaudeCodeTurns(
       turn.permission_mode = t.permission_mode;
     if (t.cli_version !== undefined) turn.cli_version = t.cli_version;
     if (p.model !== undefined) turn.model = p.model;
-    turns.push(turn);
+    turns.push(...segmentParts(turn));
     confirmedThroughOffset = endOffset;
   }
 
@@ -1248,7 +1249,7 @@ export async function startClaudeCodeExtractor(
         return;
       }
       let nextTurnIndex = cur.turn_index + 1;
-      for (const turn of turns) {
+      for (const [index, turn] of turns.entries()) {
         const turnSnapshot = readSnapshot?.rangeAt(
           readSnapshot.first_offset,
           turn.byte_offset,
@@ -1326,6 +1327,15 @@ export async function startClaudeCodeExtractor(
         if ((cur.source?.generation ?? 0) > 0) {
           dedupeParts.push(`source-generation:${cur.source!.generation}`);
         }
+        // Parts of one segment share its end offset; all but the last are
+        // told apart by how many parts are still to come.
+        let partsAfter = 0;
+        while (
+          turns[index + 1 + partsAfter]?.byte_offset === turn.byte_offset
+        ) {
+          partsAfter += 1;
+        }
+        if (partsAfter > 0) dedupeParts.push(`parts-after:${partsAfter}`);
         const candidate = {
           source: `fs:${path}`,
           timestamp: turn.timestamp,
@@ -1349,7 +1359,9 @@ export async function startClaudeCodeExtractor(
           log.warn("candidate_rejected", { reason: result.reason, path });
         }
         // Checkpoint each processed turn so a later mid-batch failure resumes
-        // after durable work instead of replaying the whole batch.
+        // after durable work instead of replaying the whole batch. A segment
+        // is durable once its last part is.
+        if (partsAfter > 0) continue;
         const checkpoint: ClaudeCodeOffsetEntry = {
           offset: turn.byte_offset,
           turn_index: nextTurnIndex - 1,

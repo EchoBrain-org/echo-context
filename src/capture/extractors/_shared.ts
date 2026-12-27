@@ -38,6 +38,67 @@ export function consumeRecord(
   if (timestamp !== undefined) pending.timestamp = timestamp;
 }
 
+/** The most prompt-plus-reply text one stored event carries. Storage rejects
+ *  an event over STORAGE_PAYLOAD_PAGE_BYTES (4 MiB), and a read window can
+ *  hold nearly that much text before the event's envelope is added. At three
+ *  UTF-8 bytes a UTF-16 unit this is at most 768 KiB, which leaves the
+ *  metadata (capped in _turn_meta.ts) more room than it can use. */
+export const MAX_SEGMENT_TEXT_CHARS = 256 * 1024;
+
+/** What a segment says once, however many events its text needs. */
+const SEGMENT_ONCE_KEYS = [
+  "tool_calls",
+  "tool_call_total",
+  "tool_calls_truncated",
+  "files_referenced",
+  "thinking",
+] as const;
+
+/** A segment as the events that store it: usually itself, and for text over
+ *  the budget a run of text-only parts ending in the segment with the rest.
+ *  All share the segment's end offset, so a replay cuts them identically. */
+export function segmentParts<
+  T extends {
+    turn_index: number;
+    user_message: string;
+    assistant_message: string;
+    had_tool_use: boolean;
+  },
+>(segment: T): T[] {
+  const take = (text: string, budget: number): number => {
+    if (text.length <= budget) return text.length;
+    const last = text.charCodeAt(budget - 1);
+    // Never cut a surrogate pair in half.
+    return last >= 0xd800 && last <= 0xdbff ? budget - 1 : budget;
+  };
+  const textOnly: T = { ...segment, had_tool_use: false };
+  for (const key of SEGMENT_ONCE_KEYS)
+    delete (textOnly as Record<string, unknown>)[key];
+  const parts: T[] = [];
+  let user = segment.user_message;
+  let assistant = segment.assistant_message;
+  while (user.length + assistant.length > MAX_SEGMENT_TEXT_CHARS) {
+    const u = take(user, MAX_SEGMENT_TEXT_CHARS);
+    const a =
+      u < user.length ? 0 : take(assistant, MAX_SEGMENT_TEXT_CHARS - u);
+    parts.push({
+      ...textOnly,
+      turn_index: segment.turn_index + parts.length,
+      user_message: user.slice(0, u),
+      assistant_message: assistant.slice(0, a),
+    });
+    user = user.slice(u);
+    assistant = assistant.slice(a);
+  }
+  parts.push({
+    ...segment,
+    turn_index: segment.turn_index + parts.length,
+    user_message: user,
+    assistant_message: assistant,
+  });
+  return parts;
+}
+
 export function dedupStrings(values: string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
