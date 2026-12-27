@@ -99,6 +99,10 @@ describe('projectLogicalTurns', () => {
     expect(projected.atoms.map((atom) => atom.id).sort()).toEqual(['first-half', 'second-half']);
     expect(projected.collapsed_observation_count).toBe(1);
     expect(projected.inherited_only_count).toBe(0);
+    // The copy is still an observation: the retained segments account for all three.
+    expect(
+      projected.atoms.reduce((sum, atom) => sum + (atom.provenance.raw_observation_count ?? 0), 0),
+    ).toBe(3);
   });
 
   it('retains one inherited-only representative when the caller admitted its occurrence', () => {

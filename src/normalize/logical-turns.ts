@@ -95,13 +95,28 @@ export function projectLogicalTurns(
     }
   }
 
+  // Suppressed copies are still observations: the first retained segment of
+  // their turn carries their count.
+  const isCopy = (group: NormalizedContextEvent[]): boolean =>
+    group.every((atom) => atom.conversation?.observation_kind === 'inherited');
+  const suppressedCopies = new Map<string, number>();
+  for (const group of groups.values()) {
+    const turn = turnOf(group[0]!);
+    if (isCopy(group) && turnsWithOriginal.has(turn)) {
+      suppressedCopies.set(turn, (suppressedCopies.get(turn) ?? 0) + group.length);
+    }
+  }
+
   const projected: NormalizedContextEvent[] = [...unkeyed];
   let inheritedOnlyCount = 0;
   for (const group of groups.values()) {
-    if (group.every((atom) => atom.conversation?.observation_kind === 'inherited')) {
-      if (turnsWithOriginal.has(turnOf(group[0]!))) continue;
+    const turn = turnOf(group[0]!);
+    if (isCopy(group)) {
+      if (turnsWithOriginal.has(turn)) continue;
       inheritedOnlyCount += group.length;
     }
+    const copies = suppressedCopies.get(turn) ?? 0;
+    suppressedCopies.delete(turn);
     const representative = chooseRepresentative(group);
     let latestObserved = observedAt(representative);
     for (const atom of group) {
@@ -118,7 +133,7 @@ export function projectLogicalTurns(
       },
       provenance: {
         ...representative.provenance,
-        raw_observation_count: group.length,
+        raw_observation_count: group.length + copies,
       },
     });
   }
