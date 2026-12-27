@@ -15,6 +15,7 @@ import { startClaudeCodeExtractor } from '../src/capture/extractors/claude-code.
 import { startCodexExtractor } from '../src/capture/extractors/codex.js';
 import { findClusters, type FindClustersResult } from '../src/mcp/tools/find-clusters.js';
 import { getAtoms, GET_ATOMS_MAX_IDS } from '../src/mcp/tools/get-atoms.js';
+import { searchMemories } from '../src/mcp/tools/search-memories.js';
 import type { CaptureEvent } from '../src/storage/interface.js';
 import { MemoryStorage } from '../src/storage/memory.js';
 
@@ -35,6 +36,7 @@ interface CaseReport {
   tool_calls_with_output: number;
   turn_text_bytes: number;
   fragment_bytes: number;
+  search_calls: number;
   read_calls: number;
   turns_clipped: number;
   turns_unread: number;
@@ -124,6 +126,21 @@ async function readCost(
     } while (cursor);
   }
   return { calls: calls + clipped, clipped, missing: ids.length - returned };
+}
+
+/** Calls a literal search needs before it can say "no match anywhere". */
+async function searchCost(store: MemoryStorage): Promise<number> {
+  let calls = 0;
+  let cursor: string | null | undefined;
+  do {
+    const page = await searchMemories(store, {
+      query: 'no-such-token-7f3a9c',
+      ...(cursor ? { cursor } : {}),
+    });
+    calls += 1;
+    cursor = page.next_cursor;
+  } while (cursor && calls < 10_000);
+  return calls;
 }
 
 async function runCase(provider: Provider, fileList: string): Promise<CaseReport> {
@@ -228,6 +245,7 @@ async function runCase(provider: Provider, fileList: string): Promise<CaseReport
       fragment_bytes: events
         .filter((e) => meta(e, 'capture_fragment') !== undefined)
         .reduce((sum, e) => sum + Buffer.byteLength(e.content), 0),
+      search_calls: await searchCost(store),
       read_calls: cost.calls,
       turns_clipped: cost.clipped,
       turns_unread: cost.missing,
@@ -282,7 +300,7 @@ const inheritedSurfaced = reports.reduce((sum, report) => sum + report.inherited
 const reachable = reports.reduce((sum, report) => sum + report.reachable, 0);
 console.log(
   JSON.stringify(
-    { cases: reports, total: { cases: reports.length, errors, turns: events, reachable, raw_fragments: fragments, inherited_surfaced: inheritedSurfaced, no_turn_id: sum('no_turn_id'), no_project_key: sum('no_project_key'), tool_calls: sum('tool_calls'), tool_calls_with_args: sum('tool_calls_with_args'), tool_calls_with_output: sum('tool_calls_with_output'), turn_text_bytes: sum('turn_text_bytes'), fragment_bytes: sum('fragment_bytes'), read_calls: sum('read_calls'), turns_clipped: sum('turns_clipped'), turns_unread: sum('turns_unread'), recall: events === 0 ? 0 : reachable / events } },
+    { cases: reports, total: { cases: reports.length, errors, turns: events, reachable, raw_fragments: fragments, inherited_surfaced: inheritedSurfaced, no_turn_id: sum('no_turn_id'), no_project_key: sum('no_project_key'), tool_calls: sum('tool_calls'), tool_calls_with_args: sum('tool_calls_with_args'), tool_calls_with_output: sum('tool_calls_with_output'), turn_text_bytes: sum('turn_text_bytes'), fragment_bytes: sum('fragment_bytes'), search_calls: sum('search_calls'), read_calls: sum('read_calls'), turns_clipped: sum('turns_clipped'), turns_unread: sum('turns_unread'), recall: events === 0 ? 0 : reachable / events } },
     null,
     1,
   ),
