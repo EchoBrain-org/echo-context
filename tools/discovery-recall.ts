@@ -77,6 +77,20 @@ async function reachableIds(
   return { ids, groups, warnings: [...warnings] };
 }
 
+/** Every stored event, oldest first. One query returns a bounded page, so
+ * walk the keyset until it is empty. */
+async function allEvents(store: MemoryStorage): Promise<CaptureEvent[]> {
+  const events: CaptureEvent[] = [];
+  let before: { timestamp: string; id: string } | undefined;
+  for (;;) {
+    const page = await store.query(before === undefined ? {} : { before });
+    if (page.length === 0) return events.reverse();
+    events.push(...page);
+    const oldest = page.at(-1)!;
+    before = { timestamp: oldest.timestamp, id: oldest.id };
+  }
+}
+
 async function runCase(provider: Provider, fileList: string): Promise<CaseReport> {
   // A comma-separated list loads several files into one store, for example a
   // root session together with a fork that inherits its history.
@@ -120,7 +134,7 @@ async function runCase(provider: Provider, fileList: string): Promise<CaseReport
     });
     const size = statSync(target).size;
 
-    const events = await store.query({ order: 'asc' });
+    const events = await allEvents(store);
     const conversational = events.filter((event) => event.content.startsWith('USER:'));
     // Oversized clusters are stored as opaque base64 fragments, not turns.
     const stored = events.filter((event) => meta(event, 'capture_fragment') === undefined);
