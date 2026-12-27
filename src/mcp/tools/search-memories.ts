@@ -704,6 +704,8 @@ export async function searchMemories(
     const exclude = filter.exclude_metadata_surface ?? [];
     filter.exclude_metadata_surface = [...exclude, 'coord'];
   }
+  // Raw fragments are opaque base64; storage skips them before loading payloads.
+  filter.exclude_capture_fragments = true;
   if (since !== undefined) filter.since = since;
   if (until !== undefined) filter.until = until;
   if (before !== undefined) filter.before = before;

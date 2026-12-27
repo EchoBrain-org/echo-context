@@ -229,6 +229,12 @@ export class MemoryStorage implements Storage {
         const surface = (event.metadata as { surface?: unknown } | undefined)?.surface;
         if (typeof surface === 'string' && excludeSurfaces.has(surface)) continue;
       }
+      if (
+        filter?.exclude_capture_fragments === true &&
+        (event.metadata?.['capture_fragment'] ?? null) !== null
+      ) {
+        continue;
+      }
       if (metadataMatchEntries !== undefined) {
         const md = event.metadata as Record<string, unknown> | undefined;
         let skip = false;

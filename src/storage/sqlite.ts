@@ -799,6 +799,11 @@ export class SqliteStorage implements Storage {
         `COALESCE(json_extract(e.metadata, '$.surface'), '') NOT IN (${placeholders.join(", ")})`,
       );
     }
+    if (filter?.exclude_capture_fragments === true) {
+      postDescriptorSqlPredicates.push(
+        "json_extract(e.metadata, '$.capture_fragment') IS NULL",
+      );
+    }
     if (rowLimit === 0) return [];
 
     const order = filter?.order ?? "desc";
