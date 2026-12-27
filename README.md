@@ -80,6 +80,8 @@ projection:
   collapsed-copy count, source coverage, a time range, and a small set of
   stored representative IDs.
 
+Grouped discovery pages every logical turn the bounded storage scan admits;
+the response limit and ranking apply only to the ungrouped view.
 Grouped header pages use top-level `next_cursor`. A group whose membership is
 larger than its representative preview has `membership_cursor`; concatenate
 the representative IDs with each returned member page for complete,
