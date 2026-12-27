@@ -83,13 +83,23 @@ export function projectLogicalTurns(
     else group.push(atom);
   }
 
+  // A fork replays its parent's turn in one piece, while the parent may have
+  // stored the same turn as several segments. So a copy never adds a turn
+  // when any original of that turn is present, whatever its content hash.
+  const turnOf = (atom: NormalizedContextEvent): string =>
+    `${atom.conversation?.provider}\u0000${atom.conversation?.logical_turn_id}`;
+  const turnsWithOriginal = new Set<string>();
+  for (const group of groups.values()) {
+    for (const atom of group) {
+      if (atom.conversation?.observation_kind === 'original') turnsWithOriginal.add(turnOf(atom));
+    }
+  }
+
   const projected: NormalizedContextEvent[] = [...unkeyed];
   let inheritedOnlyCount = 0;
   for (const group of groups.values()) {
-    if (
-      group.length > 0 &&
-      group.every((atom) => atom.conversation?.observation_kind === 'inherited')
-    ) {
+    if (group.every((atom) => atom.conversation?.observation_kind === 'inherited')) {
+      if (turnsWithOriginal.has(turnOf(group[0]!))) continue;
       inheritedOnlyCount += group.length;
     }
     const representative = chooseRepresentative(group);

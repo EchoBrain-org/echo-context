@@ -85,6 +85,22 @@ describe('projectLogicalTurns', () => {
     expect(projected.collapsed_observation_count).toBe(1);
   });
 
+  it('drops a fork copy whose content differs from the segments its parent stored', () => {
+    const withPayload = (atom: ReturnType<typeof observation>, hash: string) => ({
+      ...atom,
+      provenance: { ...atom.provenance, raw_payload_hash: hash },
+    });
+    const projected = projectLogicalTurns([
+      withPayload(observation({ id: 'first-half', logicalTurnId: 'turn-1', kind: 'original' }), 'a'),
+      withPayload(observation({ id: 'second-half', logicalTurnId: 'turn-1', kind: 'original' }), 'b'),
+      withPayload(observation({ id: 'whole-copy', logicalTurnId: 'turn-1', kind: 'inherited' }), 'ab'),
+    ]);
+
+    expect(projected.atoms.map((atom) => atom.id).sort()).toEqual(['first-half', 'second-half']);
+    expect(projected.collapsed_observation_count).toBe(1);
+    expect(projected.inherited_only_count).toBe(0);
+  });
+
   it('retains one inherited-only representative when the caller admitted its occurrence', () => {
     const projected = projectLogicalTurns([
       observation({ id: 'copy-a', logicalTurnId: 'old', kind: 'inherited' }),
