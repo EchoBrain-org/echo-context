@@ -159,4 +159,27 @@ describe('claude-code adapter: segments of one turn', () => {
     expect(projected.atoms.map((atom) => atom.id).sort()).toEqual(['e1', 'e2']);
     expect(projected.collapsed_observation_count).toBe(1);
   });
+
+  it('keeps a tool call apart from the later segment that carries its result', () => {
+    const withCalls = (id: string, tool_calls: Record<string, string>[]) => {
+      const atom = normalizeEvent({
+        ...claudeCodeFixture,
+        id,
+        content: 'USER: \n\nASSISTANT: ',
+        metadata: {
+          ...claudeCodeFixture.metadata,
+          logical_turn_id: 'turn-1',
+          observation_kind: 'original',
+          tool_calls,
+        },
+      });
+      if (atom === null) throw new Error('expected adapter to match');
+      return atom;
+    };
+    const projected = projectLogicalTurns([
+      withCalls('call', [{ name: 'Bash', call_id: 'call-a', args: 'ls' }]),
+      withCalls('result', [{ name: 'Bash', call_id: 'call-a', output: 'README.md' }]),
+    ]);
+    expect(projected.atoms.map((atom) => atom.id).sort()).toEqual(['call', 'result']);
+  });
 });
