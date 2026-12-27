@@ -45,7 +45,7 @@ export interface ProjectedMatch {
   /** Keys whose value was REPLACED by `{__elided:true, original_size:N}`
    *  because their serialized form exceeded the per-key cap. The original
    *  shape is opaque on a projected response — consumers wanting to drill
-   *  in must hydrate via a follow-up call (V1.6 `get_atom` tool). */
+   *  in must read the source file. */
   metadata_keys_elided?: string[];
   /** Number of metadata keys omitted by the bounded whole-object projection.
    *  Names are intentionally not enumerated so the signal stays bounded. */
@@ -85,8 +85,14 @@ export interface ProjectedMatch {
  *  wire shape. Caller-agnostic: every atom-shape retrieval tool calls this
  *  to enforce the same envelope discipline. */
 export function projectMatch(e: CaptureEvent): ProjectedMatch {
+  return projectMatchWithin(e, WIRE_SHAPE_CAPS.match_content);
+}
+
+/** `projectMatch` with an explicit serialized-content budget, for a caller
+ *  that knows how much of the result one atom may use. */
+export function projectMatchWithin(e: CaptureEvent, contentBudget: number): ProjectedMatch {
   const source = clipJsonString(e.source, WIRE_SHAPE_CAPS.match_source).value;
-  const content = clipJsonString(e.content, WIRE_SHAPE_CAPS.match_content);
+  const content = clipJsonString(e.content, contentBudget);
   const truncations: string[] = [];
   const m: ProjectedMatch = {
     id: e.id,

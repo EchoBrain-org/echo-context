@@ -25,9 +25,9 @@ import {
 } from '../internal/get-atoms-continuation.js';
 import { strictInputSchema } from '../util/strict-input.js';
 import { jsonByteLength } from '../wire-shape/bytes.js';
-import { RESULT_BYTE_CEILING } from '../wire-shape/caps.js';
+import { RESULT_BYTE_CEILING, WIRE_SHAPE_CAPS } from '../wire-shape/caps.js';
 import { compactAtom, type CompactAtom, type ViewMode } from '../wire-shape/compact.js';
-import { projectMatch, type ProjectedMatch } from '../wire-shape/match.js';
+import { projectMatchWithin, type ProjectedMatch } from '../wire-shape/match.js';
 
 const SCHEMA_VERSION = 1;
 
@@ -39,7 +39,7 @@ export const GET_ATOMS_MAX_IDS = 50;
 
 export const GET_ATOMS_DESCRIPTION =
   'Fetch bodies for known atom IDs from `find_clusters` or `search_memories`. Send 1–50 IDs per call; chunk larger cluster lists. The default `prefer="as_requested"` preserves input order and duplicates. Use `prefer="newest_first"` for resume flows; it de-duplicates, sorts newest first, and puts missing IDs last.\n\n' +
-  '`fields` accepts only `content` and `metadata`; identity fields and `truncations` are always returned. `view="rich"` is the default; `compact` removes low-value metadata. Turns are returned whole; when a page fills, the tool keeps a deterministic atom prefix and returns `next_cursor`. Repeat the exact same atom_ids, fields, view, and prefer with that cursor until it becomes null. `atoms_missing_ids` do not exist; `atoms_deferred` existing atoms wait behind `next_cursor`. Inspect coded warnings and per-atom `truncations`.';
+  '`fields` accepts only `content` and `metadata`; identity fields and `truncations` are always returned. `view="rich"` is the default; `compact` removes low-value metadata. Turns are returned whole, and a single requested ID gets the whole result for its content; a turn still marked `truncations: ["content"]` then is larger than one result, so read its `source`. When a page fills, the tool keeps a deterministic atom prefix and returns `next_cursor`. Repeat the exact same atom_ids, fields, view, and prefer with that cursor until it becomes null. `atoms_missing_ids` do not exist; `atoms_deferred` existing atoms wait behind `next_cursor`. Inspect coded warnings and per-atom `truncations`.';
 
 const preferSchema = z.enum(['as_requested', 'newest_first']);
 const viewSchema = z.enum(['compact', 'rich']);
@@ -117,8 +117,9 @@ function projectAtom(
   e: CaptureEvent,
   fields: Set<string> | undefined,
   view: ViewMode,
+  contentBudget: number = WIRE_SHAPE_CAPS.match_content,
 ): { atom: GetAtomsAtom; bytes: number } {
-  const projected: ProjectedMatch = projectMatch(e);
+  const projected: ProjectedMatch = projectMatchWithin(e, contentBudget);
 
   const truncations: string[] = [...projected.truncations];
 
@@ -377,6 +378,13 @@ export async function getAtomsPage(storage: Storage, params: GetAtomsParams): Pr
     const ev = fetchedById.get(processOrder[i]!);
     if (ev === undefined) continue;
     atoms.push(projectAtom(ev, fieldsSet, view).atom);
+    // A single requested turn has the page to itself: give its content the
+    // room the other atoms would have used, so it is clipped only when it
+    // cannot fit one result at all.
+    if (atom_ids.length === 1 && atoms[0]!.truncations.includes('content')) {
+      const spare = RESULT_BYTE_CEILING - 512 - jsonByteLength(build(null, 0));
+      atoms[0] = projectAtom(ev, fieldsSet, view, WIRE_SHAPE_CAPS.match_content + spare).atom;
+    }
     const worstCase = unreturnedFrom(i + 1);
     if (
       jsonByteLength({ ...build(null, worstCase.length), unreturned_ids: worstCase }) >
@@ -404,7 +412,7 @@ export async function getAtomsPage(storage: Storage, params: GetAtomsParams): Pr
 
   if (firstAtomOversize) {
     warnings.push(
-      '[GET_ATOMS_RESPONSE_CAP] even the first projected atom exceeded the response budget; no looping cursor was emitted. Retry with fields=["content"] or fields=["metadata"], or use get_atom(id)',
+      '[GET_ATOMS_RESPONSE_CAP] even the first projected atom exceeded the response budget; no looping cursor was emitted. Retry with fields=["content"] or fields=["metadata"]',
     );
   } else if (capIndex !== undefined) {
     warnings.push(

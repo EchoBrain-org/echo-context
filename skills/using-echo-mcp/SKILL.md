@@ -8,7 +8,7 @@ description: Use the ECHO context MCP server to recover prior work, decisions, a
 ## Select the right server
 
 Use only the `echo` MCP server and its `mcp__echo__*` tools:
-`echo_ping`, `echo_resolve_mru`, `find_clusters`, `get_atom`, `get_atoms`,
+`echo_ping`, `echo_resolve_mru`, `find_clusters`, `get_atoms`,
 `search_memories`, and `wait_for_new_turns`.
 
 Do not substitute `echo-memory` or `mcp__echo-memory__*`. That is a different,
@@ -91,7 +91,7 @@ before continuing from the returned watermark.
   `cursor`.
 
 Never send `membership_cursor` or `next_cursor` as input keys. They are response
-field names. All seven tools reject unknown top-level keys.
+field names. All six tools reject unknown top-level keys.
 
 ## Resume a repository
 
@@ -134,7 +134,7 @@ Use `wait_for_new_turns` with an offset-bearing `since`, a non-empty source
 selector, and a short timeout. Feed its `next_since` into the next poll. Fetch
 bodies with `get_atoms`.
 
-Use `get_atom` only to recover one truncated or over-wire atom. Use
+To recover one truncated turn, call `get_atoms` with only its ID. Use
 `echo_resolve_mru` to resolve an app or exact source into search filters.
 Use `echo_ping` only for connectivity.
 

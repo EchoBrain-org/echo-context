@@ -65,8 +65,6 @@ function minimalArgs(tool: string): Record<string, unknown> {
       return { atom_ids: ['missing'] };
     case 'wait_for_new_turns':
       return { source_prefix: 'test:', since: new Date().toISOString(), timeout: 0 };
-    case 'get_atom':
-      return { id: 'missing' };
     case 'echo_resolve_mru':
       return { sources: ['codex'] };
     case 'get_role_state':

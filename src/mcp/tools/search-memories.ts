@@ -842,7 +842,7 @@ export async function searchMemories(
     if (returned.length === 0) {
       const stub = identityStub(kept[0]!);
       result = buildResult([stub], responseCursorAfter(kept[0]!), [
-        '[SEARCH_RESPONSE_CAP] newest match required an identity-only stub; use get_atom(id) for its content',
+        '[SEARCH_RESPONSE_CAP] newest match required an identity-only stub; call get_atoms with that ID for its content',
       ]);
     }
   }

@@ -44,6 +44,36 @@ describe('get_atoms', () => {
     expect(r.atoms_missing_ids).toEqual([fakeId]);
   });
 
+  it('a single requested turn is verbatim up to the result ceiling', async () => {
+    const store = new MemoryStorage();
+    // Larger than the 64,000-byte per-turn budget, smaller than one result.
+    const body = 'v'.repeat(70_000);
+    const id = await store.append(evShape(1, { content: body }));
+    const other = await store.append(evShape(2));
+
+    const paged = await getAtoms(store, { atom_ids: [id, other] });
+    expect(paged.atoms[0]?.truncations).toContain('content');
+
+    const solo = await getAtoms(store, { atom_ids: [id] });
+    expect(solo.atoms[0]?.content).toBe(body);
+    expect(solo.atoms[0]?.truncations).not.toContain('content');
+    expect(solo.atoms[0]?.content_bytes_elided).toBeUndefined();
+    expect(Buffer.byteLength(JSON.stringify(solo), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+  });
+
+  it('a single turn larger than one result stays clipped, bounded, and points at its source', async () => {
+    const store = new MemoryStorage();
+    const id = await store.append(evShape(1, { content: 'w'.repeat(200_000) }));
+
+    const solo = await getAtoms(store, { atom_ids: [id] });
+    expect(solo.atoms).toHaveLength(1);
+    expect(solo.atoms[0]?.truncations).toContain('content');
+    expect(solo.atoms[0]?.content_bytes_elided).toBeGreaterThan(0);
+    expect(solo.atoms[0]?.source).toBeTruthy();
+    expect(solo.next_cursor).toBeNull();
+    expect(Buffer.byteLength(JSON.stringify(solo), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+  });
+
   it('truncations is always present (empty when nothing clipped)', async () => {
     const store = new MemoryStorage();
     const id1 = await store.append(evShape(1));

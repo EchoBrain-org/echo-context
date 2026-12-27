@@ -94,8 +94,8 @@ export interface WaitForNewTurnsParams {
 export interface WaitForNewTurnsResult {
   schema_version: 1;
   tool: 'wait_for_new_turns';
-  /** Item 038 / AC4: IDs only. The caller composes `get_atoms(turn_ids)` or
-   *  `get_atom(turn_ids[i])` for body fetch. Atomic separation: the wait
+  /** Item 038 / AC4: IDs only. The caller composes `get_atoms(turn_ids)`
+   *  for body fetch. Atomic separation: the wait
    *  envelope shrinks dramatically (no body projection), and the wake
    *  outcome is cheap to consume even when bodies are not needed. */
   turn_ids: string[];
@@ -621,8 +621,7 @@ export async function waitForNewTurns(
 }
 
 // Item 038 / AC4: turn_ids only on the wire — bodies are NOT bundled into
-// the wake envelope. Caller composes `get_atoms(turn_ids)` for summaries or
-// `get_atom(turn_ids[i])` for one verbatim atom.
+// the wake envelope. Caller composes `get_atoms(turn_ids)` for bodies.
 const waitOutputSchema = {
   schema_version: z.literal(1),
   tool: z.literal('wait_for_new_turns'),

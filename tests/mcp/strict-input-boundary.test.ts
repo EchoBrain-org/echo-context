@@ -97,7 +97,6 @@ const MINIMAL_VALID_ARGS: Record<string, Record<string, unknown>> = {
   search_memories: {},
   find_clusters: {},
   get_atoms: { atom_ids: ['atom-1'] },
-  get_atom: { id: 'atom-1' },
   wait_for_new_turns: {
     sources: ['claude_code'],
     since: '2026-05-09T00:00:00.000Z',
@@ -194,12 +193,12 @@ describe('MCP boundary — unknown-key rejection (B2)', () => {
     });
   });
 
-  it('publishes additionalProperties:false for all seven tools', async () => {
+  it('publishes additionalProperties:false for all six tools', async () => {
     const storage = new MemoryStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     const tools = await withClient(handle.url, async (client) => client.listTools());
-    expect(tools.tools).toHaveLength(7);
+    expect(tools.tools).toHaveLength(6);
     for (const tool of tools.tools) {
       const schema = tool.inputSchema as JsonSchemaLike;
       expect(schema.additionalProperties, `${tool.name} additionalProperties`).toBe(false);

@@ -5,13 +5,12 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { startMcpServer, type McpServerHandle } from '../../src/mcp/server.js';
 import { MemoryStorage } from '../../src/storage/memory.js';
 
-// The standalone echo-context MCP roster is exactly these seven read-only
+// The standalone echo-context MCP roster is exactly these six read-only
 // context tools — no coord/product/loop extras, and capture is service-only.
 const EXPECTED_TOOLS = [
   'echo_ping',
   'echo_resolve_mru',
   'find_clusters',
-  'get_atom',
   'get_atoms',
   'search_memories',
   'wait_for_new_turns',
@@ -43,7 +42,7 @@ async function withClient<T>(url: string, use: (client: Client) => Promise<T>): 
 }
 
 describe('AC3 — context-only MCP roster', () => {
-  it('exposes exactly the seven current context tools and no deprecated/product tools', async () => {
+  it('exposes exactly the six current context tools and no deprecated/product tools', async () => {
     handle = await startMcpServer(new MemoryStorage(), { port: 0 });
     const names = await listToolNames(handle.url);
     expect(names).toEqual(EXPECTED_TOOLS);
@@ -87,7 +86,6 @@ describe('AC3 — context-only MCP roster', () => {
         name: 'find_clusters',
         arguments: { since: '2026-07-21T11:00:00.000Z', until: '2026-07-21T13:00:00.000Z' },
       },
-      { name: 'get_atom', arguments: { id: atomId } },
       { name: 'get_atoms', arguments: { atom_ids: [atomId] } },
       { name: 'search_memories', arguments: { query: 'alpha', limit: 10 } },
       {
@@ -122,8 +120,7 @@ describe('AC3 — context-only MCP roster', () => {
     expect(JSON.stringify(results.get('echo_resolve_mru'))).toContain(source);
     for (const tool of [
       'find_clusters',
-      'get_atom',
-      'get_atoms',
+          'get_atoms',
       'search_memories',
       'wait_for_new_turns',
     ]) {

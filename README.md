@@ -2,7 +2,7 @@
 
 `echo-context` is ECHO's standalone context-layer package and daemon. It owns
 coding-session capture, normalization, append-only SQLite storage, bounded
-retrieval, readiness health, and the seven read-only context MCP tools sealed in
+retrieval, readiness health, and the six read-only context MCP tools sealed in
 `context-tools.v2.json`.
 
 It intentionally does **not** contain product coordination, Slack, backlog
@@ -69,7 +69,7 @@ pagination.
 
 ## Agent-facing context routing
 
-The MCP roster remains seven read-only tools. Existing `find_clusters` calls
+The MCP roster is six read-only tools. Existing `find_clusters` calls
 are unchanged. Agents may opt into a lean routing projection:
 
 - `group_by: "project"` returns canonical project keys and a `repo_path` that
@@ -399,7 +399,7 @@ FOUNDER_HOME="$HOME/.echo-context-founder-live"
 "$EXACT_CLI" status --port 39478
 ```
 
-Exercise health, the service API, all seven MCP tools, capture catch-up, bounded
+Exercise health, the service API, all six MCP tools, capture catch-up, bounded
 queries, and memory use. After founder acceptance, unload only the candidate;
 preserve its database and test evidence:
 
