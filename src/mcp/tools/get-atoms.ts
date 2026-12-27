@@ -27,7 +27,7 @@ import { strictInputSchema } from '../util/strict-input.js';
 import { jsonByteLength } from '../wire-shape/bytes.js';
 import { RESULT_BYTE_CEILING, WIRE_SHAPE_CAPS } from '../wire-shape/caps.js';
 import { compactAtom, type CompactAtom, type ViewMode } from '../wire-shape/compact.js';
-import { projectMatchWithin, type ProjectedMatch } from '../wire-shape/match.js';
+import { projectMatch, type ProjectedMatch } from '../wire-shape/match.js';
 
 const SCHEMA_VERSION = 1;
 
@@ -117,9 +117,9 @@ function projectAtom(
   e: CaptureEvent,
   fields: Set<string> | undefined,
   view: ViewMode,
-  contentBudget: number = WIRE_SHAPE_CAPS.match_content,
+  contentBudget?: number,
 ): { atom: GetAtomsAtom; bytes: number } {
-  const projected: ProjectedMatch = projectMatchWithin(e, contentBudget);
+  const projected: ProjectedMatch = projectMatch(e, contentBudget);
 
   const truncations: string[] = [...projected.truncations];
 

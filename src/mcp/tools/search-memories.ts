@@ -775,7 +775,7 @@ export async function searchMemories(
     );
   }
 
-  const projected = kept.map(projectMatch);
+  const projected = kept.map((event) => projectMatch(event));
   const fullEcho: SearchQueryEcho = {
     query: query ?? null,
     source_app: source_app ?? null,

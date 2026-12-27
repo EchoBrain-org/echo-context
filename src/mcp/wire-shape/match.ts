@@ -83,14 +83,12 @@ export interface ProjectedMatch {
 
 /** Project a raw CaptureEvent (storage row) onto the consumer-budget-safe
  *  wire shape. Caller-agnostic: every atom-shape retrieval tool calls this
- *  to enforce the same envelope discipline. */
-export function projectMatch(e: CaptureEvent): ProjectedMatch {
-  return projectMatchWithin(e, WIRE_SHAPE_CAPS.match_content);
-}
-
-/** `projectMatch` with an explicit serialized-content budget, for a caller
+ *  to enforce the same envelope discipline. `contentBudget` is for a caller
  *  that knows how much of the result one atom may use. */
-export function projectMatchWithin(e: CaptureEvent, contentBudget: number): ProjectedMatch {
+export function projectMatch(
+  e: CaptureEvent,
+  contentBudget: number = WIRE_SHAPE_CAPS.match_content,
+): ProjectedMatch {
   const source = clipJsonString(e.source, WIRE_SHAPE_CAPS.match_source).value;
   const content = clipJsonString(e.content, contentBudget);
   const truncations: string[] = [];
