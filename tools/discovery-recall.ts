@@ -90,20 +90,6 @@ async function reachableIds(
   return { ids, groups, warnings: [...warnings] };
 }
 
-/** Every stored event, oldest first. One query returns a bounded page, so
- * walk the keyset until it is empty. */
-async function allEvents(store: MemoryStorage): Promise<CaptureEvent[]> {
-  const events: CaptureEvent[] = [];
-  let before: { timestamp: string; id: string } | undefined;
-  for (;;) {
-    const page = await store.query(before === undefined ? {} : { before });
-    if (page.length === 0) return events.reverse();
-    events.push(...page);
-    const oldest = page.at(-1)!;
-    before = { timestamp: oldest.timestamp, id: oldest.id };
-  }
-}
-
 /** What it costs an agent to read every reachable turn: batch reads with
  * their continuations, plus one follow-up read per turn whose text came back
  * clipped. */
@@ -141,6 +127,20 @@ async function searchCost(store: MemoryStorage): Promise<number> {
     cursor = page.next_cursor;
   } while (cursor && calls < 10_000);
   return calls;
+}
+
+/** Every stored event, oldest first. One query returns a bounded page, so
+ * walk the keyset until it is empty. */
+async function allEvents(store: MemoryStorage): Promise<CaptureEvent[]> {
+  const events: CaptureEvent[] = [];
+  let before: { timestamp: string; id: string } | undefined;
+  for (;;) {
+    const page = await store.query(before === undefined ? {} : { before });
+    if (page.length === 0) return events.reverse();
+    events.push(...page);
+    const oldest = page.at(-1)!;
+    before = { timestamp: oldest.timestamp, id: oldest.id };
+  }
 }
 
 async function runCase(provider: Provider, fileList: string): Promise<CaseReport> {
@@ -187,11 +187,6 @@ async function runCase(provider: Provider, fileList: string): Promise<CaseReport
     const size = statSync(target).size;
 
     const events = await allEvents(store);
-    const conversational = events.filter((event) => event.content.startsWith('USER:'));
-    // Oversized clusters are stored as opaque base64 fragments, not turns.
-}
-
-    const events = await store.query({ order: 'asc' });
     const has = (event: CaptureEvent, key: string): boolean => typeof meta(event, key) === 'string';
     const count = (list: CaptureEvent[], keep: (event: CaptureEvent) => boolean): number =>
       list.filter(keep).length;
