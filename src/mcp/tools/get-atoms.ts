@@ -41,7 +41,6 @@ export const GET_ATOMS_DESCRIPTION =
   'Fetch bodies for known atom IDs from `find_clusters` or `search_memories`. Send 1–50 IDs per call; chunk larger cluster lists. The default `prefer="as_requested"` preserves input order and duplicates. Use `prefer="newest_first"` for resume flows; it de-duplicates, sorts newest first, and puts missing IDs last.\n\n' +
   '`fields` accepts only `content` and `metadata`; identity fields and `truncations` are always returned. `view="rich"` is the default; `compact` removes low-value metadata. `format="minimal"` is accepted only for compatibility and can be omitted. Turns are returned whole; when a page fills, the tool keeps a deterministic atom prefix and returns `next_cursor`. Repeat the exact same atom_ids, fields, view, and prefer with that cursor until it becomes null. `atoms_missing` is terminal absence; `atoms_deferred` is recoverable continuation work; their sum equals legacy `atoms_dropped`. `atoms_dropped_ids` remains a bounded process-order prefix. Inspect coded warnings and per-atom `truncations`.';
 
-const formatSchema = z.enum(['minimal']);
 const preferSchema = z.enum(['as_requested', 'newest_first']);
 const viewSchema = z.enum(['compact', 'rich']);
 
@@ -50,7 +49,6 @@ export type GetAtomsPrefer = 'as_requested' | 'newest_first';
 export interface GetAtomsParams {
   atom_ids: string[];
   fields?: string[];
-  format?: 'minimal';
   prefer?: GetAtomsPrefer;
   view?: ViewMode;
   /** Request-bound continuation. The original atom_ids and projection options
@@ -319,7 +317,7 @@ async function getByIdsByteAdaptive(
 }
 
 export async function getAtoms(storage: Storage, params: GetAtomsParams): Promise<GetAtomsResult> {
-  const { atom_ids, fields, format, prefer: preferIn } = params;
+  const { atom_ids, fields, prefer: preferIn } = params;
   // Schema-side validation runs at registerTool boundary; defense-in-depth
   // here for in-process callers (tests, future programmatic callers).
   if (atom_ids === undefined) {
@@ -338,10 +336,6 @@ export async function getAtoms(storage: Storage, params: GetAtomsParams): Promis
       }
     }
   }
-  // V1.6 only ships 'minimal' — `format` is essentially a future-proofing
-  // marker today.
-  void format;
-
   const prefer: GetAtomsPrefer = preferIn ?? 'as_requested';
   const view = validateView(params.view);
 
@@ -544,9 +538,6 @@ export function registerGetAtoms(server: McpServer, storage: Storage): void {
       inputSchema: strictInputSchema('get_atoms', {
         atom_ids: z.array(z.string().min(1).max(128)).min(1).max(GET_ATOMS_MAX_IDS),
         fields: z.array(z.enum(['content', 'metadata'])).max(2).optional(),
-        format: formatSchema
-          .optional()
-          .describe('Compatibility-only singleton; omit it. Minimal projection is always applied.'),
         prefer: preferSchema
           .optional()
           .describe('as_requested (default) or newest_first for resume-style hydration.'),
