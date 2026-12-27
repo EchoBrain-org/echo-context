@@ -69,8 +69,8 @@ pagination.
 
 ## Agent-facing context routing
 
-The MCP roster is six read-only tools. Existing `find_clusters` calls
-are unchanged. Agents may opt into a lean routing projection:
+The MCP roster is six read-only tools. Agents may opt into a lean routing
+projection:
 
 - `group_by: "project"` returns canonical project keys and a `repo_path` that
   can be passed back to scope later retrieval.
