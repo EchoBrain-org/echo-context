@@ -27,6 +27,13 @@ interface CaseReport {
   conversational: number;
   raw_fragments: number;
   read_to_end: boolean;
+  no_turn_id: number;
+  no_project_key: number;
+  tool_calls: number;
+  tool_calls_with_args: number;
+  tool_calls_with_output: number;
+  turn_text_bytes: number;
+  fragment_bytes: number;
   inherited: number;
   inherited_surfaced: number;
   hidden_same_turn: number;
@@ -167,6 +174,10 @@ async function runCase(provider: Provider, fileList: string): Promise<CaseReport
       const top = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]![0];
       repoScoped = (await reachableIds(store, { since, until, repo_path: top })).ids;
     }
+    const toolCalls = stored.flatMap((event) => {
+      const calls = meta(event, 'tool_calls');
+      return Array.isArray(calls) ? (calls as Record<string, unknown>[]) : [];
+    });
     const newest = turns.at(-1);
     return {
       provider,
@@ -176,6 +187,15 @@ async function runCase(provider: Provider, fileList: string): Promise<CaseReport
       raw_fragments: events.length - stored.length,
       // A trailing unanswered prompt legitimately stays unread, so allow one window.
       read_to_end: checkpoint !== null && size - (checkpoint.position ?? 0) < 4 * 1024 * 1024,
+      no_turn_id: turns.filter((e) => typeof meta(e, 'logical_turn_id') !== 'string').length,
+      no_project_key: turns.filter((e) => typeof meta(e, 'project_key') !== 'string').length,
+      tool_calls: toolCalls.length,
+      tool_calls_with_args: toolCalls.filter((call) => typeof call['args'] === 'string').length,
+      tool_calls_with_output: toolCalls.filter((call) => typeof call['output'] === 'string').length,
+      turn_text_bytes: stored.reduce((sum, e) => sum + Buffer.byteLength(e.content), 0),
+      fragment_bytes: events
+        .filter((e) => meta(e, 'capture_fragment') !== undefined)
+        .reduce((sum, e) => sum + Buffer.byteLength(e.content), 0),
       inherited: inherited.length,
       inherited_surfaced: inherited.filter((e) => all.ids.has(e.id)).length,
       hidden_same_turn: turns.filter((e) => !all.ids.has(e.id) && typeof meta(e, 'logical_turn_id') === 'string').length,
@@ -221,11 +241,13 @@ for (let index = 0; index < args.length; index += 2) {
 }
 const events = reports.reduce((sum, report) => sum + report.turns, 0);
 const fragments = reports.reduce((sum, report) => sum + report.raw_fragments, 0);
+const sum = (key: keyof CaseReport): number =>
+  reports.reduce((total, report) => total + (report[key] as number), 0);
 const inheritedSurfaced = reports.reduce((sum, report) => sum + report.inherited_surfaced, 0);
 const reachable = reports.reduce((sum, report) => sum + report.reachable, 0);
 console.log(
   JSON.stringify(
-    { cases: reports, total: { cases: reports.length, errors, turns: events, reachable, raw_fragments: fragments, inherited_surfaced: inheritedSurfaced, recall: events === 0 ? 0 : reachable / events } },
+    { cases: reports, total: { cases: reports.length, errors, turns: events, reachable, raw_fragments: fragments, inherited_surfaced: inheritedSurfaced, no_turn_id: sum('no_turn_id'), no_project_key: sum('no_project_key'), tool_calls: sum('tool_calls'), tool_calls_with_args: sum('tool_calls_with_args'), tool_calls_with_output: sum('tool_calls_with_output'), turn_text_bytes: sum('turn_text_bytes'), fragment_bytes: sum('fragment_bytes'), recall: events === 0 ? 0 : reachable / events } },
     null,
     1,
   ),
