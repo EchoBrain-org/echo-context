@@ -110,15 +110,14 @@ function validateView(view: unknown): ViewMode {
 }
 
 /** Project a CaptureEvent through the shared `projectMatch` (so caps +
- *  projector reshapes match search/tail), then optionally narrow to the
- *  caller's `fields[]`. Returns the atom shape AND its serialized byte
- *  cost so the caller can make budget decisions without re-stringifying. */
+ *  projector reshapes match search), then optionally narrow to the
+ *  caller's `fields[]`. */
 function projectAtom(
   e: CaptureEvent,
   fields: Set<string> | undefined,
   view: ViewMode,
   contentBudget?: number,
-): { atom: GetAtomsAtom; bytes: number } {
+): GetAtomsAtom {
   const projected: ProjectedMatch = projectMatch(e, contentBudget);
 
   const truncations: string[] = [...projected.truncations];
@@ -164,10 +163,7 @@ function projectAtom(
 
   if (fieldsOmitted) atom.truncations.push('fields_omitted');
 
-  const shaped: GetAtomsAtom =
-    view === 'compact' ? applyCompactFields(compactAtom(atom), fields) : atom;
-  const bytes = jsonByteLength(shaped);
-  return { atom: shaped, bytes };
+  return view === 'compact' ? applyCompactFields(compactAtom(atom), fields) : atom;
 }
 
 function applyCompactFields(atom: CompactAtom, fields: Set<string> | undefined): GetAtomsAtom {
@@ -373,13 +369,13 @@ export async function getAtomsPage(storage: Storage, params: GetAtomsParams): Pr
   for (let i = startIndex; i < processOrder.length; i++) {
     const ev = fetchedById.get(processOrder[i]!);
     if (ev === undefined) continue;
-    atoms.push(projectAtom(ev, fieldsSet, view).atom);
+    atoms.push(projectAtom(ev, fieldsSet, view));
     // A single requested turn has the page to itself: give its content the
     // room the other atoms would have used, so it is clipped only when it
     // cannot fit one result at all.
     if (atom_ids.length === 1 && atoms[0]!.truncations.includes('content')) {
       const spare = RESULT_BYTE_CEILING - 512 - jsonByteLength(build(null, 0));
-      atoms[0] = projectAtom(ev, fieldsSet, view, WIRE_SHAPE_CAPS.match_content + spare).atom;
+      atoms[0] = projectAtom(ev, fieldsSet, view, WIRE_SHAPE_CAPS.match_content + spare);
     }
     const worstCase = unreturnedFrom(i + 1);
     if (
