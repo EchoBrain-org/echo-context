@@ -11,6 +11,7 @@
 // canonical project key used by all retrieval tools.
 
 import { normalizeEvent } from '../../context-adapters/normalization.js';
+import { logicalTurnKey } from '../../normalize/logical-turns.js';
 import type { NormalizedContextEvent } from '../../normalize/types.js';
 import {
   eventStoredBytes,
@@ -198,28 +199,14 @@ function inspectLogicalCandidate(
   if (!timestampFallsWithinCandidateWindow(atom.time.occurred_at, window)) {
     return { inWindow: false };
   }
-  const conversation = atom.conversation;
-  const logicalTurnId = conversation?.logical_turn_id;
-  // Mirror projectLogicalTurns' fail-closed identity contract exactly:
-  // inherited rows remain available as representatives but cannot satisfy the
-  // early-stop target before an older stored original is fetched, but only
-  // when they have a valid projected identity with which that original could
-  // collapse. Unknown, absent, or identity-less markers remain distinct
-  // physical candidates.
-  if (
-    conversation?.observation_kind === 'inherited' &&
-    logicalTurnId !== undefined
-  ) {
-    return { inWindow: true };
-  }
-  if (
-    conversation?.observation_kind === 'original' &&
-    logicalTurnId !== undefined
-  ) {
-    return {
-      inWindow: true,
-      logicalKey: `${conversation.provider}\u0000${logicalTurnId}`,
-    };
+  // Inherited rows remain available as representatives but cannot satisfy the
+  // early-stop target before an older stored original is fetched. Rows with
+  // no trustworthy identity remain distinct physical candidates.
+  const logicalKey = logicalTurnKey(atom);
+  if (logicalKey !== undefined) {
+    return atom.conversation?.observation_kind === 'inherited'
+      ? { inWindow: true }
+      : { inWindow: true, logicalKey };
   }
   return { inWindow: true, logicalKey: `raw\u0000${event.id}` };
 }

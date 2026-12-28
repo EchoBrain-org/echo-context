@@ -10,7 +10,9 @@ export interface LogicalTurnProjection {
   inherited_only_count: number;
 }
 
-function logicalKey(atom: NormalizedContextEvent): string | undefined {
+/** The identity under which observations collapse, or undefined when the
+ * observation carries no trustworthy identity and stays a physical row. */
+export function logicalTurnKey(atom: NormalizedContextEvent): string | undefined {
   const conversation = atom.conversation;
   if (
     conversation === undefined ||
@@ -20,7 +22,10 @@ function logicalKey(atom: NormalizedContextEvent): string | undefined {
   ) {
     return undefined;
   }
-  return `${conversation.provider}\u0000${conversation.logical_turn_id}`;
+  // One provider turn can hold several stored exchanges: the agent asks, the
+  // user answers, and the same turn ID carries on. The content hash keeps
+  // those apart while a fork's byte-identical copy still collapses.
+  return `${conversation.provider}\u0000${conversation.logical_turn_id}\u0000${atom.provenance.raw_payload_hash}`;
 }
 
 function observationPriority(atom: NormalizedContextEvent): number {
@@ -68,7 +73,7 @@ export function projectLogicalTurns(
   const groups = new Map<string, NormalizedContextEvent[]>();
   const unkeyed: NormalizedContextEvent[] = [];
   for (const atom of observations) {
-    const key = logicalKey(atom);
+    const key = logicalTurnKey(atom);
     if (key === undefined) {
       unkeyed.push(atom);
       continue;

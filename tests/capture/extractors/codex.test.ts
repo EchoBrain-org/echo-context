@@ -2683,10 +2683,11 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     const logicalId = "019f8b24-7fd7-79d2-831e-ebeb897a19a6";
     writeJsonl(path, [
       sessionMeta(),
-      userMsg("earlier instant", "2026-07-22T23:29:00+09:00", logicalId),
-      assistantMsg("earlier answer", "2026-07-22T23:30:00+09:00", logicalId),
-      userMsg("later instant", "2026-07-22T14:59:00Z", logicalId),
-      assistantMsg("later answer", "2026-07-22T15:00:00Z", logicalId),
+      // The same exchange observed twice: only identical content collapses.
+      userMsg("same question", "2026-07-22T23:29:00+09:00", logicalId),
+      assistantMsg("same answer", "2026-07-22T23:30:00+09:00", logicalId),
+      userMsg("same question", "2026-07-22T14:59:00Z", logicalId),
+      assistantMsg("same answer", "2026-07-22T15:00:00Z", logicalId),
       taskComplete("2026-07-22T15:01:00Z"),
     ]);
 
@@ -2702,7 +2703,8 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     const projected = projectLogicalTurns(atoms);
 
     expect(projected.atoms).toHaveLength(1);
-    expect(projected.atoms[0]?.action.input).toBe("earlier instant");
+    expect(events).toHaveLength(2);
+    expect(projected.atoms[0]?.id).toBe(events[0]!.id);
     expect(projected.atoms[0]?.time.observed_at).toBe("2026-07-22T15:00:00Z");
   });
 
