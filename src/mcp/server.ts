@@ -18,7 +18,6 @@ import {
 import { registerEchoPing } from './tools/echo-ping.js';
 import { registerEchoResolveMru } from './tools/echo-resolve-mru.js';
 import { registerFindClusters } from './tools/find-clusters.js';
-import { registerGetAtom } from './tools/get-atom.js';
 import { registerGetAtoms } from './tools/get-atoms.js';
 import { registerSearchMemories } from './tools/search-memories.js';
 import { registerWaitForNewTurns } from './tools/wait-for-new-turns.js';
@@ -204,7 +203,6 @@ export async function startMcpServer(
     registerFindClusters(mcp, storage);
     registerGetAtoms(mcp, storage);
     registerWaitForNewTurns(mcp, storage);
-    registerGetAtom(mcp, storage);
     registerEchoResolveMru(mcp, storage);
 
     const transport = new StreamableHTTPServerTransport({

@@ -1,8 +1,7 @@
 // Shared clipping helpers for the wire-shape projectors. Two operations:
 //
-//  - clipString: head + elision-marker + tail; returns the byte count that
-//    was dropped. Used wherever a single string field needs to be capped
-//    (atom content, action.input/output, future extensions).
+//  - clipJsonString: head + elision-marker + tail under a serialized-JSON
+//    budget; returns the byte count that was dropped.
 //
 //  - clipMetadataValues: per-KEY and whole-object caps for metadata. It
 //    replaces an oversized value with `{__elided: true, original_size: N}`,
@@ -82,7 +81,7 @@ function takeUtf8Suffix(value: string, byteBudget: number): string {
 /** Head + tail UTF-8 clip with an explicit elision marker. `cap` applies
  *  to retained source bytes; the small marker is additive. Code points are
  *  never split. Returns the original string verbatim when it fits. */
-export function clipString(s: string, cap: number): ClipResult {
+function clipString(s: string, cap: number): ClipResult {
   const originalBytes = utf8ByteLength(s);
   if (originalBytes <= cap) return { value: s, bytes_elided: 0 };
   const head = takeUtf8Prefix(s, Math.floor(cap / 2));
@@ -91,18 +90,18 @@ export function clipString(s: string, cap: number): ClipResult {
   return { value: head + marker(bytes_elided) + tail, bytes_elided };
 }
 
-/** Bound the serialized JSON cost of a string, including escape expansion.
- * A raw UTF-8 cap alone is insufficient for paths containing many backslashes
- * or control characters because JSON.stringify can multiply their wire cost. */
-export function clipJsonString(value: string, jsonBudget: number): string {
-  if (jsonByteLength(value) <= jsonBudget) return value;
-  let retainedBytes = Math.max(16, Math.floor(jsonBudget / 2));
-  let clipped = clipString(value, retainedBytes).value;
-  while (jsonByteLength(clipped) > jsonBudget && retainedBytes > 16) {
-    retainedBytes = Math.max(16, Math.floor(retainedBytes / 2));
-    clipped = clipString(value, retainedBytes).value;
+/** Keep as much of a string as its serialized JSON budget holds. Escapes
+ * (backslashes, control characters) and the marker cost wire bytes beyond the
+ * retained source bytes, so the retained size shrinks by the measured
+ * overshoot until the clipped value fits. */
+export function clipJsonString(value: string, jsonBudget: number): ClipResult {
+  if (jsonByteLength(value) <= jsonBudget) return { value, bytes_elided: 0 };
+  for (let retainedBytes = jsonBudget; ; ) {
+    const clipped = clipString(value, retainedBytes);
+    const cost = jsonByteLength(clipped.value);
+    if (cost <= jsonBudget || retainedBytes <= 16) return clipped;
+    retainedBytes = Math.max(16, Math.floor((retainedBytes * jsonBudget) / cost));
   }
-  return clipped;
 }
 
 export interface ClippedMetadata {

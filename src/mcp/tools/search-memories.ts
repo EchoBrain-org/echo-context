@@ -17,7 +17,7 @@ import {
   StorageScanBudgetExceededError,
 } from '../../storage/budgets.js';
 import { withFsExclusion } from '../util/fs-exclusion.js';
-import { hasTzMarker, isoString, TZ_NAIVE_WARNING } from '../util/iso8601.js';
+import { assertIsoWithOffset, isoStringWithOffset } from '../util/iso8601.js';
 import {
   assertAbsoluteRepoPath,
   resolveRepoPath,
@@ -26,6 +26,7 @@ import {
 import { buildSourceAppMap, SOURCE_APP_VALUES, type SourceApp } from '../util/source-app.js';
 import { strictInputSchema } from '../util/strict-input.js';
 import { jsonByteLength } from '../wire-shape/bytes.js';
+import { RESULT_BYTE_CEILING } from '../wire-shape/caps.js';
 import { clipJsonString } from '../wire-shape/clip.js';
 import { projectMatch, type ProjectedMatch } from '../wire-shape/match.js';
 import { CursorDecodeError, decodeCursor, emitCursor, encodeCursor } from './_cursor.js';
@@ -34,13 +35,12 @@ import { CursorDecodeError, decodeCursor, emitCursor, encodeCursor } from './_cu
 export { CursorDecodeError, decodeCursor, encodeCursor, type DecodedCursor } from './_cursor.js';
 
 export const SEARCH_MEMORIES_DESCRIPTION =
-  "Search the user's captured ECHO memories with case-insensitive literal substring matching; this is NOT a semantic search. Use exact phrases, paths, SHAs, IDs, or error text. Results are newest first and the complete JSON result is capped at 25,000 UTF-8 bytes.\n\n" +
-  'Choose at most one source selector: `source` (one exact captured source), `source_prefix` (all sources beginning with a prefix), or `source_app` (`cursor`, `claude_code`, `codex`, `git`, `granola`). `cursor` covers historical Cursor records; this runtime does not capture new ones. For compatibility, multiple selectors still use `source > source_prefix > source_app` and emit a warning naming ignored selectors. `repo_path` and `metadata_match` add AND filters.\n\n' +
-  'Pass `next_cursor` back unchanged as `cursor`. A non-null cursor can mean more matches, a bounded scan continuation, or response-budget trimming; inspect coded `warnings`. `next_cursor: null` means the scanned window ended, but a manifest-cap warning can still make older Granola coverage incomplete. Per-match `truncations` and metadata omission fields are trust signals; use `get_atom(id)` for verbatim content when it fits, but remember its metadata remains projected.';
+  "Search the user's captured ECHO memories with case-insensitive literal substring matching; this is NOT a semantic search. Use exact phrases, paths, SHAs, IDs, or error text. Results are newest first.\n\n" +
+  'Choose at most one source selector: `source` (one exact captured source), `source_prefix` (all sources beginning with a prefix), or `source_app` (`cursor`, `claude_code`, `codex`, `git`, `granola`). `cursor` covers historical Cursor records; this runtime does not capture new ones. `repo_path` and `metadata_match` add AND filters.\n\n' +
+  'Pass `next_cursor` back unchanged as `cursor`. A non-null cursor can mean more matches, a bounded scan continuation, or response-budget trimming; inspect coded `warnings`. `next_cursor: null` means the scanned window ended, but a manifest-cap warning can still make older Granola coverage incomplete. Per-match `truncations` and metadata omission fields are trust signals.';
 
 export const DEFAULT_LIMIT = 10;
 export const MAX_LIMIT = 50;
-export const SEARCH_RESPONSE_BYTE_CEILING = 25_000;
 export const SEARCH_QUERY_ECHO_BYTE_CEILING = 4_096;
 // Hard work budget for paths that need post-storage filtering (literal
 // substring search, array-valued metadata filters, and current-Granola-run
@@ -67,10 +67,6 @@ const TOOL_METADATA_MATCH_KEYS: ReadonlySet<string> = new Set([
   'extraction_run_id',
 ]);
 
-// V1.5.6 (2026-05-08): per-match content + per-key metadata caps live in
-// the shared `src/mcp/wire-shape/` projector. `projectMatch` enforces them
-// in a single call site so a future cap tightening only touches one file.
-
 // Resolved once at module load via os.homedir().
 const SOURCE_APP_MAP = buildSourceAppMap();
 
@@ -78,11 +74,9 @@ export interface SearchMatch {
   id: string;
   source: string;
   timestamp: string;
-  /** Capped by `WIRE_SHAPE_CAPS.match_content`. When clipped, format is
-   *  head + elision marker + tail. Missing-chars invariant for consumers:
-   *  retained-byte-count + bytes_elided + marker-overhead = original. */
+  /** Whole unless the turn could not fit a page by itself. */
   content: string;
-  /** Present only when `content` was clipped by the wire-shape projector. */
+  /** Present only when `content` was clipped. */
   bytes_elided?: number;
   /** Per-KEY clipped: any single value whose JSON-stringified form exceeds
    *  `WIRE_SHAPE_CAPS.metadata_value` is replaced by
@@ -117,11 +111,6 @@ export interface SearchResult {
     query: string | null;
     source_app: SourceApp | null;
     source_prefix: string | null;
-    /** Item 038 / AC0: the exact-match `source` filter, when set. The 3-way
-     *  precedence (`source` > `source_prefix` > `source_app`) is resolved
-     *  inside the handler — query_echo surfaces ALL three input fields
-     *  verbatim so the caller can see which one(s) were passed and which
-     *  ended up applied. */
     source: string | null;
     since: string | null;
     until: string | null;
@@ -137,9 +126,7 @@ export interface SearchResult {
      *  verify which exact metadata-equality keys were forwarded. */
     metadata_match: Record<string, MetadataMatchValue> | null;
   };
-  /** V1.5.7 (Gap 6): non-blocking advisories. Mirrors
-   *  `RecentWorkContextResponse.warnings`. Today emits the TZ-naive
-   *  warning; future small advisories live here too. Always present
+  /** Non-blocking coded advisories. Always present
    *  (possibly empty) so consumers can do `r.warnings.length > 0` without
    *  optional-chaining. */
   warnings: string[];
@@ -151,8 +138,7 @@ export interface SearchMemoriesParams {
   query?: string;
   source_app?: SourceApp;
   source_prefix?: string;
-  /** Item 038 / AC0: exact-source filter. Most specific of the 3-way source
-   *  axis; when set, `source_prefix` and `source_app` are ignored. Used by
+  /** Exact-source filter; at most one source selector per call. Used by
    *  the descriptor-spread composition (`search_memories(source: desc.source,
    *  ...desc.filter)`) where `echo_resolve_mru` returns an exact path. */
   source?: string;
@@ -183,7 +169,7 @@ function boundQueryEcho(full: SearchQueryEcho): { echo: SearchQueryEcho; capped:
     return { echo: full, capped: false };
   }
   const clipNullable = (value: string | null): string | null =>
-    value === null ? null : clipJsonString(value, 384);
+    value === null ? null : clipJsonString(value, 384).value;
   const echo: SearchQueryEcho = {
     query: clipNullable(full.query),
     source_app: full.source_app,
@@ -203,8 +189,8 @@ function boundQueryEcho(full: SearchQueryEcho): { echo: SearchQueryEcho; capped:
     );
     for (const [key, value] of entries) {
       const projected = Array.isArray(value)
-        ? value.slice(0, 8).map((entry) => clipJsonString(entry, 128))
-        : clipJsonString(value, 384);
+        ? value.slice(0, 8).map((entry) => clipJsonString(entry, 128).value)
+        : clipJsonString(value, 384).value;
       const candidate = { ...bounded, [key]: projected };
       const candidateEcho = { ...echo, metadata_match: candidate };
       if (jsonByteLength(candidateEcho) > SEARCH_QUERY_ECHO_BYTE_CEILING) break;
@@ -220,7 +206,7 @@ function responseCursorAfter(event: CaptureEvent): string {
 }
 
 function identityStub(event: CaptureEvent): ProjectedMatch {
-  const source = clipJsonString(event.source, 1_024);
+  const source = clipJsonString(event.source, 1_024).value;
   const truncations = ['content', 'metadata'];
   if (source !== event.source) truncations.unshift('source');
   return {
@@ -616,6 +602,8 @@ export async function searchMemories(
     metadata_match,
   } = params;
   const limitApplied = clampLimit(limit);
+  assertIsoWithOffset('search_memories', 'since', since);
+  assertIsoWithOffset('search_memories', 'until', until);
 
   // Item 037 / AC3: validate + normalise repo_path before any storage call.
   // Throwing here surfaces through the MCP envelope handler as `isError`
@@ -628,22 +616,11 @@ export async function searchMemories(
     normalisedRepoPath = resolvedRepoPath.normalized_path;
   }
 
-  // Item 038 / AC0: 3-way source precedence — `source` (exact) wins over
-  // `source_prefix` (LIKE) wins over `source_app` (LIKE on canonical app
-  // prefix). The losing axes are ignored, NOT merged or errored. All three
-  // are echoed in `query_echo` so the caller can see what they passed and
-  // (by elimination) which one was applied.
-  let effectiveSource: string | undefined;
-  let effectivePrefix: string | undefined;
-  let effectiveSourceFamily: SourceApp | undefined;
-  if (source !== undefined) {
-    effectiveSource = source;
-  } else if (source_prefix !== undefined) {
-    effectivePrefix = source_prefix;
-  } else if (source_app !== undefined) {
-    effectivePrefix = SOURCE_APP_MAP[source_app];
-    effectiveSourceFamily = source_app;
+  if ([source, source_prefix, source_app].filter((selector) => selector !== undefined).length > 1) {
+    throw new Error('search_memories: pass only one of source, source_prefix, or source_app');
   }
+  const effectivePrefix =
+    source_prefix ?? (source_app !== undefined ? SOURCE_APP_MAP[source_app] : undefined);
 
   // Item 038 / AC0: validate + merge `metadata_match`. The storage seam ALSO
   // enforces the whitelist (defense-in-depth — see `METADATA_MATCH_KEY_WHITELIST`
@@ -690,11 +667,9 @@ export async function searchMemories(
   // Keep migrated raw filesystem notifications out of semantic results. The
   // shared helper prevents retrieval tools from drifting on this filter.
   const filter: QueryFilter = withFsExclusion({});
-  if (effectiveSource !== undefined) filter.source = effectiveSource;
+  if (source !== undefined) filter.source = source;
   if (effectivePrefix !== undefined) filter.source_prefix = effectivePrefix;
-  if (effectiveSourceFamily !== undefined) {
-    filter.source_family = effectiveSourceFamily;
-  }
+  if (source_app !== undefined) filter.source_family = source_app;
   // 057a AC1 non-pollution: search_memories() with no filter MUST NOT
   // return coord atoms by default — they're substrate plumbing, not
   // user-facing knowledge. The dedicated exclusion lives here (NOT in
@@ -704,12 +679,14 @@ export async function searchMemories(
   // retrieval); a coord-targeted exact source filter or source_prefix
   // also opts in.
   const coordExplicitlyRequested =
-    (effectiveSource !== undefined && effectiveSource.startsWith('coord:')) ||
+    (source !== undefined && source.startsWith('coord:')) ||
     (effectivePrefix !== undefined && effectivePrefix.startsWith('coord:'));
   if (!coordExplicitlyRequested) {
     const exclude = filter.exclude_metadata_surface ?? [];
     filter.exclude_metadata_surface = [...exclude, 'coord'];
   }
+  // Raw fragments are opaque base64; storage skips them before loading payloads.
+  filter.exclude_capture_fragments = true;
   if (since !== undefined) filter.since = since;
   if (until !== undefined) filter.until = until;
   if (before !== undefined) filter.before = before;
@@ -720,7 +697,7 @@ export async function searchMemories(
   }
 
   const restrictToCurrentGranolaSignals = requestedGranolaSignals(
-    effectiveSource,
+    source,
     effectivePrefix,
     metadata_match,
   );
@@ -786,30 +763,7 @@ export async function searchMemories(
     scanBudgetExhausted = scan.budgetExhausted;
   }
 
-  // V1.5.7 (Gap 6): same TZ-naive warning as get_recent_work_context. The
-  // schema regex ISO8601_RE is intentionally permissive (accepts naive
-  // strings); the warning surfaces the parse-as-local-time foot-gun on
-  // non-UTC machines without breaking callers that pass naive strings on
-  // purpose.
   const warnings: string[] = [];
-  const sourceSelectors = [
-    source !== undefined ? 'source' : null,
-    source_prefix !== undefined ? 'source_prefix' : null,
-    source_app !== undefined ? 'source_app' : null,
-  ].filter((selector): selector is string => selector !== null);
-  if (sourceSelectors.length > 1) {
-    const applied = source !== undefined ? 'source' : 'source_prefix';
-    const ignored = sourceSelectors.filter((selector) => selector !== applied);
-    warnings.push(
-      `[SOURCE_SELECTOR_PRECEDENCE] applied ${applied}; ignored ${ignored.join(', ')}. Pass one source selector per call.`,
-    );
-  }
-  if (
-    (since !== undefined && !hasTzMarker(since)) ||
-    (until !== undefined && !hasTzMarker(until))
-  ) {
-    warnings.push(TZ_NAIVE_WARNING);
-  }
   if (scanBudgetExhausted) {
     warnings.push(
       `[SEARCH_SCAN_BUDGET] scan budget reached: ${SEARCH_SCAN_MAX_ROWS} rows / ${SEARCH_SCAN_MAX_BYTES} bytes / ${SEARCH_SCAN_MAX_PAGES} pages maximum; pass next_cursor to continue`,
@@ -821,7 +775,7 @@ export async function searchMemories(
     );
   }
 
-  const projected = kept.map(projectMatch);
+  const projected = kept.map((event) => projectMatch(event));
   const fullEcho: SearchQueryEcho = {
     query: query ?? null,
     source_app: source_app ?? null,
@@ -855,7 +809,7 @@ export async function searchMemories(
       ...warnings,
       ...(matches.some((match) => (match.metadata_keys_omitted ?? 0) > 0)
         ? [
-            '[SEARCH_METADATA_CAP] one or more matches omitted metadata keys; inspect metadata_keys_omitted. get_atom(id) can recover verbatim content when it fits, but metadata remains projected; read the captured source when exact metadata is required',
+            '[SEARCH_METADATA_CAP] one or more matches omitted metadata keys; inspect metadata_keys_omitted; read the captured source when exact metadata is required',
           ]
         : []),
       ...extraWarnings,
@@ -864,20 +818,20 @@ export async function searchMemories(
 
   let returned = [...projected];
   let result = buildResult(returned, next_cursor);
-  if (jsonByteLength(result) > SEARCH_RESPONSE_BYTE_CEILING && kept.length > 0) {
+  if (jsonByteLength(result) > RESULT_BYTE_CEILING && kept.length > 0) {
     while (returned.length > 0) {
       const lastRaw = kept[returned.length - 1]!;
       const responseWarning =
         `[SEARCH_RESPONSE_CAP] returned newest ${returned.length} of ${projected.length} candidate matches; ` +
         'next_cursor resumes after the last returned match';
       result = buildResult(returned, responseCursorAfter(lastRaw), [responseWarning]);
-      if (jsonByteLength(result) <= SEARCH_RESPONSE_BYTE_CEILING) break;
+      if (jsonByteLength(result) <= RESULT_BYTE_CEILING) break;
       returned = returned.slice(0, -1);
     }
     if (returned.length === 0) {
       const stub = identityStub(kept[0]!);
       result = buildResult([stub], responseCursorAfter(kept[0]!), [
-        '[SEARCH_RESPONSE_CAP] newest match required an identity-only stub; use get_atom(id) for verbatim content when it fits, but metadata remains projected',
+        '[SEARCH_RESPONSE_CAP] newest match required an identity-only stub; call get_atoms with that ID for its content',
       ]);
     }
   }
@@ -953,10 +907,10 @@ export function registerSearchMemories(server: McpServer, storage: Storage): voi
           .max(4096)
           .optional()
           .describe(
-            'Exact captured-source filter. Pass only one of source, source_prefix, or source_app; legacy mixed calls preserve precedence and emit a warning.',
+            'Exact captured-source filter. Pass only one of source, source_prefix, or source_app.',
           ),
-        since: isoString.optional(),
-        until: isoString.optional(),
+        since: isoStringWithOffset.optional(),
+        until: isoStringWithOffset.optional(),
         cursor: z.string().max(4096).optional(),
         limit: z.number().int().min(1).max(MAX_LIMIT).optional(),
         repo_path: z

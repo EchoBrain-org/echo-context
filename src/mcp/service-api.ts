@@ -10,9 +10,9 @@ import {
   type RecentWorkContextParams,
 } from './internal/cluster-engine.js';
 import {
-  getAtoms,
+  getAtomsPage,
+  type GetAtomsPage,
   type GetAtomsParams,
-  type GetAtomsResult,
 } from './tools/get-atoms.js';
 import {
   searchMemories,
@@ -199,19 +199,14 @@ function projectServiceV1Clusters(
 /** The MCP result can evolve additively, but service-v1 is a frozen external
  * contract. Keep continuation-only MCP fields out of the HTTP response until a
  * separately versioned service contract explicitly adopts them. */
-function projectServiceV1GetAtoms(
-  response: GetAtomsResult,
-): Omit<GetAtomsResult, 'atoms_missing' | 'atoms_deferred' | 'next_cursor'> {
+function projectServiceV1GetAtoms({ result, unreturned_ids }: GetAtomsPage): unknown {
   return {
-    schema_version: response.schema_version,
-    tool: response.tool,
-    atoms: response.atoms,
-    atoms_dropped: response.atoms_dropped,
-    atoms_dropped_ids: response.atoms_dropped_ids,
-    ...(response.atoms_dropped_ids_omitted !== undefined
-      ? { atoms_dropped_ids_omitted: response.atoms_dropped_ids_omitted }
-      : {}),
-    warnings: response.warnings,
+    schema_version: result.schema_version,
+    tool: result.tool,
+    atoms: result.atoms,
+    atoms_dropped: unreturned_ids.length,
+    atoms_dropped_ids: unreturned_ids,
+    warnings: result.warnings,
   };
 }
 
@@ -327,7 +322,7 @@ export async function handleServiceApi(
         route,
         response,
         projectServiceV1GetAtoms(
-          await getAtoms(storage, input as unknown as GetAtomsParams),
+          await getAtomsPage(storage, input as unknown as GetAtomsParams),
         ),
       );
       return true;

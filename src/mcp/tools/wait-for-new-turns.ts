@@ -28,7 +28,7 @@ import {
 import type { CaptureEvent, QueryFilter, Storage } from '../../storage/interface.js';
 import { canonicalizeTimestamp, compareTimestampInstants } from '../../util/timestamp.js';
 import { withFsExclusion } from '../util/fs-exclusion.js';
-import { hasTzMarker, isoStringWithOffset, TZ_NAIVE_WARNING } from '../util/iso8601.js';
+import { assertIsoWithOffset, isoStringWithOffset } from '../util/iso8601.js';
 import { strictInputSchema } from '../util/strict-input.js';
 import {
   assertAbsoluteRepoPath,
@@ -64,7 +64,7 @@ export const WAIT_MAX_STORAGE_SCAN_WINDOWS = 4;
 const SOURCE_APP_SET = new Set<string>(SOURCE_APP_VALUES);
 
 export const WAIT_FOR_NEW_TURNS_DESCRIPTION =
-  'Long-poll for newly completed context atoms. Provide non-empty `sources`, non-empty `source_prefix`, or both. In `sources`, app names (`cursor`, `claude_code`, `codex`, `git`, `granola`) match every captured source for that app; other strings are exact sources. `source_prefix` is additive, so combining it with `sources` returns their union. Duplicate selectors are de-duplicated.\n\n' +
+  'Long-poll for new context atoms. Provide non-empty `sources`, non-empty `source_prefix`, or both. In `sources`, app names (`cursor`, `claude_code`, `codex`, `git`, `granola`) match every captured source for that app; other strings are exact sources. `source_prefix` is additive, so combining it with `sources` returns their union. Duplicate selectors are de-duplicated.\n\n' +
   '`since` is exclusive and must carry an explicit UTC offset (`Z` or `±HH:MM`) — offset-less timestamps are rejected, because a local-time misparse feeds a future watermark into the `next_since` loop and silently hides every new turn. The response contains oldest-first `turn_ids`; fetch bodies with `get_atoms`. Always pass the returned `next_since` into the next call, including after an empty timeout. At most 20 IDs normally return per wake, with coded warnings for backlog, timestamp-tie, or storage-scan limits. `timeout` defaults to 30 seconds and is capped at 60. Client cancellation stops polling promptly.';
 
 export interface WaitForNewTurnsParams {
@@ -94,8 +94,8 @@ export interface WaitForNewTurnsParams {
 export interface WaitForNewTurnsResult {
   schema_version: 1;
   tool: 'wait_for_new_turns';
-  /** Item 038 / AC4: IDs only. The caller composes `get_atoms(turn_ids)` or
-   *  `get_atom(turn_ids[i])` for body fetch. Atomic separation: the wait
+  /** Item 038 / AC4: IDs only. The caller composes `get_atoms(turn_ids)`
+   *  for body fetch. Atomic separation: the wait
    *  envelope shrinks dramatically (no body projection), and the wake
    *  outcome is cheap to consume even when bodies are not needed. */
   turn_ids: string[];
@@ -448,8 +448,6 @@ function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
   });
 }
 
-const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}(?::?\d{2})?)?$/;
-
 export interface WaitForNewTurnsOptions {
   /** Override the 1s default poll interval. Used by tests to keep them
    *  fast; production never overrides. NOT exposed via the MCP schema —
@@ -486,15 +484,12 @@ export async function waitForNewTurns(
   if (hasSources && params.sources!.length > WAIT_MAX_SOURCES) {
     throw new Error(`wait_for_new_turns: sources exceeds max ${WAIT_MAX_SOURCES} per call`);
   }
-  if (params.since === undefined || !ISO_RE.test(params.since)) {
+  if (params.since === undefined) {
     throw new Error('wait_for_new_turns: since must be a valid ISO 8601 timestamp');
   }
+  assertIsoWithOffset('wait_for_new_turns', 'since', params.since);
   const since = canonicalizeTimestamp(params.since);
-  // B3: the MCP schema requires an explicit offset, but in-process callers
-  // reach here unchecked — surface the same [TZ] warning the sibling
-  // retrieval tools emit for a local-time parse.
   const warnings: string[] = [];
-  if (!hasTzMarker(params.since)) warnings.push(TZ_NAIVE_WARNING);
 
   // Item 037 / AC5: validate + normalise repo_path before the poll loop
   // so a bad input fails immediately rather than after the first timeout.
@@ -626,8 +621,7 @@ export async function waitForNewTurns(
 }
 
 // Item 038 / AC4: turn_ids only on the wire — bodies are NOT bundled into
-// the wake envelope. Caller composes `get_atoms(turn_ids)` for summaries or
-// `get_atom(turn_ids[i])` for one verbatim atom.
+// the wake envelope. Caller composes `get_atoms(turn_ids)` for bodies.
 const waitOutputSchema = {
   schema_version: z.literal(1),
   tool: z.literal('wait_for_new_turns'),

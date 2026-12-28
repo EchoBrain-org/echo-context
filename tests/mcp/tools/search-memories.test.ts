@@ -1,8 +1,8 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { RESULT_BYTE_CEILING, WIRE_SHAPE_CAPS } from '../../../src/mcp/wire-shape/caps.js';
 import {
-  SEARCH_RESPONSE_BYTE_CEILING,
   SEARCH_SCAN_PAGE_ROWS,
   searchMemories,
   type SearchResult,
@@ -310,7 +310,9 @@ describe('searchMemories Bug A — per-match content envelope cap', () => {
     const m = r.matches[0]!;
     // Net match content is bounded by the cap + a small marker overhead, NOT
     // the original 100KB. Cap is the load-bearing invariant; assert it here.
-    expect(m.content.length).toBeLessThanOrEqual(2500);
+    expect(Buffer.byteLength(JSON.stringify(m.content), 'utf8')).toBeLessThanOrEqual(
+      WIRE_SHAPE_CAPS.match_content,
+    );
     // Both ends present — caller can identify the original by sentinel
     // strings without reading the middle.
     expect(m.content.startsWith('HEAD_SENTINEL_')).toBe(true);
@@ -326,11 +328,12 @@ describe('searchMemories Bug A — per-match content envelope cap', () => {
     expect(m.truncations).toContain('content');
   });
 
-  it('total response envelope stays under the consumer 25k budget on a 10× ~100KB-match fixture (the 15:54 PDT failure mode)', async () => {
+  it('every page stays under the result ceiling on a 10× ~100KB-match fixture, and the cursor reaches all ten (the 15:54 PDT failure mode)', async () => {
     const store = new MemoryStorage();
     // Reproduce the 15:54 PDT shape exactly: many large matches under the
     // codex prefix, all matching a substring query. Pre-fix: 3 matches blew
-    // 318k chars. Post-fix: even 10 matches must stay under 25k.
+    // 318k chars. Each turn is too large for a page by itself, so each is
+    // clipped and the pages continue through the cursor.
     for (let i = 0; i < 10; i++) {
       await store.append({
         source: `fs:codex-${i}.jsonl`,
@@ -339,15 +342,25 @@ describe('searchMemories Bug A — per-match content envelope cap', () => {
       });
     }
 
-    const r = await searchMemories(store, { query: 'JSON-RPC', limit: 10 });
-
-    expect(r.total_returned).toBe(10);
-    const envelopeBytes = JSON.stringify(r).length;
-    // Hard envelope ceiling — the load-bearing acceptance check.
-    expect(envelopeBytes).toBeLessThan(25_000);
-    // Every match contributes a bytes_elided field, since each original
-    // content was ~100KB.
-    expect(r.matches.every((m) => typeof m.bytes_elided === 'number')).toBe(true);
+    const sources: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const r = await searchMemories(store, {
+        query: 'JSON-RPC',
+        limit: 10,
+        ...(cursor !== undefined ? { cursor } : {}),
+      });
+      // Hard envelope ceiling — the load-bearing acceptance check.
+      expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+      expect(r.total_returned).toBeGreaterThan(0);
+      // Every match contributes a bytes_elided field, since each original
+      // content was ~100KB.
+      expect(r.matches.every((m) => typeof m.bytes_elided === 'number')).toBe(true);
+      sources.push(...r.matches.map((m) => m.source));
+      cursor = r.next_cursor ?? undefined;
+    } while (cursor !== undefined);
+    expect(sources).toHaveLength(10);
+    expect(new Set(sources).size).toBe(10);
   });
 
   it('V1.5.6 — total envelope stays under 25k on a 10× ~100KB-METADATA-tool_calls fixture (the 16:14 PDT failure mode)', async () => {
@@ -428,7 +441,7 @@ describe('searchMemories — whole-response UTF-8 budget', () => {
       true,
     );
     expect(Buffer.byteLength(JSON.stringify(result), 'utf8')).toBeLessThanOrEqual(
-      SEARCH_RESPONSE_BYTE_CEILING,
+      RESULT_BYTE_CEILING,
     );
   });
 
@@ -453,7 +466,7 @@ describe('searchMemories — whole-response UTF-8 budget', () => {
     for (let page = 0; page < 30; page += 1) {
       const result = await searchMemories(store, { limit: 50, ...(cursor ? { cursor } : {}) });
       expect(Buffer.byteLength(JSON.stringify(result), 'utf8')).toBeLessThanOrEqual(
-        SEARCH_RESPONSE_BYTE_CEILING,
+        RESULT_BYTE_CEILING,
       );
       observed.push(...result.matches.map((match) => match.id));
       sawResponseCap ||= result.warnings.some((warning) =>
@@ -485,7 +498,7 @@ describe('searchMemories — whole-response UTF-8 budget', () => {
       true,
     );
     expect(Buffer.byteLength(JSON.stringify(first), 'utf8')).toBeLessThanOrEqual(
-      SEARCH_RESPONSE_BYTE_CEILING,
+      RESULT_BYTE_CEILING,
     );
     expect(first.next_cursor).toBeNull();
   });
@@ -558,11 +571,8 @@ describe('searchMemories — historical raw filesystem events are excluded', () 
   });
 });
 
-// Gap 6 (V1.5.7, surfaced 2026-05-08 17:01 PDT v1.5-livetest): the TZ-naive
-// warning is emitted by get_recent_work_context but was silent on
-// search_memories despite the two tools sharing the same regex. Lifted into
-// `src/mcp/util/iso8601.ts`; both tools now emit the same TZ_NAIVE_WARNING.
-describe('searchMemories Gap 6 — TZ-naive timestamp warning parity', () => {
+// Offset-less timestamps parse as local time; every tool rejects them.
+describe('searchMemories — warnings and timestamp offsets', () => {
   it('warnings is always present (empty when no advisories)', async () => {
     const store = new MemoryStorage();
     await store.append({
@@ -575,18 +585,14 @@ describe('searchMemories Gap 6 — TZ-naive timestamp warning parity', () => {
     expect(r.warnings).toEqual([]);
   });
 
-  it('emits TZ_NAIVE_WARNING when `since` lacks a TZ marker', async () => {
+  it('rejects an offset-less `since` or `until`', async () => {
     const store = new MemoryStorage();
-    const r = await searchMemories(store, { since: '2026-05-08T22:00:00' });
-    expect(r.warnings.length).toBe(1);
-    expect(r.warnings[0]).toMatch(/lacks a TZ specifier/);
-  });
-
-  it('emits TZ_NAIVE_WARNING when `until` lacks a TZ marker', async () => {
-    const store = new MemoryStorage();
-    const r = await searchMemories(store, { until: '2026-05-08T22:00:00' });
-    expect(r.warnings.length).toBe(1);
-    expect(r.warnings[0]).toMatch(/lacks a TZ specifier/);
+    await expect(searchMemories(store, { since: '2026-05-08T22:00:00' })).rejects.toThrow(
+      /since must be a valid ISO 8601 timestamp with an explicit offset/,
+    );
+    await expect(searchMemories(store, { until: '2026-05-08T22:00:00' })).rejects.toThrow(
+      /until must be a valid ISO 8601 timestamp with an explicit offset/,
+    );
   });
 
   it('does NOT emit when both inputs carry a TZ marker (Z, +HH:MM)', async () => {
@@ -596,40 +602,6 @@ describe('searchMemories Gap 6 — TZ-naive timestamp warning parity', () => {
       until: '2026-05-08T23:00:00+00:00',
     });
     expect(r.warnings).toEqual([]);
-  });
-
-  it('idempotent — single warning even when both inputs are naive', async () => {
-    const store = new MemoryStorage();
-    const r = await searchMemories(store, {
-      since: '2026-05-08T22:00:00',
-      until: '2026-05-08T23:00:00',
-    });
-    expect(r.warnings.length).toBe(1);
-  });
-
-  it('naive window filters as local time and still emits the [TZ] warning', async () => {
-    const store = new MemoryStorage();
-    await store.append({
-      source: 'fs:x',
-      timestamp: new Date('2026-05-08T22:30:00').toISOString(),
-      content: 'inside local window',
-    });
-    await store.append({
-      source: 'fs:x',
-      timestamp: new Date('2026-05-08T23:30:00').toISOString(),
-      content: 'outside local window',
-    });
-
-    const r = await searchMemories(store, {
-      source: 'fs:x',
-      since: '2026-05-08T22:00:00',
-      until: '2026-05-08T23:00:00',
-      limit: 5,
-    });
-
-    expect(r.matches.map((m) => m.content)).toEqual(['inside local window']);
-    expect(r.warnings).toHaveLength(1);
-    expect(r.warnings[0]).toMatch(/^\[TZ\]/);
   });
 });
 
@@ -974,7 +946,7 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
     expect(r.matches[0]!.metadata?.['granola_atom_type']).toBe('summary');
   });
 
-  it('source_prefix wins on conflict and query_echo records both raw inputs', async () => {
+  it('rejects conflicting source selectors through the live server', async () => {
     handle = await startMcpServer(store, { port: 0 });
     const result = (await withClient(handle.url, async (c) =>
       c.callTool({
@@ -984,13 +956,9 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
           source_prefix: 'cursor-chat:',
         },
       }),
-    )) as CallToolResultLike;
-    const parsed = JSON.parse(result.content![0]!.text) as SearchResult;
-    // source_prefix wins (3 cursor-chat events in the fixture).
-    expect(parsed.matches.length).toBeGreaterThan(0);
-    expect(parsed.matches.every((m) => m.source.startsWith('cursor-chat:'))).toBe(true);
-    expect(parsed.query_echo.source_app).toBe('codex');
-    expect(parsed.query_echo.source_prefix).toBe('cursor-chat:');
+    )) as CallToolResultLike & { isError?: boolean };
+    expect(result.isError).toBe(true);
+    expect(result.content![0]!.text).toMatch(/pass only one of source/);
   });
 
   it('paginates a 60-row recency-only result via next_cursor (no query)', async () => {
@@ -1373,35 +1341,20 @@ describe('searchMemories — AC0 source (exact) + metadata_match', () => {
     );
   });
 
-  it('(b) `source` + `source_prefix` together: `source` wins (more-specific)', async () => {
+  it('(b) rejects more than one source selector', async () => {
     const store = await seedSiblingSources();
-    // source_prefix would normally catch both rollouts; source wins.
-    const r = await searchMemories(store, {
-      source: 'fs:/Users/x/.codex/sessions/rollout-A.jsonl',
-      source_prefix: 'fs:/Users/x/.codex/sessions/',
-      limit: 50,
-    });
-    expect(r.total_returned).toBe(4);
-    expect(r.matches.every((m) => m.source === 'fs:/Users/x/.codex/sessions/rollout-A.jsonl')).toBe(
-      true,
-    );
-  });
-
-  it('(c) `source` + `source_prefix` + `source_app` together: `source` wins', async () => {
-    const store = await seedSiblingSources();
-    const r = await searchMemories(store, {
-      source: 'fs:/Users/x/.codex/sessions/rollout-A.jsonl',
-      source_prefix: 'fs:/Users/x/.codex/sessions/',
-      source_app: 'codex',
-      limit: 50,
-    });
-    expect(r.total_returned).toBe(4);
-    expect(r.matches.every((m) => m.source === 'fs:/Users/x/.codex/sessions/rollout-A.jsonl')).toBe(
-      true,
-    );
-    expect(r.query_echo.source_app).toBe('codex');
-    expect(r.query_echo.source_prefix).toBe('fs:/Users/x/.codex/sessions/');
-    expect(r.query_echo.source).toBe('fs:/Users/x/.codex/sessions/rollout-A.jsonl');
+    const source = 'fs:/Users/x/.codex/sessions/rollout-A.jsonl';
+    const source_prefix = 'fs:/Users/x/.codex/sessions/';
+    for (const selectors of [
+      { source, source_prefix },
+      { source, source_app: 'codex' as const },
+      { source_prefix, source_app: 'codex' as const },
+      { source, source_prefix, source_app: 'codex' as const },
+    ]) {
+      await expect(searchMemories(store, { ...selectors, limit: 50 })).rejects.toThrow(
+        /pass only one of source, source_prefix, or source_app/,
+      );
+    }
   });
 
   it('(d) `metadata_match: {composer_id: X}` filters correctly', async () => {

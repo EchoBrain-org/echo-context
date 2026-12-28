@@ -2,7 +2,7 @@
 
 `echo-context` is ECHO's standalone context-layer package and daemon. It owns
 coding-session capture, normalization, append-only SQLite storage, bounded
-retrieval, readiness health, and the seven read-only context MCP tools sealed in
+retrieval, readiness health, and the six read-only context MCP tools sealed in
 `context-tools.v2.json`.
 
 It intentionally does **not** contain product coordination, Slack, backlog
@@ -69,8 +69,8 @@ pagination.
 
 ## Agent-facing context routing
 
-The MCP roster remains seven read-only tools. Existing `find_clusters` calls
-are unchanged. Agents may opt into a lean routing projection:
+The MCP roster is six read-only tools. Agents may opt into a lean routing
+projection:
 
 - `group_by: "project"` returns canonical project keys and a `repo_path` that
   can be passed back to scope later retrieval.
@@ -80,17 +80,18 @@ are unchanged. Agents may opt into a lean routing projection:
   collapsed-copy count, source coverage, a time range, and a small set of
   stored representative IDs.
 
+Grouped discovery pages every logical turn the bounded storage scan admits;
+the response limit and ranking apply only to the ungrouped view.
 Grouped header pages use top-level `next_cursor`. A group whose membership is
 larger than its representative preview has `membership_cursor`; concatenate
 the representative IDs with each returned member page for complete,
 duplicate-free membership. Group cursors freeze the resolved time window and
 fail closed if delayed capture changes the bounded result set.
 
-`get_atoms` remains capped at 50 requested IDs and 25,000 response bytes. When
+`get_atoms` returns whole turns, capped at 50 requested IDs and 80,000 response bytes. When
 that byte budget defers existing atoms, repeat the same IDs and projection
-options with `next_cursor`. `atoms_missing` is terminal absence;
-`atoms_deferred` is recoverable work, and their sum is the compatibility
-`atoms_dropped` count for that page.
+options with `next_cursor`. `atoms_missing_ids` do not exist; `atoms_deferred`
+existing atoms wait behind `next_cursor`.
 
 ## Agent instruction ownership
 
@@ -150,11 +151,11 @@ package.
 
 The beta is distributed from the
 [GitHub prereleases](https://github.com/EchoBrain-org/echo-context/releases),
-not from the npm registry. For `0.1.0-beta.10`, download all three assets from
+not from the npm registry. For `0.1.0-beta.11`, download all three assets from
 the same release:
 
-- `echo-context-0.1.0-beta.10.tgz`
-- `echo-context-0.1.0-beta.10.tgz.sha256`
+- `echo-context-0.1.0-beta.11.tgz`
+- `echo-context-0.1.0-beta.11.tgz.sha256`
 - `beta-release-manifest.v1.json`
 
 The manifest binds the version and tag to the reviewed source commit, tarball
@@ -163,15 +164,15 @@ Verify the downloaded tarball before installing it. On Linux use
 `sha256sum -c`; on macOS use `shasum -a 256 -c`:
 
 ```sh
-sha256sum -c echo-context-0.1.0-beta.10.tgz.sha256
-# macOS: shasum -a 256 -c echo-context-0.1.0-beta.10.tgz.sha256
+sha256sum -c echo-context-0.1.0-beta.11.tgz.sha256
+# macOS: shasum -a 256 -c echo-context-0.1.0-beta.11.tgz.sha256
 ```
 
 On Windows PowerShell:
 
 ```powershell
-$expected = (Get-Content .\echo-context-0.1.0-beta.10.tgz.sha256).Split()[0].ToLower()
-$actual = (Get-FileHash .\echo-context-0.1.0-beta.10.tgz -Algorithm SHA256).Hash.ToLower()
+$expected = (Get-Content .\echo-context-0.1.0-beta.11.tgz.sha256).Split()[0].ToLower()
+$actual = (Get-FileHash .\echo-context-0.1.0-beta.11.tgz -Algorithm SHA256).Hash.ToLower()
 if ($actual -ne $expected) { throw "ECHO Context tarball checksum mismatch" }
 ```
 
@@ -184,7 +185,7 @@ npm --version
 mkdir echo-context-preview
 cd echo-context-preview
 npm init -y
-npm install --save-exact /absolute/path/to/echo-context-0.1.0-beta.10.tgz
+npm install --save-exact /absolute/path/to/echo-context-0.1.0-beta.11.tgz
 ./node_modules/.bin/echo-context version
 ./node_modules/.bin/echo-context daemon run
 ```
@@ -400,7 +401,7 @@ FOUNDER_HOME="$HOME/.echo-context-founder-live"
 "$EXACT_CLI" status --port 39478
 ```
 
-Exercise health, the service API, all seven MCP tools, capture catch-up, bounded
+Exercise health, the service API, all six MCP tools, capture catch-up, bounded
 queries, and memory use. After founder acceptance, unload only the candidate;
 preserve its database and test evidence:
 

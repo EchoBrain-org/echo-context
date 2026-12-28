@@ -250,6 +250,37 @@ describe('search_memories bounded storage scan', () => {
     expect(getByIds.mock.calls.map(([chunk]) => chunk.length)).toEqual([100, 1]);
   });
 
+  it.each([
+    ['memory', () => new MemoryStorage()],
+    ['sqlite', () => new SqliteStorage(':memory:')],
+  ] as const)('does not spend scan bytes on raw fragments or return them (%s)', async (_name, open) => {
+    const storage = open();
+    // Six fragments exceed the 16 MiB scan budget on their own.
+    const blob = 'A'.repeat(STORAGE_PAYLOAD_PAGE_BYTES - 1_024);
+    for (let rank = 0; rank < 6; rank += 1) {
+      await storage.append({
+        source: 'fs:/sessions/s.jsonl',
+        timestamp: timestampForRank(rank),
+        content: blob,
+        metadata: { capture_fragment: 'oversized_jsonl_cluster' },
+      });
+    }
+    const needleId = await storage.append({
+      source: 'fs:/sessions/s.jsonl',
+      timestamp: timestampForRank(6),
+      content: 'needle behind fragments',
+    });
+
+    const found = await searchMemories(storage, { query: 'needle' });
+    expect(found.matches.map((match) => match.id)).toEqual([needleId]);
+    expect(found.next_cursor).toBeNull();
+    expect(found.warnings ?? []).toEqual([]);
+
+    const listed = await searchMemories(storage, { query: 'aaaa' });
+    expect(listed.matches).toEqual([]);
+    expect(listed.next_cursor).toBeNull();
+  });
+
   it('keeps recency-only work to one limit-plus-one storage query', async () => {
     const storage = new MemoryStorage();
     for (let rank = 0; rank < 100; rank += 1) {

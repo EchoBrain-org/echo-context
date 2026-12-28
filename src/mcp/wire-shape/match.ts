@@ -5,7 +5,7 @@
 // surfaced 2026-05-08.
 //
 // Why a separate projector for matches (vs the cluster-shape projector
-// inside recent-work-context.ts): the trace tool returns
+// in the cluster engine): the trace builder returns
 // NormalizedContextEvent atoms (post-`normalizeEvent`) inside cluster
 // envelopes; the atom-shape tools return raw CaptureEvent rows directly.
 // Different shapes, different surface area, different lifecycle stage.
@@ -14,15 +14,15 @@
 
 import type { CaptureEvent } from '../../storage/interface.js';
 import { WIRE_SHAPE_CAPS } from './caps.js';
-import { clipJsonString, clipMetadataValues, clipString } from './clip.js';
+import { clipJsonString, clipMetadataValues } from './clip.js';
 import { projectToolCallsTrajectory } from './tool-calls.js';
 
 export interface ProjectedMatch {
   id: string;
   source: string;
   timestamp: string;
-  /** Capped at WIRE_SHAPE_CAPS.match_content. When clipped, the format is
-   *  head + elision marker + tail; `bytes_elided` carries the dropped count. */
+  /** Whole unless it alone exceeds WIRE_SHAPE_CAPS.match_content; then
+   *  head + elision marker + tail, and `bytes_elided` carries the dropped count. */
   content: string;
   /** Set only when `content` was clipped. Original size reconstruction:
    *  retained-content-bytes - marker-bytes + bytes_elided. */
@@ -45,7 +45,7 @@ export interface ProjectedMatch {
   /** Keys whose value was REPLACED by `{__elided:true, original_size:N}`
    *  because their serialized form exceeded the per-key cap. The original
    *  shape is opaque on a projected response — consumers wanting to drill
-   *  in must hydrate via a follow-up call (V1.6 `get_atom` tool). */
+   *  in must read the source file. */
   metadata_keys_elided?: string[];
   /** Number of metadata keys omitted by the bounded whole-object projection.
    *  Names are intentionally not enumerated so the signal stays bounded. */
@@ -64,7 +64,7 @@ export interface ProjectedMatch {
    *  Vocabulary:
    *    - `"source"` — the stored source descriptor was clipped by serialized
    *      JSON cost so escape expansion cannot make one atom unpageable.
-   *    - `"content"` — content body was clipped to `match_content` cap.
+   *    - `"content"` — the content was too large for one page and was clipped.
    *    - `"metadata.<key>"` — per-key byte cap fired on `<key>`; the value
    *      is opaqued out (`{__elided:true, original_size:N}`). LOSSY.
    *    - `"metadata.<key>:projected"` — projector reshaped `<key>` to a
@@ -83,10 +83,14 @@ export interface ProjectedMatch {
 
 /** Project a raw CaptureEvent (storage row) onto the consumer-budget-safe
  *  wire shape. Caller-agnostic: every atom-shape retrieval tool calls this
- *  to enforce the same envelope discipline. */
-export function projectMatch(e: CaptureEvent): ProjectedMatch {
-  const source = clipJsonString(e.source, WIRE_SHAPE_CAPS.match_source);
-  const content = clipString(e.content, WIRE_SHAPE_CAPS.match_content);
+ *  to enforce the same envelope discipline. `contentBudget` is for a caller
+ *  that knows how much of the result one atom may use. */
+export function projectMatch(
+  e: CaptureEvent,
+  contentBudget: number = WIRE_SHAPE_CAPS.match_content,
+): ProjectedMatch {
+  const source = clipJsonString(e.source, WIRE_SHAPE_CAPS.match_source).value;
+  const content = clipJsonString(e.content, contentBudget);
   const truncations: string[] = [];
   const m: ProjectedMatch = {
     id: e.id,

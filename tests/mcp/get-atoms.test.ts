@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { getAtoms, GET_ATOMS_MAX_IDS } from '../../src/mcp/tools/get-atoms.js';
+import { getAtoms, getAtomsPage, GET_ATOMS_MAX_IDS } from '../../src/mcp/tools/get-atoms.js';
+import { RESULT_BYTE_CEILING } from '../../src/mcp/wire-shape/caps.js';
 import { MemoryStorage } from '../../src/storage/memory.js';
 import type { CaptureEvent } from '../../src/storage/interface.js';
 
@@ -16,6 +17,9 @@ function evShape(
   };
 }
 
+// A whole turn large enough that a handful fill one result page.
+const PAGE_FILLING_BODY = 'b'.repeat(16_000);
+
 describe('get_atoms', () => {
   it('returns atoms in REQUESTED ORDER, regardless of insertion order', async () => {
     const store = new MemoryStorage();
@@ -25,20 +29,127 @@ describe('get_atoms', () => {
 
     const r = await getAtoms(store, { atom_ids: [id3, id1, id2] });
     expect(r.atoms.map((a) => a.id)).toEqual([id3, id1, id2]);
-    expect(r.atoms_dropped).toBe(0);
-    expect(r.atoms_dropped_ids).toEqual([]);
-    expect(r.atoms_dropped_ids_omitted).toBeUndefined();
+    expect(r.atoms_missing_ids).toEqual([]);
+    expect(r.atoms_deferred).toBe(0);
   });
 
-  it('missing IDs are reported in atoms_dropped_ids (in requested order)', async () => {
+  it('missing IDs are reported in atoms_missing_ids (in requested order)', async () => {
     const store = new MemoryStorage();
     const id1 = await store.append(evShape(1));
     const fakeId = '00000000-0000-0000-0000-000000000000';
 
     const r = await getAtoms(store, { atom_ids: [fakeId, id1] });
     expect(r.atoms.map((a) => a.id)).toEqual([id1]);
-    expect(r.atoms_dropped).toBe(1);
-    expect(r.atoms_dropped_ids).toEqual([fakeId]);
+    expect(r.atoms_missing).toBe(1);
+    expect(r.atoms_missing_ids).toEqual([fakeId]);
+  });
+
+  it('a single requested turn is verbatim up to the result ceiling', async () => {
+    const store = new MemoryStorage();
+    // Larger than the 64,000-byte per-turn budget, smaller than one result.
+    const body = 'v'.repeat(70_000);
+    const id = await store.append(evShape(1, { content: body }));
+    const other = await store.append(evShape(2));
+
+    const paged = await getAtoms(store, { atom_ids: [id, other] });
+    expect(paged.atoms[0]?.truncations).toContain('content');
+
+    const solo = await getAtoms(store, { atom_ids: [id] });
+    expect(solo.atoms[0]?.content).toBe(body);
+    expect(solo.atoms[0]?.truncations).not.toContain('content');
+    expect(solo.atoms[0]?.content_bytes_elided).toBeUndefined();
+    expect(Buffer.byteLength(JSON.stringify(solo), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+  });
+
+  it('a single turn larger than one result stays clipped, bounded, and points at its source', async () => {
+    const store = new MemoryStorage();
+    const id = await store.append(evShape(1, { content: 'w'.repeat(200_000) }));
+
+    const solo = await getAtoms(store, { atom_ids: [id] });
+    expect(solo.atoms).toHaveLength(1);
+    expect(solo.atoms[0]?.truncations).toContain('content');
+    expect(solo.atoms[0]?.content_bytes_elided).toBeGreaterThan(0);
+    expect(solo.atoms[0]?.source).toBeTruthy();
+    expect(solo.next_cursor).toBeNull();
+    expect(Buffer.byteLength(JSON.stringify(solo), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+  });
+
+  // Sizes on both sides of the per-turn budget (64,000) and the result
+  // ceiling (80,000); escape-heavy text costs two wire bytes per character.
+  const BODIES: Array<[string, string]> = [60_000, 79_000, 80_000, 90_000, 110_000, 200_000].flatMap(
+    (n): Array<[string, string]> => [
+      [`${n} plain`, 'p'.repeat(n)],
+      [`${n} escape-heavy`, '\\'.repeat(n)],
+    ],
+  );
+
+  it.each(BODIES)('a single requested ID is never lost: %s', async (_label, body) => {
+    const store = new MemoryStorage();
+    const id = await store.append(evShape(1, { content: body }));
+    for (const fields of [undefined, ['content']]) {
+      const solo = await getAtoms(store, { atom_ids: [id], fields });
+      const size = Buffer.byteLength(JSON.stringify(solo), 'utf8');
+      expect(size).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+      expect(solo.atoms.map((a) => a.id)).toEqual([id]);
+      const atom = solo.atoms[0]!;
+      if (atom.truncations.includes('content')) {
+        // Clipped only because it cannot fit: the result is full, not half empty.
+        expect(atom.content_bytes_elided).toBeGreaterThan(0);
+        expect(size).toBeGreaterThan(RESULT_BYTE_CEILING - 1_024);
+      } else {
+        expect(atom.content).toBe(body);
+      }
+    }
+  });
+
+  it.each(BODIES)('a multi-ID page never loses a turn silently: %s', async (_label, body) => {
+    const store = new MemoryStorage();
+    const ids = [
+      await store.append(evShape(1)),
+      await store.append(evShape(2, { content: body })),
+      await store.append(evShape(3)),
+    ];
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await getAtoms(store, { atom_ids: ids, cursor });
+      expect(Buffer.byteLength(JSON.stringify(page), 'utf8')).toBeLessThanOrEqual(
+        RESULT_BYTE_CEILING,
+      );
+      expect(page.atoms.length).toBeGreaterThan(0);
+      for (const atom of page.atoms) {
+        seen.push(atom.id);
+        if (atom.content !== (atom.id === ids[1] ? body : atom.content)) {
+          expect(atom.truncations).toContain('content');
+          // The per-turn budget is used, not half of it.
+          expect(Buffer.byteLength(JSON.stringify(atom.content), 'utf8')).toBeGreaterThan(63_000);
+        }
+      }
+      cursor = page.next_cursor ?? undefined;
+    } while (cursor !== undefined);
+    expect(seen).toEqual(ids);
+  });
+
+  it('the first turn of a page is clipped to the room left by the longest ID echo, never dropped', async () => {
+    const store = new MemoryStorage();
+    const metadata = Object.fromEntries(
+      Array.from({ length: 40 }, (_, i) => [`k${i}`, 'm'.repeat(90)]),
+    );
+    const id = await store.append(evShape(1, { content: 'c'.repeat(70_000), metadata }));
+    const missing = Array.from({ length: 49 }, (_, i) => String(i).padStart(128, 'z'));
+    for (const atom_ids of [[id, ...missing], [...missing, id]]) {
+      const page = await getAtomsPage(store, { atom_ids });
+      const wire = { ...page.result, unreturned_ids: page.unreturned_ids };
+      expect(Buffer.byteLength(JSON.stringify(wire), 'utf8')).toBeLessThanOrEqual(
+        RESULT_BYTE_CEILING,
+      );
+      expect(page.result.atoms.map((a) => a.id)).toEqual([id]);
+      expect(page.result.atoms[0]!.truncations).toContain('content');
+      expect(
+        Buffer.byteLength(JSON.stringify(page.result.atoms[0]!.content), 'utf8'),
+      ).toBeGreaterThan(55_000);
+      expect(page.result.next_cursor).toBeNull();
+    }
   });
 
   it('truncations is always present (empty when nothing clipped)', async () => {
@@ -48,12 +159,22 @@ describe('get_atoms', () => {
     expect(r.atoms[0]!.truncations).toEqual([]);
   });
 
-  it('content cap fires → truncations contains "content" + content_bytes_elided populated', async () => {
+  it('returns a turn whole when it fits a page; clips only a turn too large for one page', async () => {
     const store = new MemoryStorage();
-    const id1 = await store.append(evShape(1, { content: 'HEAD_' + 'x'.repeat(50_000) + '_TAIL' }));
-    const r = await getAtoms(store, { atom_ids: [id1] });
-    expect(r.atoms[0]!.truncations).toContain('content');
-    expect(r.atoms[0]!.content_bytes_elided).toBeGreaterThan(0);
+    const whole = 'HEAD_' + 'x'.repeat(50_000) + '_TAIL';
+    const fits = await store.append(evShape(1, { content: whole }));
+    const tooLarge = await store.append(
+      evShape(2, { content: 'HEAD_' + 'x'.repeat(200_000) + '_TAIL' }),
+    );
+    const r = await getAtoms(store, { atom_ids: [fits] });
+    expect(r.atoms[0]!.content).toBe(whole);
+    expect(r.atoms[0]!.truncations).toEqual([]);
+    const clipped = await getAtoms(store, { atom_ids: [tooLarge] });
+    expect(clipped.atoms[0]!.truncations).toContain('content');
+    expect(clipped.atoms[0]!.content_bytes_elided).toBeGreaterThan(0);
+    expect(Buffer.byteLength(JSON.stringify(clipped), 'utf8')).toBeLessThanOrEqual(
+      RESULT_BYTE_CEILING,
+    );
   });
 
   it('projector reshape (tool_calls) → truncations contains "metadata.tool_calls:projected" (NOT "metadata.tool_calls")', async () => {
@@ -185,20 +306,18 @@ describe('get_atoms', () => {
 
   it('deterministic prefix-drop on response budget overflow — drops the overflow atom AND every remaining requested ID (NOT a hole in the middle)', async () => {
     const store = new MemoryStorage();
-    // Force a small-budget scenario: each atom carries ~5KB serialized
-    // (after wire-shape projection's per-key cap). Stuff 50 atoms with
-    // big metadata so the running envelope crosses the 25k ceiling
+    // 50 whole turns of ~16KB each, so the running envelope crosses the ceiling
     // somewhere in the middle.
     const ids: string[] = [];
     for (let i = 0; i < 50; i++) {
       const id = await store.append(
         evShape(i, {
-          content: 'small body',
+          content: PAGE_FILLING_BODY,
           metadata: {
             session_id: `s${i}`,
             // 30 mostly-equal tool-calls projects to 30-string trajectory
-            // ~600 bytes; small enough that many atoms accumulate before
-            // crossing 25k.
+            // ~600 bytes; several atoms accumulate before
+            // crossing the ceiling.
             tool_calls: Array.from({ length: 30 }, () => ({
               name: 'Bash',
               args: 'x'.repeat(2_000),
@@ -210,18 +329,17 @@ describe('get_atoms', () => {
       ids.push(id);
     }
 
-    const r = await getAtoms(store, { atom_ids: ids });
+    const { result: r, unreturned_ids: droppedIds } = await getAtomsPage(store, { atom_ids: ids });
 
     expect(r.atoms.length).toBeGreaterThan(0);
     expect(r.atoms.length).toBeLessThan(50);
-    expect(r.atoms_dropped).toBe(50 - r.atoms.length);
-    // Dropped IDs are the contiguous tail of the requested order — NOT
+    expect(r.atoms_deferred).toBe(50 - r.atoms.length);
+    // Unreturned IDs are the contiguous tail of the requested order — NOT
     // a hole in the middle.
-    const droppedIds = r.atoms_dropped_ids;
     const expectedTail = ids.slice(r.atoms.length);
     expect(droppedIds).toEqual(expectedTail);
-    // Envelope respects the 25k ceiling.
-    expect(JSON.stringify(r).length).toBeLessThanOrEqual(25_000);
+    // Envelope respects the ceiling.
+    expect(JSON.stringify(r).length).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
   });
 
   it('next_cursor recovers every byte-budget-deferred atom exactly once', async () => {
@@ -231,7 +349,7 @@ describe('get_atoms', () => {
       ids.push(
         await store.append(
           evShape(i, {
-            content: 'small body',
+            content: PAGE_FILLING_BODY,
             metadata: {
               session_id: `s${i}`,
               tool_calls: Array.from({ length: 30 }, () => ({
@@ -252,9 +370,8 @@ describe('get_atoms', () => {
         atom_ids: ids,
         ...(cursor !== undefined ? { cursor } : {}),
       });
-      expect(Buffer.byteLength(JSON.stringify(page), 'utf8')).toBeLessThanOrEqual(25_000);
+      expect(Buffer.byteLength(JSON.stringify(page), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
       expect(page.atoms_missing).toBe(0);
-      expect(page.atoms_dropped).toBe(page.atoms_deferred);
       recovered.push(...page.atoms.map((atom) => atom.id));
       cursor = page.next_cursor ?? undefined;
     } while (cursor !== undefined);
@@ -282,7 +399,7 @@ describe('get_atoms', () => {
     expect(page.atoms[0]?.truncations).toContain('source');
     expect(page.atoms_deferred).toBe(0);
     expect(page.next_cursor).toBeNull();
-    expect(Buffer.byteLength(JSON.stringify(page), 'utf8')).toBeLessThanOrEqual(25_000);
+    expect(Buffer.byteLength(JSON.stringify(page), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
   });
 
   it('continuation reports missing IDs once and rejects changed request options', async () => {
@@ -292,7 +409,7 @@ describe('get_atoms', () => {
       ids.push(
         await store.append(
           evShape(i, {
-            content: 'small body',
+            content: PAGE_FILLING_BODY,
             metadata: {
               session_id: `s${i}`,
               tool_calls: Array.from({ length: 30 }, () => ({
@@ -311,7 +428,7 @@ describe('get_atoms', () => {
 
     const first = await getAtoms(store, { atom_ids: requested });
     expect(first.atoms_missing).toBe(2);
-    expect(first.atoms_dropped).toBe(first.atoms_missing + first.atoms_deferred);
+    expect(first.atoms_missing_ids).toEqual([missingA, missingB]);
     expect(first.next_cursor).not.toBeNull();
 
     const tamperedPayload = JSON.parse(
@@ -335,8 +452,7 @@ describe('get_atoms', () => {
       cursor: first.next_cursor!,
     });
     expect(second.atoms_missing).toBe(0);
-    expect(second.atoms_dropped_ids).not.toContain(missingA);
-    expect(second.atoms_dropped_ids).not.toContain(missingB);
+    expect(second.atoms_missing_ids).toEqual([]);
 
     await expect(
       getAtoms(store, {
@@ -360,7 +476,7 @@ describe('get_atoms', () => {
       ids.push(
         await store.append(
           evShape(i, {
-            content: 'small body',
+            content: PAGE_FILLING_BODY,
             metadata: {
               session_id: `s${i}`,
               tool_calls: Array.from({ length: 30 }, () => ({
@@ -398,7 +514,7 @@ describe('get_atoms', () => {
         await store.append(
           evShape(i, {
             source: `fs:/Users/dev/.codex/sessions/2026/05/20/rollout-${i}.jsonl`,
-            content: 'small body',
+            content: 'b'.repeat(1_500),
             metadata: {
               session_id: `s${i}`,
               repo_root: '/repo',
@@ -425,12 +541,12 @@ describe('get_atoms', () => {
     const rich = await getAtoms(store, { atom_ids: ids });
     const compact = await getAtoms(store, { atom_ids: ids, view: 'compact' });
 
-    expect(rich.atoms_dropped).toBeGreaterThan(0);
-    expect(compact.atoms_dropped).toBeLessThan(rich.atoms_dropped);
-    expect(JSON.stringify(compact).length).toBeLessThanOrEqual(25_000);
+    expect(rich.atoms_deferred).toBeGreaterThan(0);
+    expect(compact.atoms_deferred).toBeLessThan(rich.atoms_deferred);
+    expect(JSON.stringify(compact).length).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
   });
 
-  it('many individually-small metadata keys are bounded before one atom can exceed 25k', async () => {
+  it('many individually-small metadata keys are bounded before one atom can exceed the ceiling', async () => {
     const store = new MemoryStorage();
     // Reproduce the former hole: many values individually fit the per-key
     // cap but collectively exceeded the result budget.
@@ -446,16 +562,15 @@ describe('get_atoms', () => {
     expect(r.atoms).toHaveLength(1);
     expect(r.atoms[0]?.metadata_keys_omitted).toBeGreaterThan(0);
     expect(r.atoms[0]?.truncations).toContain('metadata');
-    expect(r.atoms_dropped).toBe(0);
-    expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThanOrEqual(25_000);
+    expect(r.atoms_deferred).toBe(0);
+    expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
   });
 
-  it('REGRESSION (post-build review): final envelope respects 25k ceiling even with many missing IDs after a near-ceiling accepted prefix', async () => {
+  it('REGRESSION (post-build review): final envelope respects the ceiling even with many missing IDs after a near-ceiling accepted prefix', async () => {
     // Cursor + Codex flagged: previously the size check used a tentative
-    // envelope with `atoms_dropped: 0, atoms_dropped_ids: []` but the
-    // final envelope returned the real dropped-IDs array. With ~36-char
+    // envelope without the missing-ID echo the final envelope carries. With ~36-char
     // UUIDs + JSON quoting/commas, a near-ceiling accepted prefix plus
-    // many missing IDs could push the final envelope over 25k.
+    // many missing IDs could push the final envelope over the ceiling.
     const store = new MemoryStorage();
     // Build 10 atoms whose projected bodies sit just under the ceiling
     // collectively. Then request them interleaved with 40 missing UUIDs.
@@ -463,7 +578,7 @@ describe('get_atoms', () => {
     for (let i = 0; i < 10; i++) {
       const id = await store.append(
         evShape(i, {
-          content: 'small',
+          content: 'c'.repeat(7_300),
           metadata: {
             session_id: `s${i}`,
             tool_calls: Array.from({ length: 30 }, () => ({
@@ -477,7 +592,7 @@ describe('get_atoms', () => {
       realIds.push(id);
     }
     // 40 missing UUIDs (each 36 chars) interleaved at the END so they all
-    // get pushed to atoms_dropped_ids in the final response.
+    // get echoed in the final response.
     const missingIds = Array.from(
       { length: 40 },
       (_, i) => `00000000-0000-0000-0000-${i.toString().padStart(12, '0')}`,
@@ -488,27 +603,29 @@ describe('get_atoms', () => {
 
     // Final envelope MUST respect the ceiling — this is the load-bearing
     // assertion that was previously not actually enforced.
-    expect(JSON.stringify(r).length).toBeLessThanOrEqual(25_000);
+    expect(JSON.stringify(r).length).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
   });
 
-  it('bounds an all-missing response whose valid IDs are expensive to JSON-escape', async () => {
+  it('stays under the ceiling when missing IDs are expensive to JSON-escape', async () => {
     const store = new MemoryStorage();
+    const realId = await store.append(evShape(1, { content: 'c'.repeat(45_000) }));
     const ids = Array.from(
-      { length: GET_ATOMS_MAX_IDS },
+      { length: GET_ATOMS_MAX_IDS - 1 },
       (_, i) => '\u0001'.repeat(126) + i.toString().padStart(2, '0'),
     );
 
-    const r = await getAtoms(store, { atom_ids: ids });
+    const page = await getAtomsPage(store, { atom_ids: [realId, ...ids] });
+    const r = page.result;
 
-    expect(r.atoms).toEqual([]);
-    expect(r.atoms_dropped).toBe(GET_ATOMS_MAX_IDS);
-    expect(r.atoms_dropped_ids_omitted).toBeGreaterThan(0);
-    expect(r.atoms_dropped_ids.length + (r.atoms_dropped_ids_omitted ?? 0)).toBe(
-      GET_ATOMS_MAX_IDS,
-    );
-    expect(r.atoms_dropped_ids).toEqual(ids.slice(0, r.atoms_dropped_ids.length));
-    expect(r.warnings).toContainEqual(expect.stringContaining('[GET_ATOMS_DROPPED_ID_CAP]'));
-    expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThanOrEqual(25_000);
+    expect(r.atoms_missing_ids).toEqual(ids);
+    expect(r.atoms_missing).toBe(ids.length);
+    expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+    expect(
+      Buffer.byteLength(JSON.stringify({ atoms: r.atoms, ids: page.unreturned_ids }), 'utf8'),
+    ).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+    // The real atom is still returned once the caller drops the bogus IDs.
+    const retry = await getAtoms(store, { atom_ids: [realId] });
+    expect(retry.atoms.map((atom) => atom.id)).toEqual([realId]);
   });
 
   // V1.6 (item 032) AC4 — prefer='newest_first' resume-friendly ordering.
@@ -526,7 +643,7 @@ describe('get_atoms', () => {
       });
       // evShape(i) has timestamp 10:0i:00 — so descending = ids[4..0].
       expect(r.atoms.map((a) => a.id)).toEqual([ids[4], ids[3], ids[2], ids[1], ids[0]]);
-      expect(r.atoms_dropped).toBe(0);
+      expect(r.atoms_deferred).toBe(0);
     });
 
     it('missing IDs are appended at the END of iteration order under newest_first', async () => {
@@ -542,7 +659,7 @@ describe('get_atoms', () => {
         prefer: 'newest_first',
       });
       expect(r.atoms.map((a) => a.id)).toEqual([id2, id1]);
-      expect(r.atoms_dropped_ids).toEqual([fake]);
+      expect(r.atoms_missing_ids).toEqual([fake]);
     });
 
     it('duplicate IDs in input are de-duplicated to first occurrence (NEW opt-in behavior, R2-3)', async () => {
@@ -600,7 +717,7 @@ describe('get_atoms', () => {
         const id = await store.append({
           source: `fs:/tmp/sess-${i}.jsonl`,
           timestamp: ts,
-          content: 'small body',
+          content: PAGE_FILLING_BODY,
           metadata: { ...heavyMeta },
         });
         ids.push(id);
@@ -611,14 +728,13 @@ describe('get_atoms', () => {
       const input = [...ids, missing1, missing2];
 
       // newest_first: 4 newest survive, oldest + missing drop.
-      const rNewest = await getAtoms(store, {
+      const { result: rNewest, unreturned_ids: droppedIds } = await getAtomsPage(store, {
         atom_ids: input,
         prefer: 'newest_first',
       });
       // The four atoms that survived must all have timestamp ≥ the four
       // that got dropped — that's the load-bearing resume-call guarantee.
       const survivedIds = rNewest.atoms.map((a) => a.id);
-      const droppedIds = rNewest.atoms_dropped_ids;
       // Sanity: missing IDs are in dropped (they never had a chance to
       // survive — newest_first appends them last in the iteration order).
       expect(droppedIds).toContain(missing1);
@@ -639,12 +755,14 @@ describe('get_atoms', () => {
       // as_requested (baseline): the LAST N in request order drop. Since
       // ids[] is appended in ascending timestamp order + missing at the
       // end, the dropped tail = some real-ids tail + missing IDs.
-      const rAsReq = await getAtoms(store, { atom_ids: input });
+      const { result: rAsReq, unreturned_ids: asReqDropped } = await getAtomsPage(store, {
+        atom_ids: input,
+      });
       // The accepted prefix is contiguous from input[0]. Equivalently:
       // for every atom in rAsReq.atoms, its index in input is strictly
       // less than the smallest index of any dropped ID in input.
       const acceptedIdxs = rAsReq.atoms.map((a) => input.indexOf(a.id));
-      const droppedIdxs = rAsReq.atoms_dropped_ids.map((d) => input.indexOf(d));
+      const droppedIdxs = asReqDropped.map((d) => input.indexOf(d));
       const maxAccepted = Math.max(...acceptedIdxs);
       const minDropped = Math.min(...droppedIdxs);
       expect(maxAccepted).toBeLessThan(minDropped);
@@ -659,7 +777,7 @@ describe('get_atoms', () => {
       for (let i = 0; i < 50; i++) {
         const id = await store.append(
           evShape(i, {
-            content: 'small body',
+            content: PAGE_FILLING_BODY,
             metadata: {
               session_id: `s${i}`,
               tool_calls: Array.from({ length: 30 }, () => ({
@@ -676,11 +794,11 @@ describe('get_atoms', () => {
         atom_ids: ids,
         prefer: 'newest_first',
       });
-      expect(JSON.stringify(r).length).toBeLessThanOrEqual(25_000);
+      expect(JSON.stringify(r).length).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
     });
   });
 
-  it('atoms_dropped_ids includes both missing AND budget-dropped IDs in requested order', async () => {
+  it('a missing ID in the middle does not disturb the returned order', async () => {
     const store = new MemoryStorage();
     const realIds: string[] = [];
     for (let i = 0; i < 5; i++) {
@@ -691,7 +809,7 @@ describe('get_atoms', () => {
       atom_ids: [realIds[0]!, fake, realIds[1]!, realIds[2]!],
     });
     expect(r.atoms.map((a) => a.id)).toEqual([realIds[0], realIds[1], realIds[2]]);
-    expect(r.atoms_dropped_ids).toEqual([fake]);
-    expect(r.atoms_dropped).toBe(1);
+    expect(r.atoms_missing_ids).toEqual([fake]);
+    expect(r.atoms_missing).toBe(1);
   });
 });

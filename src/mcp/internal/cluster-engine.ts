@@ -1,11 +1,7 @@
 // Item 038 / AC3: canonical home for the cluster-discovery engine.
 //
-// Moved from `src/mcp/tools/recent-work-context.ts` (where it was tangled
-// with the now-deprecated MCP-tool wrapper). The engine is a strategy-
-// internal helper — it's NOT exposed as an MCP tool. Its consumers are:
-//   - `src/mcp/tools/find-clusters.ts` (the V1.6 split's discovery half)
-//   - `src/mcp/tools/recent-work-context.ts` (deprecated; stays as a
-//     wrapper until the 2026-05-17 follow-up removes the registration)
+// The engine is not an MCP tool. Its consumers are `find_clusters`
+// (`src/mcp/tools/find-clusters.ts`) and the service API's `/v1/clusters`.
 //
 // `repo_path` is normalized once at engine entry and converted to the shared
 // canonical project key used by all retrieval tools.
@@ -20,7 +16,7 @@ import {
 } from '../../storage/budgets.js';
 import type { CaptureEvent, QueryFilter, Storage } from '../../storage/interface.js';
 import { noUsefulCluster } from '../../trace/auto-expand.js';
-import { buildRecentWorkContext, rankClusters, rankReasonsFor } from '../../trace/index.js';
+import { buildRecentWorkContext, rankClusters, rankReasonsFor, type ClusterMode } from '../../trace/index.js';
 import type {
   ArtifactHint,
   Query,
@@ -28,7 +24,7 @@ import type {
   ResponseFormat,
 } from '../../trace/types.js';
 import { withFsExclusion } from '../util/fs-exclusion.js';
-import { hasTzMarker, TZ_NAIVE_WARNING } from '../util/iso8601.js';
+import { assertIsoWithOffset } from '../util/iso8601.js';
 import {
   assertAbsoluteRepoPath,
   resolveRepoPath,
@@ -503,6 +499,7 @@ async function runRecentWorkContextPass(
   format: ResponseFormat,
   artifactHint: ArtifactHint | undefined,
   repoPath: ResolvedRepoPath | null,
+  mode: ClusterMode,
 ): Promise<RecentWorkContextResponse> {
   const storageCap = limit * STORAGE_OVERFETCH;
   // Historical raw-fs exclusion uses one shared retrieval helper.
@@ -538,18 +535,18 @@ async function runRecentWorkContextPass(
     query.repo_path = repoPath.normalized_path;
   }
 
-  const response = buildRecentWorkContext(events, query, normalizeEvent);
+  const response = buildRecentWorkContext(events, query, normalizeEvent, mode);
 
   // Storage-cap silent-truncation guard. When the storage query returned
   // exactly `limit * STORAGE_OVERFETCH` rows, additional in-window atoms may
   // have been silently dropped at the storage layer; surface a single warning
-  // so the consumer can raise `limit` or narrow `(since, until)`.
+  // so the consumer can narrow the window.
   if (storagePage.logicalCandidateCount >= storageCap) {
     response.truncation.truncated = true;
     response.warnings.push(
       'storage cap hit (logical candidates >= limit * STORAGE_OVERFETCH); ' +
         'logical turns in window may be truncated. ' +
-        'Raise limit or narrow (since, until) to retain them.',
+        'Narrow since/until or repo_path to retain them.',
     );
   }
   if (storagePage.onTimeTruncationReason !== undefined) {
@@ -603,7 +600,10 @@ export async function getRecentWorkContext(
   storage: Storage,
   params: RecentWorkContextParams,
   now: Date = new Date(),
+  mode: ClusterMode = 'ranked',
 ): Promise<RecentWorkContextResponse> {
+  assertIsoWithOffset('find_clusters', 'since', params.since);
+  assertIsoWithOffset('find_clusters', 'until', params.until);
   const limit = clampLimit(params.limit);
   const windowMs = DEFAULT_WINDOW_HOURS * 60 * 60 * 1000;
   const until = params.until ?? now.toISOString();
@@ -632,6 +632,7 @@ export async function getRecentWorkContext(
     format,
     params.artifact_hint,
     repoPath,
+    mode,
   );
 
   // V1.5.7 polish (2026-05-09) + item 032 (2026-05-10): no-args auto-expand
@@ -663,11 +664,12 @@ export async function getRecentWorkContext(
         format,
         params.artifact_hint,
         repoPath,
+        mode,
       );
 
       // Apply the rank demotion ONLY when the single-source-recent trigger
       // fired. Strict-partition rank rule from item 032.
-      if (trigger === 'single-source-recent') {
+      if (mode === 'ranked' && trigger === 'single-source-recent') {
         const atomsById24h = atomsByIdFor(response);
         const queryEcho: Query = {
           since: response.query.since,
@@ -702,14 +704,6 @@ export async function getRecentWorkContext(
           'Pass explicit `since`/`until` to suppress this fallback.',
       );
     }
-  }
-
-  // TZ-naive warning — caller passed timestamps without TZ markers.
-  if (
-    (params.since !== undefined && !hasTzMarker(params.since)) ||
-    (params.until !== undefined && !hasTzMarker(params.until))
-  ) {
-    response.warnings.push(TZ_NAIVE_WARNING);
   }
 
   if (format === 'minimal') {

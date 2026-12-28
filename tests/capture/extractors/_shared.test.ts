@@ -12,7 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FSWatcher } from "chokidar";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   assertJsonlReadSnapshotCurrent,
   assertJsonlSourceSnapshotCurrent,
@@ -22,11 +22,25 @@ import {
   makeJsonlCheckpointSource,
   MAX_JSONL_RAW_FRAGMENT_BYTES,
   MAX_JSONL_READ_BYTES,
+  MAX_SEGMENT_TEXT_CHARS,
+  nextEventTimestamp,
   readJsonlTail,
+  segmentParts,
   visitJsonlRawFragments,
   wireJsonlExtractor,
   type ExtractorHandle,
 } from "../../../src/capture/extractors/_shared.js";
+import {
+  boundFiles,
+  buildToolCall,
+  MAX_FILES_PER_TURN,
+  MAX_TOOL_CALLS_PER_TURN,
+  truncateThinking,
+} from "../../../src/capture/extractors/_turn_meta.js";
+import {
+  eventStoredBytes,
+  STORAGE_PAYLOAD_PAGE_BYTES,
+} from "../../../src/storage/budgets.js";
 import type { Logger } from "../../../src/logging/index.js";
 import { waitFor } from "../../fixtures/jsonl.js";
 
@@ -58,6 +72,7 @@ describe("wireJsonlExtractor bounded startup", () => {
       await handle.stop();
       handle = null;
     }
+    vi.useRealTimers();
     for (const dir of dirs.splice(0))
       rmSync(dir, { recursive: true, force: true });
   });
@@ -218,6 +233,54 @@ describe("wireJsonlExtractor bounded startup", () => {
     expect(handle.getHealth().queueDepth).toBeLessThanOrEqual(2);
   });
 
+  it("probes the most recently used path every reconciliation interval, after the rotating batch", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const prefix = mkdtempSync(join(tmpdir(), "echo-shared-recent-"));
+    dirs.push(prefix);
+    const paths = ["one", "two", "three", "four"].map((name) =>
+      join(prefix, `${name}.jsonl`),
+    );
+    const offsetMap = new Map<string, { offset: number }>();
+    for (const path of paths) {
+      writeFileSync(path, '{"before":true}\n');
+      offsetMap.set(path, { offset: statSync(path).size });
+    }
+    const watcher = new FakeWatcher();
+    const probed: string[] = [];
+    const calls: string[] = [];
+    handle = await wireJsonlExtractor({
+      prefix,
+      offsetMap,
+      log: silentLog,
+      reconciliationBatchSize: 1,
+      watcherFactory: () => watcher.asFsWatcher(),
+      isCheckpointCurrent: async (path) => {
+        probed.push(path);
+        return true;
+      },
+      handle: async (path) => {
+        calls.push(path);
+        offsetMap.set(path, { offset: statSync(path).size });
+      },
+    });
+    watcher.emit("ready");
+    await handle.initialCatchUp;
+    expect(calls).toEqual([]);
+
+    // A live session is the most recently used path. Its file changes with
+    // no watcher event, as when it goes quiet with a turn still open.
+    const live = paths[3]!;
+    appendFileSync(live, '{"after":true}\n');
+    probed.length = 0;
+    vi.advanceTimersByTime(60_000);
+    await waitFor(() => calls.includes(live));
+
+    // One interval, batch size one: the rotating cursor reaches only the
+    // oldest path, and the live path is probed straight after it.
+    expect(probed.slice(0, 2)).toEqual([paths[0], live]);
+    expect(new Set(calls)).toEqual(new Set([live]));
+  });
+
   it("accepts mixed Windows separators without widening the watched root", async () => {
     const prefix = "C:\\Users\\runner\\.codex\\sessions/";
     const accepted =
@@ -279,6 +342,30 @@ describe("wireJsonlExtractor bounded startup", () => {
       Buffer.byteLength(`${first}\n\n\n`),
       Buffer.byteLength(`${first}\n\n\n${second}\n`),
     ]);
+  });
+
+  it("reports a window cut short by the byte budget and bounds a replay to an earlier page", async () => {
+    const prefix = mkdtempSync(join(tmpdir(), "echo-shared-replay-"));
+    dirs.push(prefix);
+    const path = join(prefix, "replay.jsonl");
+    const line = `${"x".repeat(1024 * 1024 - 1)}\n`;
+    writeFileSync(path, line.repeat(3));
+
+    const whole = await readJsonlTail(path, 0, silentLog);
+    expect(whole?.lines).toHaveLength(3);
+    expect(whole?.capped).toBe(false);
+
+    // A pass interrupted after reading two lines replays exactly those two,
+    // however far the file has grown since.
+    writeFileSync(path, line.repeat(6));
+    const replay = await readJsonlTail(path, 0, silentLog, 2 * line.length);
+    expect(replay?.lines).toHaveLength(2);
+    expect(replay?.snapshot?.through_offset).toBe(2 * line.length);
+    expect(replay?.capped).toBe(true);
+
+    const next = await readJsonlTail(path, 2 * line.length, silentLog);
+    expect(next?.lines).toHaveLength(4);
+    expect(next?.capped).toBe(false);
   });
 
   it("exposes one oversized JSONL record as bounded, exact raw fragments", async () => {
@@ -512,5 +599,129 @@ describe("wireJsonlExtractor bounded startup", () => {
       errorCount: 1,
     });
     expect(handle.getHealth().lastError).toMatch(/made no checkpoint progress/);
+  });
+});
+
+describe("nextEventTimestamp", () => {
+  it("keeps a record's time when it is after the event stored before it", () => {
+    expect(nextEventTimestamp("2026-05-01T10:00:02Z", undefined)).toBe(
+      "2026-05-01T10:00:02Z",
+    );
+    expect(
+      nextEventTimestamp("2026-05-01T10:00:02Z", "2026-05-01T10:00:01.999Z"),
+    ).toBe("2026-05-01T10:00:02Z");
+  });
+
+  it("raises a time at or before the previous event's to a millisecond after it, across offsets", () => {
+    expect(
+      nextEventTimestamp("2026-05-01T10:00:02Z", "2026-05-01T10:00:02.000Z"),
+    ).toBe("2026-05-01T10:00:02.001Z");
+    expect(
+      nextEventTimestamp("2026-05-01T19:00:00+09:00", "2026-05-01T10:00:02.005Z"),
+    ).toBe("2026-05-01T10:00:02.006Z");
+  });
+});
+
+describe("segmentParts", () => {
+  const segment = (user_message: string, assistant_message: string) => ({
+    turn_index: 3,
+    timestamp: "2026-05-01T10:00:02Z",
+    user_message,
+    assistant_message,
+    had_tool_use: true,
+    byte_offset: 99,
+    logical_turn_id: "t1",
+    tool_calls: [{ name: "shell" }],
+    tool_call_total: 1,
+    files_referenced: ["/a"],
+    thinking: "hm",
+    open: { at: "2026-05-01T10:00:02Z" },
+    ...({} as { parts_after?: number }),
+  });
+
+  it("stores a segment whose text fits the budget as itself", () => {
+    const whole = segment("q", "x".repeat(MAX_SEGMENT_TEXT_CHARS));
+    expect(segmentParts(whole)).toEqual([whole]);
+  });
+
+  it.each(["user_message", "assistant_message"] as const)(
+    "stores one record's %s over the budget as ordered parts that lose nothing",
+    (side) => {
+      const text = "a".repeat(2 * MAX_SEGMENT_TEXT_CHARS + 10);
+      const whole =
+        side === "user_message" ? segment(text, "") : segment("", text);
+      const parts = segmentParts(whole);
+
+      expect(parts.map((part) => part[side]).join("")).toBe(text);
+      expect(parts.map((part) => part[side].length)).toEqual([
+        MAX_SEGMENT_TEXT_CHARS,
+        MAX_SEGMENT_TEXT_CHARS,
+        10,
+      ]);
+      // Told apart at one end offset.
+      expect(parts.map((part) => [part.turn_index, part.parts_after])).toEqual([
+        [3, 2],
+        [4, 1],
+        [5, undefined],
+      ]);
+      // What the segment says once stays with its last event.
+      for (const part of parts.slice(0, -1)) {
+        expect(part).toMatchObject({
+          byte_offset: 99,
+          logical_turn_id: "t1",
+          had_tool_use: false,
+        });
+        for (const key of ["tool_calls", "files_referenced", "thinking", "open"])
+          expect(part).not.toHaveProperty(key);
+      }
+      expect(parts[2]).toEqual({ ...whole, turn_index: 5, [side]: "a".repeat(10) });
+    },
+  );
+
+  it("never cuts a surrogate pair in half", () => {
+    const text = `${"x".repeat(MAX_SEGMENT_TEXT_CHARS - 1)}\u{1F600}${"y".repeat(8)}`;
+    const parts = segmentParts(segment("", text));
+    expect(parts.map((part) => part.assistant_message)).toEqual([
+      "x".repeat(MAX_SEGMENT_TEXT_CHARS - 1),
+      `\u{1F600}${"y".repeat(8)}`,
+    ]);
+  });
+
+  it("keeps the largest event the caps allow well inside storage's event budget", () => {
+    // Three UTF-8 bytes a unit is the most text can cost; a control
+    // character is the most a capped metadata character can cost in JSON.
+    const worst = "\u0001".repeat(10_000);
+    const content = `USER: \n\nASSISTANT: ${"\u4e2d".repeat(MAX_SEGMENT_TEXT_CHARS)}`;
+    const call = buildToolCall({
+      name: worst,
+      call_id: worst,
+      argsRaw: worst,
+      outputRaw: worst,
+    });
+    const files = boundFiles(
+      Array.from({ length: 1_000 }, (_, index) =>
+        `${index}`.padEnd(1_024, "\u0001"),
+      ),
+    );
+    expect(files).toHaveLength(MAX_FILES_PER_TURN);
+    // A path longer than any real one is not a file reference.
+    expect(boundFiles(["/a", "/a", worst, "/b"])).toEqual(["/a", "/b"]);
+    const metadataJson = JSON.stringify({
+      tool_calls: Array.from({ length: MAX_TOOL_CALLS_PER_TURN }, () => call),
+      thinking: truncateThinking(worst).value,
+      files_referenced: files,
+    });
+    // The half megabyte left over is for the single values of one record
+    // (cwd, model, branch, ids), which nothing multiplies.
+    expect(
+      eventStoredBytes({
+        id: "",
+        source: "",
+        timestamp: "",
+        content,
+        metadataJson,
+        embeddingBytes: 0,
+      }),
+    ).toBeLessThan(STORAGE_PAYLOAD_PAGE_BYTES - 512 * 1024);
   });
 });

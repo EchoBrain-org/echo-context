@@ -4,6 +4,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -15,9 +16,10 @@ import {
   type ClaudeCodeExtractorHandle,
 } from "../../../src/capture/extractors/claude-code.js";
 import {
-  JSONL_RAW_FRAGMENT_CONTENT_PREFIX,
+  JSONL_QUIET_MS,
   JsonlSourceChangedError,
   MAX_JSONL_READ_BYTES,
+  MAX_SEGMENT_TEXT_CHARS,
 } from "../../../src/capture/extractors/_shared.js";
 import type { CaptureEvent, EventId } from "../../../src/storage/interface.js";
 import { MemoryStorage } from "../../../src/storage/memory.js";
@@ -661,28 +663,28 @@ describe("extractClaudeCodeTurns (pure)", () => {
     expect(turns[0]).not.toHaveProperty("agent_id");
   });
 
-  it("carries malformed lineage from a buffered tool record into the turn it contributes to", async () => {
-    const path = join(dir, "buffered-tool-lineage-conflict.jsonl");
-    const bufferedTool = assistantToolUse("root-session", "tool-record");
-    bufferedTool.isSidechain = false;
-    (bufferedTool as unknown as Record<string, unknown>)["sessionId"] = 42;
-    const user = userText("root-session", "user-record", "use buffered result");
+  it("attaches a tool record that precedes any prompt to no turn", async () => {
+    const path = join(dir, "unattached-tool-record.jsonl");
+    const unattached = assistantToolUse("root-session", "tool-record");
+    unattached.isSidechain = false;
+    (unattached as unknown as Record<string, unknown>)["sessionId"] = 42;
+    const user = userText("root-session", "user-record", "a fresh prompt");
     user.isSidechain = false;
     const answer = assistantEndTurn("root-session", "answer-record", "done");
     answer.isSidechain = false;
-    writeJsonlFresh(path, [bufferedTool, user, answer]);
+    writeJsonlFresh(path, [unattached, user, answer]);
 
-    const { turns } = await extractClaudeCodeTurns(path, 0);
+    const { turns, newOffset } = await extractClaudeCodeTurns(path, 0);
 
     expect(turns).toHaveLength(1);
     expect(turns[0]).toMatchObject({
       logical_turn_id: "user-record",
-      had_tool_use: true,
-      thread_kind: "unknown",
-      observation_kind: "unknown",
+      had_tool_use: false,
+      thread_kind: "root",
+      thread_id: "root-session",
     });
-    expect(turns[0]).not.toHaveProperty("thread_id");
-    expect(turns[0]).not.toHaveProperty("root_thread_id");
+    expect(turns[0]).not.toHaveProperty("tool_calls");
+    expect(newOffset).toBe(readFileSync(path).byteLength);
   });
 
   it("does not let a system reminder replace a pending human prompt", async () => {
@@ -814,7 +816,7 @@ describe("extractClaudeCodeTurns (pure)", () => {
     expect(third.turns[0]?.assistant_message).toBe("A2");
   });
 
-  it("back-to-back user lines without an assistant reply surface dropped users with classification", async () => {
+  it("stores an unanswered prompt on its own and skips an unanswered injected line", async () => {
     const path = join(dir, "sess.jsonl");
     writeJsonlFresh(path, [
       userText(
@@ -822,25 +824,23 @@ describe("extractClaudeCodeTurns (pure)", () => {
         "u1",
         "<system-reminder>auto-mode active</system-reminder>",
       ),
-      userText("s1", "u2", "real prompt that got dropped"),
+      userText("s1", "u2", "real prompt that got no reply"),
       userText("s1", "u3", "second real prompt"),
       assistantText("s1", "a1", "A1"),
       userText("s1", "u4", "closes cluster"),
     ]);
-    const { turns, droppedUsers } = await extractClaudeCodeTurns(path, 0);
-    expect(turns).toHaveLength(1);
-    expect(turns[0]?.user_message).toBe("second real prompt");
-    expect(droppedUsers).toHaveLength(2);
-    expect(droppedUsers[0]?.classification).toBe("inject");
-    expect(droppedUsers[1]?.classification).toBe("prompt");
-    expect(droppedUsers[1]?.byte_count).toBe(
-      Buffer.byteLength("real prompt that got dropped"),
-    );
-    expect(droppedUsers[1]).not.toHaveProperty("sha256");
-    // byte_offsets are monotonic so the dispatcher can dedup with a watermark.
-    expect(droppedUsers[0]!.byte_offset).toBeLessThan(
-      droppedUsers[1]!.byte_offset,
-    );
+    const { turns } = await extractClaudeCodeTurns(path, 0);
+    expect(
+      turns.map((turn) => [
+        turn.user_message,
+        turn.assistant_message,
+        turn.logical_turn_id,
+      ]),
+    ).toEqual([
+      ["real prompt that got no reply", "", "u2"],
+      ["second real prompt", "A1", "u3"],
+    ]);
+    expect(turns[0]!.byte_offset).toBeLessThan(turns[1]!.byte_offset);
   });
 
   it("incomplete turn (only user, no assistant yet) emits zero turns", async () => {
@@ -853,26 +853,262 @@ describe("extractClaudeCodeTurns (pure)", () => {
     expect(newOffset).toBe(0);
   });
 
-  it("stops at a bounded page when one logical cluster exceeds the budget", async () => {
+  it("stores a cluster larger than the read window as readable segments of one turn", async () => {
     const path = join(dir, "sess.jsonl");
-    const huge = "x".repeat(1_500_000);
-    writeJsonlFresh(path, [
+    // Records of 1.5 MB whose text stays inside one event's text budget.
+    const huge = "x".repeat(100_000);
+    const bulk = { bulk: "b".repeat(1_400_000) };
+    writeJsonlFresh<unknown>(path, [
       userText("s1", "u1", "oversized question"),
-      assistantText("s1", "a1", huge),
-      assistantText("s1", "a2", huge),
-      assistantText("s1", "a3", huge),
+      { ...assistantText("s1", "a1", huge), ...bulk },
+      { ...assistantText("s1", "a2", huge), ...bulk },
+      { ...assistantText("s1", "a3", huge), ...bulk },
       userText("s1", "u2", "bounded question"),
       assistantEndTurn("s1", "a4", "bounded answer"),
     ]);
 
-    const result = await extractClaudeCodeTurns(path, 0);
+    const first = await extractClaudeCodeTurns(path, 0);
 
-    expect(result.turns).toEqual([]);
-    expect(result.newOffset).toBe(0);
-    expect(result.firstUserOffset).toBe(0);
     expect(
-      result.readSnapshot!.through_offset - result.readSnapshot!.first_offset,
+      first.readSnapshot!.through_offset - first.readSnapshot!.first_offset,
     ).toBeLessThanOrEqual(MAX_JSONL_READ_BYTES);
+    expect(first.turns).toHaveLength(1);
+    expect(first.turns[0]).toMatchObject({
+      user_message: "oversized question",
+      assistant_message: `${huge}\n\n${huge}`,
+      logical_turn_id: "u1",
+    });
+    expect(first.newOffset).toBe(first.turns[0]!.byte_offset);
+    expect(first.newOffset).toBe(first.readSnapshot!.through_offset);
+    // The open turn carried between passes is identity only, never text.
+    expect(first.open).toMatchObject({ logical_turn_id: "u1" });
+    const carried = JSON.stringify(first.open);
+    expect(carried.length).toBeLessThan(1_000);
+    expect(carried).not.toContain("oversized question");
+    expect(carried).not.toContain("xxxx");
+
+    const second = await extractClaudeCodeTurns(path, first.newOffset, {
+      open: first.open!,
+    });
+
+    expect(
+      second.turns.map((turn) => [
+        turn.user_message,
+        turn.assistant_message,
+        turn.logical_turn_id,
+      ]),
+    ).toEqual([
+      ["", huge, "u1"],
+      ["bounded question", "bounded answer", "u2"],
+    ]);
+    expect(second.turns[0]!.occurred_at).toBe(first.turns[0]!.observed_at);
+    expect(second.open).toBeUndefined();
+    expect(second.newOffset).toBe(readFileSync(path).byteLength);
+  });
+
+  it("stores a trailing cluster once the file has been quiet and continues the same turn", async () => {
+    const path = join(dir, "sess.jsonl");
+    const quietSince = new Date(Date.now() - 2 * JSONL_QUIET_MS);
+    writeJsonlFresh(path, [userText("s1", "u1", "Q1")]);
+    utimesSync(path, quietSince, quietSince);
+    // A prompt with no reply yet is not a segment, however quiet the file.
+    expect(await extractClaudeCodeTurns(path, 0)).toMatchObject({
+      turns: [],
+      newOffset: 0,
+    });
+
+    appendJsonl(path, [
+      assistantText("s1", "a1", "first part"),
+      assistantToolUse("s1", "a2"),
+    ]);
+    // Fresh writes: the turn may still be growing, so nothing is stored.
+    expect(await extractClaudeCodeTurns(path, 0)).toMatchObject({
+      turns: [],
+      newOffset: 0,
+    });
+
+    utimesSync(path, quietSince, quietSince);
+    const quiet = await extractClaudeCodeTurns(path, 0);
+    expect(quiet.turns).toHaveLength(1);
+    expect(quiet.turns[0]).toMatchObject({
+      user_message: "Q1",
+      assistant_message: "first part",
+      logical_turn_id: "u1",
+    });
+    expect(quiet.turns[0]!.tool_calls).toMatchObject([
+      { name: "Bash", call_id: "t1" },
+    ]);
+    expect(quiet.turns[0]!.tool_calls![0]).not.toHaveProperty("output");
+    expect(quiet.newOffset).toBe(readFileSync(path).byteLength);
+    expect(quiet.open).toMatchObject({
+      logical_turn_id: "u1",
+      pending_tools: [{ id: "t1", name: "Bash" }],
+    });
+
+    // Nothing new: the stored segment is not stored again.
+    expect(
+      await extractClaudeCodeTurns(path, quiet.newOffset, {
+        open: quiet.open!,
+      }),
+    ).toMatchObject({ turns: [], newOffset: quiet.newOffset });
+
+    appendJsonl(path, [
+      userToolResult("s1", "r1"),
+      assistantEndTurn("s1", "a3", "second part"),
+    ]);
+    const rest = await extractClaudeCodeTurns(path, quiet.newOffset, {
+      open: quiet.open!,
+    });
+    expect(rest.turns).toHaveLength(1);
+    expect(rest.turns[0]).toMatchObject({
+      user_message: "",
+      assistant_message: "second part",
+      logical_turn_id: "u1",
+      repo_root: "/Users/x/proj",
+      // The result of the tool call the first segment stored.
+      tool_calls: [{ name: "Bash", call_id: "t1", output: "ok" }],
+    });
+    expect(rest.open).toBeUndefined();
+    expect(rest.newOffset).toBe(readFileSync(path).byteLength);
+  });
+
+  it("stamps a tool-only continuation segment with its own records", async () => {
+    const path = join(dir, "sess.jsonl");
+    const quietSince = new Date(Date.now() - 2 * JSONL_QUIET_MS);
+    writeJsonlFresh(path, [
+      userText("s1", "u1", "Q1", "2026-04-30T10:00:00Z"),
+      assistantText("s1", "a1", "first part", "2026-04-30T10:00:01Z"),
+    ]);
+    utimesSync(path, quietSince, quietSince);
+    const first = await extractClaudeCodeTurns(path, 0);
+    expect(first.turns.map((turn) => turn.timestamp)).toEqual([
+      "2026-04-30T10:00:01Z",
+    ]);
+
+    appendJsonl(path, [
+      { ...assistantToolUse("s1", "a2"), timestamp: "2026-04-30T10:02:00Z" },
+      { ...userToolResult("s1", "r1"), timestamp: "2026-04-30T10:02:05Z" },
+    ]);
+    utimesSync(path, quietSince, quietSince);
+    const second = await extractClaudeCodeTurns(path, first.newOffset, {
+      open: first.open!,
+    });
+    expect(second.turns).toHaveLength(1);
+    expect(second.turns[0]).toMatchObject({
+      user_message: "",
+      assistant_message: "",
+      tool_calls: [{ call_id: "t1", output: "ok" }],
+      timestamp: "2026-04-30T10:02:05Z",
+    });
+    expect(second.open!.at).toBe("2026-04-30T10:02:05Z");
+  });
+
+  it("stores a cluster that has tool calls but no assistant text", async () => {
+    const path = join(dir, "sess.jsonl");
+    writeJsonlFresh(path, [
+      userText("s1", "u1", "run it"),
+      assistantToolUse("s1", "a1"),
+      userToolResult("s1", "r1"),
+      userText("s1", "u2", "never mind"),
+      assistantEndTurn("s1", "a2", "ok"),
+    ]);
+    const { turns } = await extractClaudeCodeTurns(path, 0);
+    expect(turns).toHaveLength(2);
+    expect(turns[0]).toMatchObject({
+      user_message: "run it",
+      assistant_message: "",
+      logical_turn_id: "u1",
+      tool_calls: [{ name: "Bash", call_id: "t1", output: "ok" }],
+    });
+  });
+
+  it("takes a human queued_command attachment as a prompt with its own turn id", async () => {
+    const path = join(dir, "sess.jsonl");
+    const queued = (uuid: string, prompt: unknown) => ({
+      type: "attachment",
+      sessionId: "s1",
+      cwd: "/Users/x/proj",
+      uuid,
+      timestamp: "2026-04-30T10:00:05Z",
+      isSidechain: false,
+      attachment: {
+        type: "queued_command",
+        origin: { kind: "human" },
+        prompt,
+      },
+    });
+    const first = userText("s1", "u1", "Q1");
+    first.isSidechain = false;
+    writeJsonlFresh<unknown>(path, [
+      first,
+      assistantText("s1", "a1", "working on Q1"),
+      queued("q1", "typed while working"),
+      assistantText("s1", "a2", "answer to the queued prompt"),
+      queued("q2", [{ type: "text", text: "typed as blocks" }]),
+      assistantEndTurn("s1", "a3", "answer to the blocks"),
+      // Not from the human: a notification is no prompt.
+      {
+        ...queued("q3", "background task finished"),
+        attachment: {
+          type: "queued_command",
+          origin: { kind: "task-notification" },
+          prompt: "background task finished",
+        },
+      },
+    ]);
+
+    const { turns } = await extractClaudeCodeTurns(path, 0);
+
+    expect(
+      turns.map((turn) => [
+        turn.user_message,
+        turn.assistant_message,
+        turn.logical_turn_id,
+      ]),
+    ).toEqual([
+      ["Q1", "working on Q1", "u1"],
+      ["typed while working", "answer to the queued prompt", "q1"],
+      ["typed as blocks", "answer to the blocks", "q2"],
+    ]);
+    expect(turns[1]).toMatchObject({
+      initiator: "human",
+      thread_kind: "root",
+      repo_root: "/Users/x/proj",
+    });
+  });
+
+  it("takes nothing from an api-request-blob line", async () => {
+    const path = join(dir, "sess.jsonl");
+    const blob = (message: unknown) => ({
+      type: "api-request-blob",
+      sessionId: "s1",
+      hash: "h",
+      message,
+    });
+    writeJsonlFresh<unknown>(path, [
+      userText("s1", "u1", "Q1"),
+      blob({ role: "user", content: "blob copy of a prompt" }),
+      blob({
+        role: "assistant",
+        content: [
+          { type: "text", text: "blob copy of a reply" },
+          { type: "tool_use", id: "blob-tool", name: "Bash", input: {} },
+        ],
+      }),
+      assistantEndTurn("s1", "a1", "the real reply"),
+    ]);
+
+    const { turns, newOffset } = await extractClaudeCodeTurns(path, 0);
+
+    expect(turns).toHaveLength(1);
+    expect(turns[0]).toMatchObject({
+      user_message: "Q1",
+      assistant_message: "the real reply",
+      logical_turn_id: "u1",
+      had_tool_use: false,
+    });
+    expect(turns[0]).not.toHaveProperty("tool_calls");
+    expect(newOffset).toBe(readFileSync(path).byteLength);
   });
 
   it("drops orphan assistant (no preceding user) and warns", async () => {
@@ -1378,59 +1614,126 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     expect(events[0]!.source).toBe(`fs:${path}`);
   });
 
-  it("preserves an oversized multi-line cluster exactly across a crash and restart", async () => {
+  it("stores a turn whose text nearly fills the read window as events storage accepts, exactly once across a crash between them", async () => {
+    const path = join(projDir, "window-of-text.jsonl");
+    const lines = (answer: string) =>
+      [
+        userText("s1", "u1", "q", "2026-04-30T10:00:00Z"),
+        assistantEndTurn("s1", "a1", answer, "2026-04-30T10:00:09Z"),
+      ]
+        .map((line) => JSON.stringify(line))
+        .join("\n") + "\n";
+    // Every record fits the read window, and so does the whole file; the
+    // event that held all of its text would not fit storage's event budget.
+    const answer = "x".repeat(
+      MAX_JSONL_READ_BYTES - 10 - Buffer.byteLength(lines("")),
+    );
+    writeFileSync(path, lines(answer));
+    // Storage's own order, by timestamp: the order a reader gets.
+    const stored = () => flaky.query({ order: "asc", limit: 500 });
+    const checkpointOf = () =>
+      flaky.getCaptureCheckpoint({ extractor: "claude_code", resource: path });
+
+    // The prompt is one segment; the reply is one record over the text
+    // budget, stored as parts. Crash after the first part is stored.
+    const flaky = new AppendThenFailStorage("ASSISTANT: x");
+    storage = flaky;
+    handle = await startClaudeCodeExtractor(flaky, { projectsPrefix });
+    await handle.initialCatchUp;
+    expect(handle.getHealth().lastError).toBe(
+      "synthetic crash after append before checkpoint",
+    );
+    const crashed = await stored();
+    expect(crashed.map((event) => event.content.slice(0, 22))).toEqual([
+      "USER: q\n\nASSISTANT: ",
+      "USER: \n\nASSISTANT: xxx",
+    ]);
+    // The prompt's segment is durable; the reply's is not until its last part.
+    expect((await checkpointOf())?.position).toBe(
+      Buffer.byteLength(lines("").split("\n")[0]!) + 1,
+    );
+
+    await handle.stop();
+    handle = null;
+    flaky.allowCheckpoints();
+    handle = await startClaudeCodeExtractor(flaky, { projectsPrefix });
+    await handle.initialCatchUp;
+    expect(handle.getHealth()).toMatchObject({ lastError: null, errorCount: 0 });
+    const events = await stored();
+    expect(events).toHaveLength(
+      1 + Math.ceil(answer.length / MAX_SEGMENT_TEXT_CHARS),
+    );
+    expect(events.slice(0, 2).map((event) => event.id)).toEqual(
+      crashed.map((event) => event.id),
+    );
+    const texts = events.map((event) => event.content);
+    for (const text of texts) {
+      expect(text.length).toBeLessThanOrEqual(MAX_SEGMENT_TEXT_CHARS + 32);
+    }
+    const split = texts.map((text) => text.slice(6).split("\n\nASSISTANT: "));
+    expect(split.map(([user]) => user)).toEqual([
+      "q",
+      ...texts.slice(1).map(() => ""),
+    ]);
+    expect(split.map(([, assistant]) => assistant).join("")).toBe(answer);
+    expect(
+      events.map((event) => [
+        event.metadata?.["logical_turn_id"],
+        event.metadata?.["turn_index"],
+      ]),
+    ).toEqual(events.map((_event, index) => ["u1", index]));
+    expect((await checkpointOf())?.position).toBe(
+      readFileSync(path).byteLength,
+    );
+  }, 20_000);
+
+  it("stores a cluster larger than the read window as segments of one turn, exactly once, across a crash and restart", async () => {
     const path = join(projDir, "oversized.jsonl");
-    const huge = "x".repeat(1_500_000);
+    // Records of 1.5 MB whose text stays inside one event's text budget.
+    const huge = "x".repeat(100_000);
+    const bulk = { bulk: "b".repeat(1_400_000) };
     const oversizedBytes = Buffer.from(
       [
-        userText("s1", "u1", "oversized question"),
-        assistantText("s1", "a1", huge),
-        assistantText("s1", "a2", huge),
-        assistantText("s1", "a3", huge),
+        userText("s1", "u1", "oversized question", "2026-04-30T10:00:00Z"),
+        { ...assistantText("s1", "a1", huge, "2026-04-30T10:00:01Z"), ...bulk },
+        { ...assistantText("s1", "a2", huge, "2026-04-30T10:00:02Z"), ...bulk },
+        { ...assistantText("s1", "a3", huge, "2026-04-30T10:00:03Z"), ...bulk },
       ]
         .map((line) => JSON.stringify(line))
         .join("\n") + "\n",
     );
-    const boundedBytes = Buffer.from(
+    const restBytes = Buffer.from(
       [
-        userText("s1", "u2", "bounded question"),
-        assistantEndTurn("s1", "a4", "bounded answer"),
+        assistantText(
+          "s1",
+          "a-cont",
+          "oversized continuation",
+          "2026-04-30T10:00:04Z",
+        ),
+        userText("s1", "u2", "bounded question", "2026-04-30T10:00:05Z"),
+        assistantEndTurn("s1", "a4", "bounded answer", "2026-04-30T10:00:06Z"),
       ]
         .map((line) => JSON.stringify(line))
         .join("\n") + "\n",
-    );
-    const continuationBytes = Buffer.from(
-      `${JSON.stringify(
-        assistantText("s1", "a-cont", "oversized continuation"),
-      )}\n`,
     );
     expect(oversizedBytes.byteLength).toBeGreaterThan(MAX_JSONL_READ_BYTES);
-    const completedOversizedBytes = Buffer.concat([
-      oversizedBytes,
-      continuationBytes,
-    ]);
-    const source = Buffer.concat([
-      oversizedBytes,
-      continuationBytes,
-      boundedBytes,
-    ]);
     writeFileSync(path, oversizedBytes);
+    const firstSegment = `USER: oversized question\n\nASSISTANT: ${huge}\n\n${huge}`;
+    const firstSegmentEnd = oversizedBytes.lastIndexOf("\n", -2) + 1;
+    const query = () =>
+      flaky.query({ source: `fs:${path}`, order: "asc", limit: 500 });
+    const checkpointOf = () =>
+      flaky.getCaptureCheckpoint({ extractor: "claude_code", resource: path });
 
-    const flaky = new AppendThenFailStorage(JSONL_RAW_FRAGMENT_CONTENT_PREFIX);
+    // Crash after the first segment is stored, before its checkpoint.
+    const flaky = new AppendThenFailStorage("oversized question");
     storage = flaky;
     handle = await startClaudeCodeExtractor(flaky, { projectsPrefix });
     await handle.initialCatchUp;
     expect(handle.getHealth().state).toBe("unhealthy");
-    const crashed = await flaky.query({
-      source: `fs:${path}`,
-      order: "asc",
-      limit: 500,
-    });
-    const firstFragment = crashed.find(
-      (event) =>
-        event.metadata?.["capture_fragment"] === "oversized_jsonl_cluster",
-    );
-    expect(firstFragment).toBeDefined();
+    const crashed = await query();
+    expect(crashed.map((event) => event.content)).toEqual([firstSegment]);
+    expect((await checkpointOf())?.position).toBe(0);
 
     await handle.stop();
     handle = null;
@@ -1441,28 +1744,57 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
       state: "healthy",
       errorCount: 0,
     });
-    const activeEvents = await flaky.query({
-      source: `fs:${path}`,
-      order: "asc",
-      limit: 500,
+    const active = await query();
+    expect(active.map((event) => event.id)).toEqual([crashed[0]!.id]);
+    const activeCheckpoint = await checkpointOf();
+    expect(activeCheckpoint?.position).toBe(firstSegmentEnd);
+    expect(activeCheckpoint?.state).not.toHaveProperty("jsonl_raw_fallback");
+    // The open turn rides in the checkpoint as identity, never as text.
+    expect(activeCheckpoint?.state["jsonl_open_turn"]).toMatchObject({
+      logical_turn_id: "u1",
     });
-    const raw = expectExactRawJsonlFragments({
-      events: activeEvents,
-      expected: oversizedBytes,
-      expectedExtractor: "claude_code",
-      expectedStart: 0,
-    });
-    expect(raw.ids.filter((id) => id === firstFragment!.id)).toHaveLength(1);
-    const activeCheckpoint = await flaky.getCaptureCheckpoint({
-      extractor: "claude_code",
-      resource: path,
-    });
-    expect(activeCheckpoint?.position).toBe(oversizedBytes.byteLength);
-    expect(activeCheckpoint?.state).toHaveProperty("jsonl_raw_fallback");
+    expect(JSON.stringify(activeCheckpoint?.state)).not.toContain("xxxx");
+    expect(JSON.stringify(activeCheckpoint?.state)).not.toContain(
+      "oversized question",
+    );
 
-    const idsBeforeBoundaryRestart = activeEvents
-      .map((event) => event.id)
-      .sort();
+    await handle.stop();
+    handle = null;
+    handle = await startClaudeCodeExtractor(flaky, { projectsPrefix });
+    await handle.initialCatchUp;
+    expect((await query()).map((event) => event.id)).toEqual([crashed[0]!.id]);
+    expect((await checkpointOf())?.state["jsonl_open_turn"]).toEqual(
+      activeCheckpoint?.state["jsonl_open_turn"],
+    );
+
+    appendFileSync(path, restBytes);
+    const sourceLength = oversizedBytes.byteLength + restBytes.byteLength;
+    await waitFor(
+      async () => (await checkpointOf())?.position === sourceLength,
+    );
+    const events = await query();
+    expect(events.map((event) => event.content)).toEqual([
+      firstSegment,
+      `USER: \n\nASSISTANT: ${huge}\n\noversized continuation`,
+      "USER: bounded question\n\nASSISTANT: bounded answer",
+    ]);
+    expect(
+      events.map((event) => [
+        event.metadata?.["logical_turn_id"],
+        event.metadata?.["turn_index"],
+      ]),
+    ).toEqual([
+      ["u1", 0],
+      ["u1", 1],
+      ["u2", 2],
+    ]);
+    expect(
+      events.some(
+        (event) => event.metadata?.["capture_fragment"] !== undefined,
+      ),
+    ).toBe(false);
+    expect((await checkpointOf())?.state).not.toHaveProperty("jsonl_open_turn");
+
     await handle.stop();
     handle = null;
     handle = await startClaudeCodeExtractor(flaky, { projectsPrefix });
@@ -1471,71 +1803,148 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
       state: "healthy",
       errorCount: 0,
     });
-    const boundaryRestarted = await flaky.query({
-      source: `fs:${path}`,
-      order: "asc",
-      limit: 500,
-    });
-    expect(boundaryRestarted.map((event) => event.id).sort()).toEqual(
-      idsBeforeBoundaryRestart,
+    expect((await query()).map((event) => event.id)).toEqual(
+      events.map((event) => event.id),
     );
-    const boundaryRestartedCheckpoint = await flaky.getCaptureCheckpoint({
+  }, 20_000);
+
+  it("stores a trailing cluster after the quiet period, exactly once across a crash and later growth", async () => {
+    const path = join(projDir, "trailing.jsonl");
+    writeJsonlFresh(path, [
+      userText("s1", "u1", "Q1", "2026-04-30T10:00:00Z"),
+      assistantText("s1", "a1", "partial answer", "2026-04-30T10:00:01Z"),
+    ]);
+    const query = () => flaky.query({ source: `fs:${path}`, order: "asc" });
+
+    // A file still being written keeps its open turn unread.
+    const flaky = new AppendThenFailStorage("partial answer");
+    storage = flaky;
+    handle = await startClaudeCodeExtractor(flaky, { projectsPrefix });
+    await handle.initialCatchUp;
+    expect(await query()).toEqual([]);
+    await handle.stop();
+    handle = null;
+
+    // Quiet: the segment is stored, and the daemon dies before its checkpoint.
+    const quietSince = new Date(Date.now() - 2 * JSONL_QUIET_MS);
+    utimesSync(path, quietSince, quietSince);
+    handle = await startClaudeCodeExtractor(flaky, { projectsPrefix });
+    await handle.initialCatchUp;
+    expect(handle.getHealth().state).toBe("unhealthy");
+    const crashed = await query();
+    expect(crashed.map((event) => event.content)).toEqual([
+      "USER: Q1\n\nASSISTANT: partial answer",
+    ]);
+    await handle.stop();
+    handle = null;
+
+    // The session carries on before the daemon is back.
+    appendJsonl(path, [
+      assistantText("s1", "a2", "later text", "2026-04-30T10:00:02Z"),
+      userText("s1", "u2", "Q2", "2026-04-30T10:00:03Z"),
+      assistantEndTurn("s1", "a3", "A2", "2026-04-30T10:00:04Z"),
+    ]);
+    flaky.allowCheckpoints();
+    handle = await startClaudeCodeExtractor(flaky, { projectsPrefix });
+    await handle.initialCatchUp;
+    expect(handle.getHealth()).toMatchObject({
+      state: "healthy",
+      errorCount: 0,
+    });
+    const events = await query();
+    expect(events.map((event) => event.content)).toEqual([
+      "USER: Q1\n\nASSISTANT: partial answer",
+      "USER: \n\nASSISTANT: later text",
+      "USER: Q2\n\nASSISTANT: A2",
+    ]);
+    expect(events[0]!.id).toBe(crashed[0]!.id);
+    expect(events.map((event) => event.metadata?.["logical_turn_id"])).toEqual([
+      "u1",
+      "u1",
+      "u2",
+    ]);
+    const checkpoint = await flaky.getCaptureCheckpoint({
       extractor: "claude_code",
       resource: path,
     });
-    expect(boundaryRestartedCheckpoint?.state["jsonl_raw_fallback"]).toEqual(
-      activeCheckpoint?.state["jsonl_raw_fallback"],
-    );
+    expect(checkpoint?.position).toBe(readFileSync(path).byteLength);
+    expect(checkpoint?.state).not.toHaveProperty("jsonl_open_turn");
+  });
 
-    appendFileSync(path, Buffer.concat([continuationBytes, boundedBytes]));
-    await waitFor(async () => {
-      const checkpoint = await flaky.getCaptureCheckpoint({
-        extractor: "claude_code",
-        resource: path,
-      });
-      return checkpoint?.position === source.byteLength;
+  it("keeps one record larger than the read window as fragments and resumes the open turn after it", async () => {
+    const path = join(projDir, "giant-record.jsonl");
+    const before = Buffer.from(
+      [
+        userText("s1", "u1", "Q1", "2026-04-30T10:00:00Z"),
+        assistantText("s1", "a1", "before the record", "2026-04-30T10:00:01Z"),
+      ]
+        .map((line) => JSON.stringify(line))
+        .join("\n") + "\n",
+    );
+    const giant = Buffer.from(
+      `${JSON.stringify(
+        assistantText("s1", "a2", "z".repeat(MAX_JSONL_READ_BYTES + 1024)),
+      )}\n`,
+    );
+    const after = Buffer.from(
+      `${JSON.stringify(
+        assistantEndTurn(
+          "s1",
+          "a3",
+          "after the record",
+          "2026-04-30T10:00:03Z",
+        ),
+      )}\n`,
+    );
+    writeFileSync(path, Buffer.concat([before, giant, after]));
+
+    handle = await startClaudeCodeExtractor(storage, { projectsPrefix });
+    await handle.initialCatchUp;
+    expect(handle.getHealth()).toMatchObject({
+      state: "healthy",
+      errorCount: 0,
     });
-    const events = await flaky.query({
+    const events = await storage.query({
       source: `fs:${path}`,
       order: "asc",
       limit: 500,
     });
     expectExactRawJsonlFragments({
       events,
-      expected: completedOversizedBytes,
+      expected: giant,
       expectedExtractor: "claude_code",
-      expectedStart: 0,
+      expectedStart: before.byteLength,
     });
-    const semantic = events.filter(
-      (event) =>
-        event.content === "USER: bounded question\n\nASSISTANT: bounded answer",
+    const readable = events.filter(
+      (event) => event.metadata?.["capture_fragment"] === undefined,
     );
-    expect(semantic).toHaveLength(1);
-    expect(semantic[0]?.metadata?.["turn_index"]).toBe(0);
-    const checkpoint = await flaky.getCaptureCheckpoint({
+    expect(readable.map((event) => event.content)).toEqual([
+      "USER: Q1\n\nASSISTANT: before the record",
+      "USER: \n\nASSISTANT: after the record",
+    ]);
+    expect(
+      readable.map((event) => event.metadata?.["logical_turn_id"]),
+    ).toEqual(["u1", "u1"]);
+    const checkpoint = await storage.getCaptureCheckpoint({
       extractor: "claude_code",
       resource: path,
     });
-    expect(checkpoint?.position).toBe(source.byteLength);
+    expect(checkpoint?.position).toBe(
+      before.byteLength + giant.byteLength + after.byteLength,
+    );
     expect(checkpoint?.state).not.toHaveProperty("jsonl_raw_fallback");
+    expect(checkpoint?.state).not.toHaveProperty("jsonl_open_turn");
 
-    const idsBeforeCleanRestart = events.map((event) => event.id).sort();
+    const ids = events.map((event) => event.id);
     await handle.stop();
     handle = null;
-    handle = await startClaudeCodeExtractor(flaky, { projectsPrefix });
+    handle = await startClaudeCodeExtractor(storage, { projectsPrefix });
     await handle.initialCatchUp;
-    expect(handle.getHealth()).toMatchObject({
-      state: "healthy",
-      errorCount: 0,
-    });
-    const restarted = await flaky.query({
-      source: `fs:${path}`,
-      order: "asc",
-      limit: 500,
-    });
-    expect(restarted.map((event) => event.id).sort()).toEqual(
-      idsBeforeCleanRestart,
-    );
+    expect(
+      (
+        await storage.query({ source: `fs:${path}`, order: "asc", limit: 500 })
+      ).map((event) => event.id),
+    ).toEqual(ids);
   }, 20_000);
 
   it("emits one CandidateEvent per turn through the pipeline on file growth", async () => {
@@ -1597,20 +2006,34 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     const sentinel = "SENTINEL_SECRET_DO_NOT_LOG_4b39f81e";
     const lines = [
       `{ malformed: ${sentinel}`,
-      JSON.stringify(userText("s1", "u1", sentinel)),
-      JSON.stringify(userText("s1", "u2", "safe prompt")),
-      JSON.stringify(assistantText("s1", "a1", "safe answer")),
+      JSON.stringify(
+        userText("s1", "u0", `<system-reminder>${sentinel}</system-reminder>`),
+      ),
+      JSON.stringify(userText("s1", "u1", sentinel, "2026-04-30T10:00:01Z")),
+      JSON.stringify(
+        userText("s1", "u2", "safe prompt", "2026-04-30T10:00:02Z"),
+      ),
+      JSON.stringify(
+        assistantText("s1", "a1", "safe answer", "2026-04-30T10:00:03Z"),
+      ),
       JSON.stringify(userText("s1", "u3", "close")),
     ];
     writeFileSync(path, `${lines.join("\n")}\n`);
 
-    await waitFor(async () => (await storage.count()) >= 1);
+    await waitFor(async () => (await storage.count()) >= 2);
+    // The unanswered prompt is stored, the unanswered injected line is
+    // dropped; neither path may put the text in a log line.
+    expect(
+      (await storage.query({ order: "asc" })).map((event) => event.content),
+    ).toEqual([
+      `USER: ${sentinel}\n\nASSISTANT: `,
+      "USER: safe prompt\n\nASSISTANT: safe answer",
+    ]);
     const logs = captured.writes.join("");
     expect(logs).not.toContain(sentinel);
     expect(logs).not.toContain("previews");
     expect(logs).toContain("malformed_json");
-    expect(logs).toContain("user_prompt_dropped_without_assistant_reply");
-    expect(logs).toContain("total_bytes");
+    expect(logs).toContain("byte_count");
     expect(logs).toContain("byte_offset");
   });
 

@@ -101,6 +101,8 @@ export interface ProjectRef {
 export interface ProvenanceRef {
   source_event_id: EventId;
   raw_payload_hash: string;
+  /** Present on a stored original whose place in its source file is known. */
+  source_position_hash?: string;
   extractor_version: string;
   redacted_fields?: string[];
   parse_warnings?: string[];

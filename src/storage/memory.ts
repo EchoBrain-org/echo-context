@@ -229,6 +229,12 @@ export class MemoryStorage implements Storage {
         const surface = (event.metadata as { surface?: unknown } | undefined)?.surface;
         if (typeof surface === 'string' && excludeSurfaces.has(surface)) continue;
       }
+      if (
+        filter?.exclude_capture_fragments === true &&
+        (event.metadata?.['capture_fragment'] ?? null) !== null
+      ) {
+        continue;
+      }
       if (metadataMatchEntries !== undefined) {
         const md = event.metadata as Record<string, unknown> | undefined;
         let skip = false;
@@ -279,7 +285,7 @@ export class MemoryStorage implements Storage {
     for (const id of ids) assertStorageDescriptorField('getByIds', 'id', id);
     // Re-order by input `ids[]` so the order-preserving contract holds
     // regardless of insertion order. Missing ids are silently dropped
-    // here; get_atoms surfaces them in atoms_dropped_ids.
+    // here; get_atoms surfaces them in atoms_missing_ids.
     const wanted = new Set(ids);
     const byId = new Map<EventId, InternalEvent>();
     for (const e of this.events) {

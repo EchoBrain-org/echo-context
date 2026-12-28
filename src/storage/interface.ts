@@ -97,6 +97,9 @@ export interface QueryFilter {
   // normalization intentionally ignores; they otherwise dominate newest-N
   // scans and starve conversation/git atoms from the result window.
   exclude_metadata_surface?: string[];
+  /** Exclude rows whose metadata carries `capture_fragment`: opaque base64
+   * chunks of oversized session clusters that no text search can match. */
+  exclude_capture_fragments?: boolean;
   // Restrict rows to those whose JSON metadata matches the given key→value
   // pairs using string equality; each entry implies an AND clause. Mirrors
   // `exclude_metadata_surface` (set-membership on a single key); this is

@@ -97,7 +97,6 @@ const MINIMAL_VALID_ARGS: Record<string, Record<string, unknown>> = {
   search_memories: {},
   find_clusters: {},
   get_atoms: { atom_ids: ['atom-1'] },
-  get_atom: { id: 'atom-1' },
   wait_for_new_turns: {
     sources: ['claude_code'],
     since: '2026-05-09T00:00:00.000Z',
@@ -194,12 +193,12 @@ describe('MCP boundary — unknown-key rejection (B2)', () => {
     });
   });
 
-  it('publishes additionalProperties:false for all seven tools', async () => {
+  it('publishes additionalProperties:false for all six tools', async () => {
     const storage = new MemoryStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     const tools = await withClient(handle.url, async (client) => client.listTools());
-    expect(tools.tools).toHaveLength(7);
+    expect(tools.tools).toHaveLength(6);
     for (const tool of tools.tools) {
       const schema = tool.inputSchema as JsonSchemaLike;
       expect(schema.additionalProperties, `${tool.name} additionalProperties`).toBe(false);
@@ -223,7 +222,7 @@ describe('MCP boundary — wait_for_new_turns timezone trap (B3)', () => {
     restoreStdout();
   });
 
-  it('published since pattern requires an explicit offset; siblings stay warn-only', async () => {
+  it('every published since/until pattern requires an explicit offset', async () => {
     const storage = new MemoryStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
@@ -239,10 +238,15 @@ describe('MCP boundary — wait_for_new_turns timezone trap (B3)', () => {
     expect(waitRe.test('2026-07-28T10:00:00')).toBe(false);
     expect(waitRe.test('2026-07-28T10:00:00.123')).toBe(false);
 
-    const fc = tools.tools.find((t) => t.name === 'find_clusters');
-    const fcSince = (fc?.inputSchema as JsonSchemaLike).properties?.['since'];
-    expect(fcSince?.pattern).toBeDefined();
-    expect(new RegExp(fcSince!.pattern!).test('2026-07-28T10:00:00')).toBe(true);
+    for (const name of ['find_clusters', 'search_memories']) {
+      const tool = tools.tools.find((t) => t.name === name);
+      for (const field of ['since', 'until']) {
+        const pattern = (tool?.inputSchema as JsonSchemaLike).properties?.[field]?.pattern;
+        expect(pattern).toBeDefined();
+        expect(new RegExp(pattern!).test('2026-07-28T10:00:00Z')).toBe(true);
+        expect(new RegExp(pattern!).test('2026-07-28T10:00:00')).toBe(false);
+      }
+    }
   });
 
   it('rejects an offset-less since at the boundary', async () => {

@@ -14,6 +14,8 @@ import { basename, dirname, join } from 'node:path';
 import { startClaudeCodeExtractor } from '../src/capture/extractors/claude-code.js';
 import { startCodexExtractor } from '../src/capture/extractors/codex.js';
 import { findClusters, type FindClustersResult } from '../src/mcp/tools/find-clusters.js';
+import { getAtoms, GET_ATOMS_MAX_IDS } from '../src/mcp/tools/get-atoms.js';
+import { searchMemories } from '../src/mcp/tools/search-memories.js';
 import type { CaptureEvent } from '../src/storage/interface.js';
 import { MemoryStorage } from '../src/storage/memory.js';
 
@@ -27,6 +29,17 @@ interface CaseReport {
   conversational: number;
   raw_fragments: number;
   read_to_end: boolean;
+  no_turn_id: number;
+  no_project_key: number;
+  tool_calls: number;
+  tool_calls_with_args: number;
+  tool_calls_with_output: number;
+  turn_text_bytes: number;
+  fragment_bytes: number;
+  search_calls: number;
+  read_calls: number;
+  turns_clipped: number;
+  turns_unread: number;
   inherited: number;
   inherited_surfaced: number;
   hidden_same_turn: number;
@@ -75,6 +88,45 @@ async function reachableIds(
     headerCursor = page.next_cursor ?? null;
   }
   return { ids, groups, warnings: [...warnings] };
+}
+
+/** What it costs an agent to read every reachable turn: batch reads with
+ * their continuations, plus one follow-up read per turn whose text came back
+ * clipped. */
+async function readCost(
+  store: MemoryStorage,
+  ids: string[],
+): Promise<{ calls: number; clipped: number; missing: number }> {
+  let calls = 0;
+  let clipped = 0;
+  let returned = 0;
+  for (let offset = 0; offset < ids.length; offset += GET_ATOMS_MAX_IDS) {
+    const request = { atom_ids: ids.slice(offset, offset + GET_ATOMS_MAX_IDS), view: 'compact' as const };
+    let cursor: string | null | undefined;
+    do {
+      const page = await getAtoms(store, cursor ? { ...request, cursor } : request);
+      calls += 1;
+      returned += page.atoms.length;
+      clipped += page.atoms.filter((atom) => atom.truncations?.includes('content')).length;
+      cursor = page.next_cursor;
+    } while (cursor);
+  }
+  return { calls: calls + clipped, clipped, missing: ids.length - returned };
+}
+
+/** Calls a literal search needs before it can say "no match anywhere". */
+async function searchCost(store: MemoryStorage): Promise<number> {
+  let calls = 0;
+  let cursor: string | null | undefined;
+  do {
+    const page = await searchMemories(store, {
+      query: 'no-such-token-7f3a9c',
+      ...(cursor ? { cursor } : {}),
+    });
+    calls += 1;
+    cursor = page.next_cursor;
+  } while (cursor && calls < 10_000);
+  return calls;
 }
 
 /** Every stored event, oldest first. One query returns a bounded page, so
@@ -135,8 +187,13 @@ async function runCase(provider: Provider, fileList: string): Promise<CaseReport
     const size = statSync(target).size;
 
     const events = await allEvents(store);
-    const conversational = events.filter((event) => event.content.startsWith('USER:'));
-    // Oversized clusters are stored as opaque base64 fragments, not turns.
+    const has = (event: CaptureEvent, key: string): boolean => typeof meta(event, key) === 'string';
+    const count = (list: CaptureEvent[], keep: (event: CaptureEvent) => boolean): number =>
+      list.filter(keep).length;
+    const bytes = (list: CaptureEvent[]): number =>
+      list.reduce((sum, event) => sum + Buffer.byteLength(event.content), 0);
+    // One record larger than a read window is stored as opaque base64 fragments, not turns.
+    const fragments = events.filter((event) => meta(event, 'capture_fragment') !== undefined);
     const stored = events.filter((event) => meta(event, 'capture_fragment') === undefined);
     // A fork replays its parent's history. Those copies are duplicates, so
     // they are not owed a place in discovery; count how many surface instead.
@@ -152,50 +209,63 @@ async function runCase(provider: Provider, fileList: string): Promise<CaseReport
     const since = new Date(Math.min(...times, Date.now()) - 60_000).toISOString();
     const until = new Date(Math.max(...times, 0) + 60_000).toISOString();
     const all = await reachableIds(store, { since, until });
-    const repoRoots = new Set(
-      events.map((event) => meta(event, 'repo_root')).filter((v): v is string => typeof v === 'string'),
-    );
+    const reached = turns.filter((event) => all.ids.has(event.id));
+    const hidden = turns.filter((event) => !all.ids.has(event.id));
     // Session files record one working directory in the common case; scope to
     // the most frequent one, the way an agent resuming that repository would.
-    let repoScoped: Set<string> | null = null;
-    if (repoRoots.size > 0) {
-      const counts = new Map<string, number>();
-      for (const event of events) {
-        const root = meta(event, 'repo_root');
-        if (typeof root === 'string') counts.set(root, (counts.get(root) ?? 0) + 1);
-      }
-      const top = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]![0];
-      repoScoped = (await reachableIds(store, { since, until, repo_path: top })).ids;
+    const rootCounts = new Map<string, number>();
+    for (const event of events) {
+      const root = meta(event, 'repo_root');
+      if (typeof root === 'string') rootCounts.set(root, (rootCounts.get(root) ?? 0) + 1);
     }
+    const topRoot = [...rootCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+    const repoScoped =
+      topRoot === undefined ? null : (await reachableIds(store, { since, until, repo_path: topRoot })).ids;
+    const toolCalls = stored.flatMap((event) => {
+      const calls = meta(event, 'tool_calls');
+      return Array.isArray(calls) ? (calls as Record<string, unknown>[]) : [];
+    });
+    const cost = await readCost(store, reached.map((event) => event.id));
     const newest = turns.at(-1);
     return {
       provider,
       file: basename(file),
       events: events.length,
-      conversational: conversational.length,
-      raw_fragments: events.length - stored.length,
+      conversational: count(events, (event) => event.content.startsWith('USER:')),
+      raw_fragments: fragments.length,
       // A trailing unanswered prompt legitimately stays unread, so allow one window.
       read_to_end: checkpoint !== null && size - (checkpoint.position ?? 0) < 4 * 1024 * 1024,
+      no_turn_id: count(turns, (e) => !has(e, 'logical_turn_id')),
+      no_project_key: count(turns, (e) => !has(e, 'project_key')),
+      tool_calls: toolCalls.length,
+      tool_calls_with_args: toolCalls.filter((call) => typeof call['args'] === 'string').length,
+      tool_calls_with_output: toolCalls.filter((call) => typeof call['output'] === 'string').length,
+      turn_text_bytes: bytes(stored),
+      fragment_bytes: bytes(fragments),
+      search_calls: await searchCost(store),
+      read_calls: cost.calls,
+      turns_clipped: cost.clipped,
+      turns_unread: cost.missing,
       inherited: inherited.length,
-      inherited_surfaced: inherited.filter((e) => all.ids.has(e.id)).length,
-      hidden_same_turn: turns.filter((e) => !all.ids.has(e.id) && typeof meta(e, 'logical_turn_id') === 'string').length,
-      hidden_other: turns.filter((e) => !all.ids.has(e.id) && typeof meta(e, 'logical_turn_id') !== 'string').length,
-      with_logical_turn_id: events.filter((e) => typeof meta(e, 'logical_turn_id') === 'string').length,
-      with_project_key: events.filter((e) => typeof meta(e, 'project_key') === 'string').length,
+      inherited_surfaced: count(inherited, (e) => all.ids.has(e.id)),
+      hidden_same_turn: count(hidden, (e) => has(e, 'logical_turn_id')),
+      hidden_other: count(hidden, (e) => !has(e, 'logical_turn_id')),
+      with_logical_turn_id: count(events, (e) => has(e, 'logical_turn_id')),
+      with_project_key: count(events, (e) => has(e, 'project_key')),
       distinct_logical_turns: new Set(
         events.map((e) => meta(e, 'logical_turn_id')).filter((v) => typeof v === 'string'),
       ).size,
       groups: all.groups,
       turns: turns.length,
-      reachable: turns.filter((e) => all.ids.has(e.id)).length,
+      reachable: reached.length,
       repo_scoped_reachable:
-        repoScoped === null ? null : events.filter((e) => repoScoped.has(e.id)).length,
+        repoScoped === null ? null : count(events, (e) => repoScoped.has(e.id)),
       newest_event_reachable: newest !== undefined && all.ids.has(newest.id),
-      recall: turns.length === 0 ? 0 : turns.filter((e) => all.ids.has(e.id)).length / turns.length,
+      recall: turns.length === 0 ? 0 : reached.length / turns.length,
       repo_scoped_recall:
         repoScoped === null || turns.length === 0
           ? null
-          : turns.filter((e) => repoScoped.has(e.id)).length / turns.length,
+          : count(turns, (e) => repoScoped.has(e.id)) / turns.length,
       warnings: all.warnings,
     };
   } finally {
@@ -219,15 +289,19 @@ for (let index = 0; index < args.length; index += 2) {
     console.error(`case failed: ${basename(file)}: ${(error as Error).message}`);
   }
 }
-const events = reports.reduce((sum, report) => sum + report.turns, 0);
-const fragments = reports.reduce((sum, report) => sum + report.raw_fragments, 0);
-const inheritedSurfaced = reports.reduce((sum, report) => sum + report.inherited_surfaced, 0);
-const reachable = reports.reduce((sum, report) => sum + report.reachable, 0);
-console.log(
-  JSON.stringify(
-    { cases: reports, total: { cases: reports.length, errors, turns: events, reachable, raw_fragments: fragments, inherited_surfaced: inheritedSurfaced, recall: events === 0 ? 0 : reachable / events } },
-    null,
-    1,
-  ),
-);
+const sum = (key: keyof CaseReport): number =>
+  reports.reduce((total, report) => total + (report[key] as number), 0);
+// prettier-ignore
+const TOTALS = [
+  'turns', 'reachable', 'raw_fragments', 'inherited_surfaced', 'no_turn_id', 'no_project_key',
+  'tool_calls', 'tool_calls_with_args', 'tool_calls_with_output', 'turn_text_bytes',
+  'fragment_bytes', 'search_calls', 'read_calls', 'turns_clipped', 'turns_unread',
+] as const;
+const total = {
+  cases: reports.length,
+  errors,
+  ...Object.fromEntries(TOTALS.map((key) => [key, sum(key)])),
+  recall: sum('turns') === 0 ? 0 : sum('reachable') / sum('turns'),
+};
+console.log(JSON.stringify({ cases: reports, total }, null, 1));
 process.exit(errors === 0 ? 0 : 1);

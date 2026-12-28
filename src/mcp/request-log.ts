@@ -205,7 +205,6 @@ function projectArgs(tool: string, args: unknown): Record<string, unknown> {
         since: stringValue(obj['since']),
         until: stringValue(obj['until']),
         window_hours: numberValue(obj['window_hours']),
-        format: stringValue(obj['format']),
         repo_path_present: isPresent(obj['repo_path']),
         group_by: stringValue(obj['group_by']),
         page_size: numberValue(obj['page_size']),
@@ -217,12 +216,9 @@ function projectArgs(tool: string, args: unknown): Record<string, unknown> {
         ...base,
         atom_ids_count: arrayLength(obj['atom_ids']),
         fields_count: arrayLength(obj['fields']),
-        format: stringValue(obj['format']),
         prefer: stringValue(obj['prefer']),
         cursor_present: isPresent(obj['cursor']),
       };
-    case 'get_atom':
-      return { ...base, id_present: isPresent(obj['id']) };
     case 'echo_ping':
       return { ...base, message_length: stringLength(obj['message']) };
     case 'wait_for_new_turns':
@@ -317,20 +313,9 @@ function projectResult(tool: string, result: unknown): Record<string, unknown> {
       return {
         result_type: 'get_atoms',
         atom_count: arrayLength(structured['atoms']),
-        atoms_dropped: numberValue(structured['atoms_dropped']),
         atoms_missing: numberValue(structured['atoms_missing']),
         atoms_deferred: numberValue(structured['atoms_deferred']),
-        atom_ids_count: arrayLength(structured['atoms_dropped_ids']),
         next_cursor_present: isPresent(structured['next_cursor']),
-        warnings_count: arrayLength(structured['warnings']),
-        content_text_length: contentTextLength,
-      };
-    case 'get_atom':
-      return {
-        result_type: 'get_atom',
-        atom_present: isPresent(structured['atom']),
-        atom_size_bytes: numberValue(structured['atom_size_bytes']),
-        error_code: stringValue(structured['error_code']),
         warnings_count: arrayLength(structured['warnings']),
         content_text_length: contentTextLength,
       };

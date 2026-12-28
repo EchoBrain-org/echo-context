@@ -22,10 +22,13 @@ export function logicalTurnKey(atom: NormalizedContextEvent): string | undefined
   ) {
     return undefined;
   }
-  // One provider turn can hold several stored exchanges: the agent asks, the
-  // user answers, and the same turn ID carries on. The content hash keeps
-  // those apart while a fork's byte-identical copy still collapses.
-  return `${conversation.provider}\u0000${conversation.logical_turn_id}\u0000${atom.provenance.raw_payload_hash}`;
+  // One turn is stored as several segments. Originals are told apart by
+  // where they sit in their source, so only a re-read of the same bytes
+  // collapses. Copies in different fork files sit in different places, and
+  // rows older than positions have none: those collapse by content.
+  return `${conversation.provider}\u0000${conversation.logical_turn_id}\u0000${
+    atom.provenance.source_position_hash ?? atom.provenance.raw_payload_hash
+  }`;
 }
 
 function observationPriority(atom: NormalizedContextEvent): number {
@@ -83,15 +86,48 @@ export function projectLogicalTurns(
     else group.push(atom);
   }
 
+  // A fork or a resumed session replays another file's turn in one piece,
+  // while that file may have stored it as several segments. So a copy never
+  // adds a turn when an original of that turn is present in another source,
+  // whatever its content. An original in the copy's own file is the turn
+  // carrying on there: it holds none of what the copy says.
+  const turnOf = (atom: NormalizedContextEvent): string =>
+    `${atom.conversation?.provider}\u0000${atom.conversation?.logical_turn_id}`;
+  const originalSources = new Map<string, Set<string>>();
+  for (const group of groups.values()) {
+    for (const atom of group) {
+      if (atom.conversation?.observation_kind !== 'original') continue;
+      const sources = originalSources.get(turnOf(atom)) ?? new Set();
+      originalSources.set(turnOf(atom), sources.add(atom.source.raw_pointer));
+    }
+  }
+  const hasOriginalElsewhere = (copy: NormalizedContextEvent): boolean =>
+    [...(originalSources.get(turnOf(copy)) ?? [])].some(
+      (source) => source !== copy.source.raw_pointer,
+    );
+
+  // Suppressed copies are still observations: the first retained segment of
+  // their turn carries their count.
+  const isCopy = (group: NormalizedContextEvent[]): boolean =>
+    group.every((atom) => atom.conversation?.observation_kind === 'inherited');
+  const suppressedCopies = new Map<string, number>();
+  for (const group of groups.values()) {
+    const turn = turnOf(group[0]!);
+    if (isCopy(group) && hasOriginalElsewhere(group[0]!)) {
+      suppressedCopies.set(turn, (suppressedCopies.get(turn) ?? 0) + group.length);
+    }
+  }
+
   const projected: NormalizedContextEvent[] = [...unkeyed];
   let inheritedOnlyCount = 0;
   for (const group of groups.values()) {
-    if (
-      group.length > 0 &&
-      group.every((atom) => atom.conversation?.observation_kind === 'inherited')
-    ) {
+    const turn = turnOf(group[0]!);
+    if (isCopy(group)) {
+      if (hasOriginalElsewhere(group[0]!)) continue;
       inheritedOnlyCount += group.length;
     }
+    const copies = suppressedCopies.get(turn) ?? 0;
+    suppressedCopies.delete(turn);
     const representative = chooseRepresentative(group);
     let latestObserved = observedAt(representative);
     for (const atom of group) {
@@ -108,7 +144,7 @@ export function projectLogicalTurns(
       },
       provenance: {
         ...representative.provenance,
-        raw_observation_count: group.length,
+        raw_observation_count: group.length + copies,
       },
     });
   }
