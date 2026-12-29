@@ -239,13 +239,11 @@ is also available locally from a clean, committed worktree:
 npm run ci
 ```
 
-That command verifies the exact toolchain and lockfile/shrinkwrap parity,
-installs and verifies the pinned secret scanner, snapshots and scans complete
-remote Git history plus the candidate commit, runs a clean dependency install,
-type-checks, lints, runs the ordinary test suite, verifies inventory and source
-authority, checks Git object integrity, and builds and verifies a temporary
-deterministic source artifact. Temporary scanner and artifact files are removed
-before it returns.
+That command verifies the exact toolchain, installs and verifies the pinned
+secret scanner, snapshots and scans complete remote Git history plus the
+candidate commit, runs a clean dependency install, type-checks, lints, runs the
+ordinary test suite, and checks Git object integrity. Temporary scanner files
+are removed before it returns.
 
 The separate onboarding workflow proves the portable, manual-daemon path on
 fresh hosted runners:
@@ -289,10 +287,12 @@ triggering actor. On GitHub Free, Pro, and Team, required environment reviewers
 are available only while this repository is public; re-check the account plan
 before making it private.
 
-First update the package, lockfile, shrinkwrap, and `src/version.ts` to one new
-beta version. Merge its feature branch only after GitHub's `verify` check and an
-independent approval pass on the exact branch-head commit. Once that commit is
-reachable from `origin/main`, check out that reviewed commit and stage it:
+First update the package, shrinkwrap, and `src/version.ts` to one new
+beta version, and add its notes as `release-notes/<version>.md`; `beta:stage`
+refuses a version without that file. Merge its feature branch only after
+GitHub's `verify` check and an independent approval pass on the exact
+branch-head commit. Once that commit is reachable from `origin/main`, check out
+that reviewed commit and stage it:
 
 ```sh
 npm run beta:stage

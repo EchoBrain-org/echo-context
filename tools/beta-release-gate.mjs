@@ -516,13 +516,8 @@ function assertToolchain() {
 
 function readPackageIdentity() {
   const packageBytes = readFileSync(join(ROOT, 'package.json'));
-  const packageLockBytes = readFileSync(join(ROOT, 'package-lock.json'));
-  const shrinkwrapBytes = readFileSync(join(ROOT, 'npm-shrinkwrap.json'));
-  if (!packageLockBytes.equals(shrinkwrapBytes)) {
-    fail('package-lock.json and npm-shrinkwrap.json differ');
-  }
   const packageJson = JSON.parse(packageBytes.toString('utf8'));
-  const packageLock = JSON.parse(packageLockBytes.toString('utf8'));
+  const packageLock = JSON.parse(readFileSync(join(ROOT, 'npm-shrinkwrap.json'), 'utf8'));
   const versions = [packageJson.version, packageLock.version, packageLock.packages?.['']?.version];
   if (new Set(versions).size !== 1) fail('package and lockfile versions differ');
   const sourceVersion = readFileSync(join(ROOT, 'src', 'version.ts'), 'utf8');
@@ -874,6 +869,7 @@ function stageBeta() {
   assertToolchain();
   const sourceSha = assertCleanHead();
   const { beta } = readPackageIdentity();
+  reviewedReleaseChanges(beta.version);
   fetchMain();
   assertOnMainHistory(sourceSha);
   assertVersionIsNew(beta);
@@ -1109,83 +1105,25 @@ function releaseTitle(version) {
   return `ECHO Context ${version}`;
 }
 
-const BETA_RELEASE_CHANGES = Object.freeze({
-  '0.1.0-beta.7': Object.freeze([
-    'This prerelease keeps the beta.6 seven-tool read-only MCP contract.',
-    '',
-    'What changed:',
-    '',
-    '- Repository-owned ECHO usage instructions and an explicit sync/check operator for Codex and Claude Code.',
-    '- Founder-live dogfooding journals bound to the live runtime version and artifact digest, with fail-closed endpoint and mapping checks.',
-    '- Lean source CI plus an exact-artifact, independently approved beta prerelease gate.',
-    '- Portable manual-daemon verification on Ubuntu 24.04 x64, Windows 2025 x64, and macOS 15 arm64, including post-start Codex and Claude capture, health, service API, MCP retrieval, and normalized discovery.',
-    '- Windows path-separator fixes for Codex and Claude session capture and normalization.',
-    '',
-    'Technical-preview limits: distribution is a GitHub prerelease tarball, not an npm registry package. Cross-platform operation uses the foreground `daemon run` path. Managed installation remains macOS launchd-only; there is no systemd or Windows Service installer. Agent sync installs instructions and banners but does not configure MCP clients.',
-  ]),
-  '0.1.0-beta.9': Object.freeze([
-    'This prerelease keeps the beta.7 seven-tool read-only MCP contract. Beta.8 was consumed during staging and is intentionally not retagged.',
-    '',
-    'What changed:',
-    '',
-    '- Explicit source-app searches now use conservative SQLite family indexes to skip unrelated history while preserving the existing authoritative source matcher.',
-    '- In the 8,193-row warm-cache benchmark, an old Codex hit fell from 8,193 inspected descriptors to one, and an absent Granola search returned without inspecting a candidate descriptor.',
-    '- Arbitrary source-prefix searches retain the existing bounded, resumable scan rather than taking the optimized app-family path.',
-    '- Schema migration 0006 adds virtual family classification plus ordered partial indexes and fails transactionally if a legacy descriptor exceeds the storage budgets.',
-    '',
-    'Technical-preview limits: distribution is a GitHub prerelease tarball, not an npm registry package. Cross-platform operation uses the foreground `daemon run` path. Managed installation remains macOS launchd-only; there is no systemd or Windows Service installer. Agent sync installs instructions and banners but does not configure MCP clients.',
-  ]),
-  '0.1.0-beta.10': Object.freeze([
-    'This prerelease keeps the beta.7 seven-tool read-only MCP contract. Beta.9 was staged from reviewed source and passed its gate, but could not be activated against a founder-live database and is intentionally not retagged.',
-    '',
-    'What changed:',
-    '',
-    '- `echo-context migrate` now succeeds on a database that migrate itself produced. The copy-lineage record inherited from the source is replaced by this copy\'s own record, and the inherited source digest is carried forward in a new `previous_source_database_digest` column so the copy chain stays recoverable.',
-    '- Lineage records written before that column existed read back as first-generation copies, so existing founder-live databases remain valid `migrate` and `cutover` inputs.',
-    '- Everything staged for beta.9 is included: bounded source-app family-index searches and schema migration 0006.',
-    '',
-    'Technical-preview limits: distribution is a GitHub prerelease tarball, not an npm registry package. Cross-platform operation uses the foreground `daemon run` path. Managed installation remains macOS launchd-only; there is no systemd or Windows Service installer. Agent sync installs instructions and banners but does not configure MCP clients.',
-  ]),
-  '0.1.0-beta.11': Object.freeze([
-    'This prerelease changes how long exchanges are captured and read, and reduces the MCP roster to six read-only tools. It uses the existing database schema.',
-    '',
-    'Capture:',
-    '',
-    '- A long exchange is stored as readable segments of one turn instead of an unreadable fragment. A segment is stored when the exchange closes, when a 4 MB read fills, or after a minute or two without writes. Fragments remain only for a single record larger than the read window.',
-    '- Claude Code: only real transcript lines are read, and prompts typed while the agent is working are captured.',
-    '- Codex: tool-call arguments and outputs are read from the fields current Codex writes.',
-    '',
-    'Retrieval:',
-    '',
-    '- Grouped discovery keeps every exchange of a turn and pages every group instead of stopping at 500 turns.',
-    '- A fork\'s copy of a turn does not add a duplicate.',
-    '- Results carry whole turns under one 80,000-byte ceiling.',
-    '- Search skips raw fragments.',
-    '',
-    'Contract changes:',
-    '',
-    '- Six read-only tools. `get_atom` is removed; `get_atoms` with one ID returns that turn whole when it fits.',
-    '- `search_memories` rejects more than one of `source`, `source_prefix`, and `source_app`.',
-    '- Every tool rejects a `since` or `until` without a UTC offset.',
-    '- `get_atoms` reports `atoms_missing_ids`, `atoms_deferred`, and `next_cursor` in place of the `atoms_dropped` fields.',
-    '- The `format` input on `find_clusters` and `get_atoms`, which had no effect, is gone.',
-    '',
-    'Compatibility: there is no migration. Existing fragment rows stay in the database and search ignores them. The change applies to newly captured turns. A session that is in the middle of a fragment when this version starts loses the rest of that one turn\'s text.',
-    '',
-    'Technical-preview limits: distribution is a GitHub prerelease tarball, not an npm registry package. Cross-platform operation uses the foreground `daemon run` path. Managed installation remains macOS launchd-only; there is no systemd or Windows Service installer. Agent sync installs instructions and banners but does not configure MCP clients.',
-  ]),
-});
+// Draft and publish compare the release body with this text, so a version's
+// notes file must not change once its draft exists.
+function reviewedReleaseChanges(version) {
+  const path = join(ROOT, 'release-notes', `${version ?? ''}.md`);
+  if (!BETA_VERSION.test(version ?? '') || !existsSync(path)) {
+    fail(
+      `reviewed release notes are missing for ${version ?? '(unknown version)'}: commit release-notes/<version>.md`,
+    );
+  }
+  return readFileSync(path, 'utf8').trimEnd();
+}
 
 export function betaReleaseNotes(manifest) {
-  const changes = BETA_RELEASE_CHANGES[manifest?.version];
-  if (changes === undefined) {
-    fail(`reviewed release notes are missing for ${manifest?.version ?? '(unknown version)'}`);
-  }
+  const changes = reviewedReleaseChanges(manifest?.version);
   assertString(manifest?.source?.commit, SHA_40, 'release-notes source commit');
   return [
     `## ECHO Context ${manifest.version} — technical preview`,
     '',
-    ...changes,
+    changes,
     '',
     `Reviewed source: \`${manifest.source.commit}\`.`,
     'The attached tarball is the exact locally smoke-tested artifact described by `beta-release-manifest.v1.json`. Publication requires the independent beta environment approval and the hosted validation gate.',
