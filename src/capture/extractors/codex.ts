@@ -4,11 +4,7 @@ import { isNonEmptyString } from "../../guards.js";
 import { createLogger } from "../../logging/index.js";
 import type { Storage } from "../../storage/interface.js";
 import { probeGitState } from "../git-state.js";
-import {
-  captureDedupeKey,
-  createExtractorFilesystemPolicy,
-  processExtractorCandidate,
-} from "../pipeline.js";
+import { createExtractorFilesystemPolicy } from "../pipeline.js";
 import {
   projectKeyForCanonicalRoot,
   resolveCanonicalRoot,
@@ -34,11 +30,11 @@ import {
   JSONL_QUIET_MS,
   MAX_SEGMENT_TEXT_CHARS,
   makeJsonlCheckpointSource,
-  nextEventTimestamp,
   readJsonlCheckpointSource,
   readJsonlOpenTurn,
   readJsonlRawFallback,
   segmentParts,
+  storeJsonlTurn,
   readJsonlTail,
   storeOversizedRecordPage,
   withJsonlReadSnapshot,
@@ -2487,33 +2483,38 @@ export async function startCodexExtractor(
           turn.session_id,
           turn.byte_offset,
         ];
-        if ((cur.source?.generation ?? 0) > 0) {
-          dedupeParts.push(`source-generation:${cur.source!.generation}`);
-          metadata["source_generation"] = cur.source!.generation;
-        }
+        const generation = cur.source?.generation ?? 0;
+        if (generation > 0) metadata["source_generation"] = generation;
         // Parts of one record share its segment's end offset.
         if (turn.parts_after !== undefined) {
           dedupeParts.push(`parts-after:${turn.parts_after}`);
           metadata["parts_after"] = turn.parts_after;
         }
-        lastTimestamp = nextEventTimestamp(turn.timestamp, lastTimestamp);
-        const candidate = {
-          source: `fs:${path}`,
-          timestamp: lastTimestamp,
-          content: `USER: ${turn.user_message}\n\nASSISTANT: ${turn.assistant_message}`,
-          metadata,
-          dedupe_key: captureDedupeKey("codex", dedupeParts),
-        };
         log.info("candidate", {
           session_id: turn.session_id,
           turn_index: nextTurnIndex,
         });
-        const appendCandidate = () =>
-          processExtractorCandidate(candidate, storage, capturePolicy);
-        const result =
+        const previousTimestamp = lastTimestamp;
+        const storeTurn = () =>
+          storeJsonlTurn({
+            extractor: "codex",
+            position: dedupeParts,
+            generation,
+            candidate: {
+              source: `fs:${path}`,
+              timestamp: turn.timestamp,
+              content: `USER: ${turn.user_message}\n\nASSISTANT: ${turn.assistant_message}`,
+              metadata,
+            },
+            previousTimestamp,
+            storage,
+            policy: capturePolicy,
+          });
+        const { result, timestamp } =
           turnSnapshot === undefined
-            ? await appendCandidate()
-            : await withJsonlReadSnapshot(path, turnSnapshot, appendCandidate);
+            ? await storeTurn()
+            : await withJsonlReadSnapshot(path, turnSnapshot, storeTurn);
+        lastTimestamp = timestamp;
         if (result.accepted) {
           nextTurnIndex += 1;
         } else {

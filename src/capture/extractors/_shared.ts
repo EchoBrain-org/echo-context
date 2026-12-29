@@ -14,9 +14,14 @@ import type {
   FreshnessProbe,
 } from "../contracts.js";
 import type { Logger } from "../../logging/index.js";
+import { eventIdForDedupeKey } from "../../storage/dedupe.js";
 import type { Storage } from "../../storage/interface.js";
 import { BoundedLruMap } from "../../util/bounded-lru-map.js";
-import { captureDedupeKey, processExtractorCandidate } from "../pipeline.js";
+import {
+  captureDedupeKey,
+  processExtractorCandidate,
+  type PipelineResult,
+} from "../pipeline.js";
 import type { CaptureSourcePolicy } from "../pipeline-core.js";
 import { _isAllowedPathIn } from "../sources.js";
 
@@ -111,6 +116,60 @@ export function nextEventTimestamp(
   return Date.parse(timestamp) < floor
     ? new Date(floor).toISOString()
     : timestamp;
+}
+
+/** Store one turn of a session file. A first read keys an event by where it
+ *  ends, so a replayed page stores nothing twice. A re-read (generation above
+ *  zero) meets what earlier reads stored: a turn whose text is already stored
+ *  for its position is not stored again, and a turn whose position holds
+ *  other text is keyed by position and text. Returns the timestamp the
+ *  file's next event must follow. */
+export async function storeJsonlTurn(opts: {
+  extractor: Parameters<typeof captureDedupeKey>[0];
+  /** Path, session, end offset and, for one record in parts, which part. */
+  position: readonly (string | number)[];
+  generation: number;
+  candidate: {
+    source: string;
+    timestamp: string;
+    content: string;
+    metadata: Record<string, unknown>;
+  };
+  previousTimestamp: string | undefined;
+  storage: Storage;
+  policy: CaptureSourcePolicy<"unknown_path">;
+}): Promise<{ result: PipelineResult; timestamp: string | undefined }> {
+  const { candidate, previousTimestamp } = opts;
+  let dedupeKey = captureDedupeKey(opts.extractor, opts.position);
+  if (opts.generation > 0) {
+    const textKey = captureDedupeKey(opts.extractor, [
+      ...opts.position,
+      `text:${createHash("sha256").update(candidate.content).digest("hex")}`,
+    ]);
+    const stored = await opts.storage.getByIds([
+      eventIdForDedupeKey(dedupeKey),
+      eventIdForDedupeKey(textKey),
+    ]);
+    const same = stored.find((event) => event.content === candidate.content);
+    if (same !== undefined) {
+      return {
+        result: { accepted: true, id: same.id },
+        timestamp:
+          previousTimestamp === undefined ||
+          Date.parse(same.timestamp) > Date.parse(previousTimestamp)
+            ? same.timestamp
+            : previousTimestamp,
+      };
+    }
+    if (stored.length > 0) dedupeKey = textKey;
+  }
+  const timestamp = nextEventTimestamp(candidate.timestamp, previousTimestamp);
+  const result = await processExtractorCandidate(
+    { ...candidate, timestamp, dedupe_key: dedupeKey },
+    opts.storage,
+    opts.policy,
+  );
+  return { result, timestamp };
 }
 
 export function dedupStrings(values: string[]): string[] {
@@ -269,6 +328,23 @@ function jsonlFileIdentity(st: {
   return `${st.dev}:${st.ino}:${st.birthtimeNs}`;
 }
 
+/** Whether a checkpointed identity still names the file inspected now. The
+ * inode decides. The device number is ignored, because macOS changes it
+ * across reboots. A birth time moves back when a file is given an earlier
+ * modification time and never forward, so only a later birth is another file
+ * on a reused inode. */
+function sameJsonlFile(persisted: string, current: string): boolean {
+  if (persisted === current) return true;
+  const was = /^\d+:(\d+):(\d+)$/.exec(persisted);
+  const now = /^\d+:(\d+):(\d+)$/.exec(current);
+  return (
+    was !== null &&
+    now !== null &&
+    was[1] === now[1] &&
+    BigInt(now[2]!) <= BigInt(was[2]!)
+  );
+}
+
 function jsonlFileChangeToken(st: {
   ctimeNs: bigint;
   mtimeNs: bigint;
@@ -356,8 +432,9 @@ export async function inspectJsonlSource(
       inspection.page_through_offset = pageThrough as number;
       if ((pageThrough as number) <= size) {
         if (
-          expectedPage?.change_token === inspection.change_token &&
-          expectedPage?.identity === inspection.identity
+          expectedPage !== undefined &&
+          expectedPage.change_token === inspection.change_token &&
+          sameJsonlFile(expectedPage.identity, inspection.identity)
         ) {
           inspection.page_sha256 = pageSha;
         } else {
@@ -619,7 +696,7 @@ export function classifyJsonlPageProof(
   persisted: JsonlCheckpointSource,
   current: JsonlSourceInspection,
 ): "replaced" | "page_rewritten" | null {
-  if (persisted.identity !== current.identity) return "replaced";
+  if (!sameJsonlFile(persisted.identity, current.identity)) return "replaced";
   if (persisted.page_start_offset === undefined) return null;
   if (
     current.page_start_offset !== persisted.page_start_offset ||
@@ -641,7 +718,7 @@ export function classifyJsonlDiscontinuity(
   if (persisted.boundary_offset !== checkpointOffset) {
     return "checkpoint_state_mismatch";
   }
-  if (persisted.identity !== current.identity) return "replaced";
+  if (!sameJsonlFile(persisted.identity, current.identity)) return "replaced";
   const pageDiscontinuity = classifyJsonlPageProof(persisted, current);
   if (pageDiscontinuity !== null) return pageDiscontinuity;
   if (
@@ -1238,7 +1315,7 @@ export async function visitJsonlRawFragments(
 /** One record larger than a read window cannot be parsed within the memory
  * budget. Keep this page of it as raw fragment events and checkpoint past
  * them; parsing resumes at the newline that ends the record. Dedupe keys bind
- * path, generation, range and digest, so a replayed page stores nothing
+ * path, range and digest, so a replayed or re-read page stores nothing
  * twice. */
 export async function storeOversizedRecordPage(opts: {
   path: string;
@@ -1297,10 +1374,13 @@ export async function storeOversizedRecordPage(opts: {
               byte_count: fragment.bytes,
               sha256: fragment.sha256,
             },
+            // The digest identifies the bytes, so a re-read stores an
+            // unchanged fragment once. The zero is the first read's
+            // generation, which keeps the keys already stored.
             dedupe_key: captureDedupeKey(extractor, [
               "raw-jsonl-fragment-v1",
               path,
-              generation,
+              0,
               fragment.start_offset,
               fragment.through_offset,
               fragment.sha256,

@@ -209,7 +209,7 @@ describe.each([claudeCode, codex])(
       rmSync(dir, { recursive: true, force: true });
     });
 
-    it.fails("stores nothing and wakes no waiter when the file is only touched", async () => {
+    it("stores nothing and wakes no waiter when the file is only touched", async () => {
       const since = await firstRead();
 
       // A time before the file was created also moves its birth time back.
@@ -224,7 +224,7 @@ describe.each([claudeCode, codex])(
       expect(await handedToWaiter(since)).toEqual([]);
     });
 
-    it.fails("stores nothing and wakes no waiter when the device number has changed since the checkpoint", async () => {
+    it("stores nothing and wakes no waiter when the device number has changed since the checkpoint", async () => {
       const since = await firstRead();
 
       // What a reboot that renumbers the disk leaves behind: a checkpoint
@@ -264,7 +264,7 @@ describe.each([claudeCode, codex])(
       expect(await handedToWaiter(since)).toEqual([text(fourth)]);
     });
 
-    it.fails("stores only the changed turn, and wakes no waiter, when an earlier turn is rewritten in place", async () => {
+    it("stores only the changed turn, and wakes no waiter, when an earlier turn is rewritten in place", async () => {
       const since = await firstRead();
       const corrected = { question: "Q2", answer: "B2" };
 
@@ -281,7 +281,7 @@ describe.each([claudeCode, codex])(
     // turn's length moves the end of every later turn, so those are stored
     // once more; nothing tells them from new turns without reading the text
     // of everything stored for the file.
-    it.fails("stores the changed turn and the turns moved by it, and wakes no waiter, when a rewrite changes an earlier turn's length", async () => {
+    it("stores the changed turn and the turns moved by it, and wakes no waiter, when a rewrite changes an earlier turn's length", async () => {
       const since = await firstRead();
       const longer = { question: "Q2", answer: "a longer B2" };
 
@@ -294,7 +294,7 @@ describe.each([claudeCode, codex])(
       expect(await handedToWaiter(since)).toEqual([]);
     });
 
-    it.fails("stores nothing when the file is replaced by an identical copy, one oversized record included", async () => {
+    it("stores nothing when the file is replaced by an identical copy, one oversized record included", async () => {
       writeJsonl(
         path,
         records([

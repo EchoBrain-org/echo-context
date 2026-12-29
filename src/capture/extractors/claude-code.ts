@@ -5,11 +5,7 @@ import { createLogger } from "../../logging/index.js";
 import { isValidLogicalTurnId } from "../../normalize/logical-turn-id.js";
 import type { Storage } from "../../storage/interface.js";
 import { probeGitState, readBranch } from "../git-state.js";
-import {
-  captureDedupeKey,
-  createExtractorFilesystemPolicy,
-  processExtractorCandidate,
-} from "../pipeline.js";
+import { createExtractorFilesystemPolicy } from "../pipeline.js";
 import {
   projectKeyForCanonicalRoot,
   resolveCanonicalRoot,
@@ -31,12 +27,12 @@ import {
   JSONL_QUIET_MS,
   MAX_SEGMENT_TEXT_CHARS,
   makeJsonlCheckpointSource,
-  nextEventTimestamp,
   readJsonlTail,
   readJsonlCheckpointSource,
   readJsonlOpenTurn,
   readJsonlRawFallback,
   segmentParts,
+  storeJsonlTurn,
   storeOversizedRecordPage,
   withJsonlReadSnapshot,
   wireJsonlExtractor,
@@ -1231,8 +1227,8 @@ export async function startClaudeCodeExtractor(
         ...openState(retryAtDurable ? cur : boundedPageStart),
       };
       cur = reset;
-      // Persist the new generation before emitting anything. If this pass is
-      // interrupted, replay uses the same deterministic generation key.
+      // Persist the new generation before emitting anything, so that an
+      // interrupted pass is replayed as the same re-read.
       await saveCheckpoint(path, cur, sourceAtResume);
       log.warn("jsonl_source_reset", {
         path,
@@ -1390,33 +1386,38 @@ export async function startClaudeCodeExtractor(
           turn.session_id,
           turn.byte_offset,
         ];
-        if ((cur.source?.generation ?? 0) > 0) {
-          dedupeParts.push(`source-generation:${cur.source!.generation}`);
-          metadata["source_generation"] = cur.source!.generation;
-        }
+        const generation = cur.source?.generation ?? 0;
+        if (generation > 0) metadata["source_generation"] = generation;
         // Parts of one record share its segment's end offset.
         if (turn.parts_after !== undefined) {
           dedupeParts.push(`parts-after:${turn.parts_after}`);
           metadata["parts_after"] = turn.parts_after;
         }
-        lastTimestamp = nextEventTimestamp(turn.timestamp, lastTimestamp);
-        const candidate = {
-          source: `fs:${path}`,
-          timestamp: lastTimestamp,
-          content: `USER: ${turn.user_message}\n\nASSISTANT: ${turn.assistant_message}`,
-          metadata,
-          dedupe_key: captureDedupeKey("claude-code", dedupeParts),
-        };
         log.info("candidate", {
           session_id: turn.session_id,
           turn_index: nextTurnIndex,
         });
-        const appendCandidate = () =>
-          processExtractorCandidate(candidate, storage, capturePolicy);
-        const result =
+        const previousTimestamp = lastTimestamp;
+        const storeTurn = () =>
+          storeJsonlTurn({
+            extractor: "claude-code",
+            position: dedupeParts,
+            generation,
+            candidate: {
+              source: `fs:${path}`,
+              timestamp: turn.timestamp,
+              content: `USER: ${turn.user_message}\n\nASSISTANT: ${turn.assistant_message}`,
+              metadata,
+            },
+            previousTimestamp,
+            storage,
+            policy: capturePolicy,
+          });
+        const { result, timestamp } =
           turnSnapshot === undefined
-            ? await appendCandidate()
-            : await withJsonlReadSnapshot(path, turnSnapshot, appendCandidate);
+            ? await storeTurn()
+            : await withJsonlReadSnapshot(path, turnSnapshot, storeTurn);
+        lastTimestamp = timestamp;
         if (result.accepted) {
           nextTurnIndex += 1;
         } else {

@@ -512,6 +512,35 @@ describe("wireJsonlExtractor bounded startup", () => {
     expect(classifyJsonlDiscontinuity(offset, persisted, after)).toBeNull();
   });
 
+  it("knows a checkpointed file by its inode, whatever the device number, unless it was born later", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "echo-shared-identity-"));
+    dirs.push(dir);
+    const path = join(dir, "session.jsonl");
+    writeFileSync(path, "line one\n");
+    const offset = Buffer.byteLength("line one\n");
+    const current = await inspectJsonlSource(path, offset);
+    const persisted = makeJsonlCheckpointSource(current, 0);
+    const [device, inode, born] = current.identity.split(":") as [
+      string,
+      string,
+      string,
+    ];
+    const classify = (identity: string) =>
+      classifyJsonlDiscontinuity(offset, { ...persisted, identity }, current);
+
+    // A reboot renumbered the device.
+    expect(classify(`${BigInt(device) + 4n}:${inode}:${born}`)).toBeNull();
+    // A backdated touch moved the birth time earlier than the checkpoint's.
+    expect(classify(`${device}:${inode}:${BigInt(born) + 1n}`)).toBeNull();
+    // Another inode, or the same inode born later, is another file.
+    expect(classify(`${device}:${BigInt(inode) + 1n}:${born}`)).toBe(
+      "replaced",
+    );
+    expect(classify(`${device}:${inode}:${BigInt(born) - 1n}`)).toBe(
+      "replaced",
+    );
+  });
+
   it("treats a transient delete gap as recoverable without poisoning health", async () => {
     const prefix = mkdtempSync(join(tmpdir(), "echo-shared-delete-gap-"));
     dirs.push(prefix);
@@ -671,10 +700,19 @@ describe("segmentParts", () => {
           logical_turn_id: "t1",
           had_tool_use: false,
         });
-        for (const key of ["tool_calls", "files_referenced", "thinking", "open"])
+        for (const key of [
+          "tool_calls",
+          "files_referenced",
+          "thinking",
+          "open",
+        ])
           expect(part).not.toHaveProperty(key);
       }
-      expect(parts[2]).toEqual({ ...whole, turn_index: 5, [side]: "a".repeat(10) });
+      expect(parts[2]).toEqual({
+        ...whole,
+        turn_index: 5,
+        [side]: "a".repeat(10),
+      });
     },
   );
 
