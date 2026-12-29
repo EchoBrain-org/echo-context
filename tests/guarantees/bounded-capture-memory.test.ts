@@ -1,0 +1,123 @@
+import { EventEmitter } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { FSWatcher } from 'chokidar';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  MAX_EXTRACTOR_RESOURCE_CACHE_ENTRIES,
+  wireJsonlExtractor,
+  type ExtractorHandle,
+} from '../../src/capture/extractors/_shared.js';
+import { startClaudeCodeExtractor } from '../../src/capture/extractors/claude-code.js';
+import { startCodexExtractor } from '../../src/capture/extractors/codex.js';
+import type { Logger } from '../../src/logging/index.js';
+import { MemoryStorage } from '../../src/storage/memory.js';
+import { captureOutput } from '../fixtures/output.js';
+import { seedClaudeSession, seedCodexSession } from '../fixtures/sessions.js';
+
+// AGENTS.md: "Keep query/startup memory bounded regardless of database or
+// source-history size."
+const silentLog: Logger = {
+  debug: () => undefined,
+  info: () => undefined,
+  warn: () => undefined,
+  error: () => undefined,
+};
+
+describe('capture memory stays bounded however many session files exist', () => {
+  const roots: string[] = [];
+  let handle: ExtractorHandle | null = null;
+  let output: ReturnType<typeof captureOutput> | null = null;
+  const scratch = (): string => {
+    const root = mkdtempSync(join(tmpdir(), 'echo-context-bounded-'));
+    roots.push(root);
+    return root;
+  };
+
+  afterEach(async () => {
+    await handle?.stop();
+    handle = null;
+    output?.restore();
+    output = null;
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  const sessionCount = MAX_EXTRACTOR_RESOURCE_CACHE_ENTRIES + 40;
+  const sessionId = (index: number): string =>
+    `019f5f43-20f0-7000-8000-${String(index).padStart(12, '0')}`;
+  // An open turn: each file is read and checkpointed, and nothing is stored.
+  const turns = [{ user: 'question' }];
+
+  it.each([
+    {
+      provider: 'Codex',
+      seed: (dir: string, index: number) => seedCodexSession(dir, { id: sessionId(index), turns }),
+      start: (dir: string) =>
+        startCodexExtractor(new MemoryStorage(), { sessionsPrefix: `${dir}/` }),
+    },
+    {
+      provider: 'Claude Code',
+      seed: (dir: string, index: number) =>
+        seedClaudeSession(dir, { id: sessionId(index), project: `p${index % 7}`, turns }),
+      start: (dir: string) =>
+        startClaudeCodeExtractor(new MemoryStorage(), { projectsPrefix: `${dir}/` }),
+    },
+  ])(
+    '$provider keeps at most the capped number of session files in memory',
+    async ({ seed, start }) => {
+      const dir = scratch();
+      for (let index = 0; index < sessionCount; index += 1) seed(dir, index);
+      output = captureOutput();
+
+      handle = await start(dir);
+      await handle.initialCatchUp;
+
+      expect(handle.getHealth().state).toBe('healthy');
+      const tracked = (await handle.probeFreshness()).filesChecked;
+      expect(tracked).toBeGreaterThan(0);
+      expect(tracked).toBeLessThanOrEqual(MAX_EXTRACTOR_RESOURCE_CACHE_ENTRIES);
+    },
+    60_000,
+  );
+
+  it('handles the first session file before it has listed the rest of the tree', async () => {
+    const prefix = scratch();
+    const projects = ['a', 'b', 'c', 'd', 'e'].map((name) => join(prefix, name));
+    for (const project of projects) {
+      mkdirSync(project);
+      writeFileSync(join(project, 'first.jsonl'), '{"turn":1}\n');
+    }
+    const offsetMap = new Map<string, { offset: number }>();
+    const watcher = new EventEmitter() as EventEmitter & { close: () => Promise<void> };
+    watcher.close = async () => undefined;
+    const handled: string[] = [];
+
+    handle = await wireJsonlExtractor({
+      prefix,
+      offsetMap,
+      log: silentLog,
+      // No file events: only the startup scan can find a file.
+      watcherFactory: () => watcher as unknown as FSWatcher,
+      handle: async (path) => {
+        if (handled.length === 0) {
+          // A session that starts in another project while the first file is
+          // being read. A scan that streams the tree reaches it; a scan that
+          // listed every path up front has already missed it.
+          for (const project of projects) {
+            if (!path.startsWith(`${project}/`)) {
+              writeFileSync(join(project, 'late.jsonl'), '{"turn":1}\n');
+            }
+          }
+        }
+        handled.push(path);
+        offsetMap.set(path, { offset: statSync(path).size });
+      },
+    });
+    watcher.emit('ready');
+    await handle.initialCatchUp;
+
+    expect(handled.filter((path) => path.endsWith('first.jsonl'))).toHaveLength(5);
+    expect(handled.filter((path) => path.endsWith('late.jsonl'))).toHaveLength(4);
+  });
+});

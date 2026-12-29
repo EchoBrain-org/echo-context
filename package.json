@@ -46,6 +46,8 @@
     "verify:inventory": "node tools/check-runtime-inventory.mjs --git-dir .git --commit HEAD --manifest provenance/runtime-inventory.v2.json",
     "verify:authority": "node tools/check-repository-authority.mjs --git-dir .git --commit HEAD",
     "verify:artifact": "node tools/verify-source-artifact.mjs",
+    "verify:guarantees": "node tools/verify-guarantees.mjs",
+    "verify:operator": "node tools/verify-operator-commands.mjs",
     "build:artifact": "node tools/build-source-artifact.mjs",
     "sync:agents": "node tools/sync-agent-instructions.mjs",
     "check:agents": "node tools/sync-agent-instructions.mjs --check",
