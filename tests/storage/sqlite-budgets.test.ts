@@ -495,6 +495,27 @@ describe('SqliteStorage hard read budgets', () => {
     storage.close();
   });
 
+  it('fails a fetch by id on aggregate stored-byte overflow before any payload SELECT', async () => {
+    const observations: StorageSelectPageObservation[] = [];
+    const storage = new SqliteStorage(':memory:', {
+      onSelectPage: (observation) => observations.push(observation),
+    });
+    const content = 'x'.repeat(Math.floor(STORAGE_QUERY_STORED_BYTES / 9) + 1_024);
+    const ids: string[] = [];
+    for (let i = 0; i < 9; i += 1) {
+      ids.push(await storage.append({ source: 'git:large', timestamp: timestampAt(i), content }));
+    }
+    expect(await storage.getByIds(ids.slice(0, 8))).toHaveLength(8);
+    observations.length = 0;
+
+    await expect(storage.getByIds(ids)).rejects.toMatchObject({
+      code: 'request_too_large',
+      operation: 'getByIds',
+    });
+    expect(observations.filter((item) => item.phase === 'payload')).toHaveLength(0);
+    storage.close();
+  });
+
   it('bounds every query/getByIds/append-order payload page by rows and stored bytes', async () => {
     const observations: StorageSelectPageObservation[] = [];
     const storage = new SqliteStorage(':memory:', {

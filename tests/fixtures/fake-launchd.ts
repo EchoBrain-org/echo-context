@@ -35,6 +35,8 @@ export interface DaemonBehaviour {
   reports?: Record<string, string>;
   /** launchctl verbs that fail for this label. */
   failingVerbs?: string[];
+  /** How long a booted-out daemon goes on holding its port while it exits. */
+  releasesPortAfterMs?: number;
 }
 
 const ok = (stdout = ''): SpawnResult => ({ status: 0, stdout, stderr: '' });
@@ -71,6 +73,7 @@ class FakeLaunchd {
   readonly behaviour = new Map<string, DaemonBehaviour>();
   private readonly jobs = new Map<string, Job>();
   private readonly starts = new Map<string, number>();
+  private readonly exiting = new Set<{ pid: number; port: string; server: Server }>();
   private nextPid = 40_000;
 
   async reset(home: string): Promise<void> {
@@ -156,6 +159,26 @@ class FakeLaunchd {
     job.server = null;
   }
 
+  /** launchd forgets the job at once; its process may take a while to exit. */
+  private bootOut(label: string, job: Job): void {
+    const lingerMs = this.behaviour.get(label)?.releasesPortAfterMs ?? 0;
+    const { pid, server } = job;
+    if (lingerMs > 0 && pid !== null && server !== null && job.listening) {
+      const exiting = { pid, port: job.env['ECHO_CONTEXT_PORT'] ?? '', server };
+      this.exiting.add(exiting);
+      job.server = null;
+      setTimeout(() => this.exit(exiting), lingerMs).unref();
+    }
+    this.stopProcess(job);
+    this.jobs.delete(label);
+  }
+
+  private exit(exiting: { pid: number; port: string; server: Server }): void {
+    if (!this.exiting.delete(exiting)) return;
+    exiting.server.close();
+    exiting.server.closeAllConnections();
+  }
+
   private bootstrap(plistPath: string): SpawnResult {
     const label = basename(plistPath, '.plist');
     if (!existsSync(plistPath)) return failed(5, 'Bootstrap failed: 5: Input/output error');
@@ -193,8 +216,7 @@ class FakeLaunchd {
         return ok();
       case 'bootout':
         if (job === undefined) return failed(3, 'Boot-out failed: 3: No such process');
-        this.stopProcess(job);
-        this.jobs.delete(label);
+        this.bootOut(label, job);
         return ok();
       case 'print':
         if (job === undefined) return failed(113, 'Could not find service');
@@ -216,9 +238,12 @@ class FakeLaunchd {
 
   private lsof(args: readonly string[]): SpawnResult {
     const port = /^-iTCP:(\d+)$/.exec(args.find((arg) => arg.startsWith('-iTCP:')) ?? '')?.[1];
-    const pids = [...this.jobs.values()]
-      .filter((job) => job.listening && job.env['ECHO_CONTEXT_PORT'] === port)
-      .map((job) => `p${job.pid}\n`);
+    const pids = [
+      ...[...this.jobs.values()]
+        .filter((job) => job.listening && job.env['ECHO_CONTEXT_PORT'] === port)
+        .map((job) => job.pid),
+      ...[...this.exiting].filter((process) => process.port === port).map((process) => process.pid),
+    ].map((pid) => `p${pid}\n`);
     return pids.length > 0 ? ok(pids.join('')) : { status: 1, stdout: '', stderr: '' };
   }
 
@@ -233,6 +258,7 @@ class FakeLaunchd {
   async powerOff(): Promise<void> {
     for (const job of this.jobs.values()) this.stopProcess(job);
     this.jobs.clear();
+    for (const process of [...this.exiting]) this.exit(process);
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
 

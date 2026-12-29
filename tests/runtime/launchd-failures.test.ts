@@ -44,6 +44,16 @@ describe('a service that fails, and what the commands leave behind', () => {
     expect(fakeLaunchd.running()).toEqual([OLD]);
   });
 
+  it('starts the new service only once the old one has let go of the port', async () => {
+    await scratch.installOld();
+    fakeLaunchd.behaviour.set(OLD, { releasesPortAfterMs: 1_000 });
+
+    await scratch.cutover();
+
+    expect(fakeLaunchd.running()).toEqual([NEW]);
+    expect(fakeLaunchd.isHealthy(NEW)).toBe(true);
+  }, 60_000);
+
   it('does not write to the old database during a cutover', async () => {
     await scratch.crashOldDatabase();
     await scratch.installOld();

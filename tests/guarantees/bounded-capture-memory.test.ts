@@ -1,7 +1,8 @@
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { Dirent, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { queryObjects } from 'node:v8';
 import type { FSWatcher } from 'chokidar';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -11,6 +12,7 @@ import {
 } from '../../src/capture/extractors/_shared.js';
 import { startClaudeCodeExtractor } from '../../src/capture/extractors/claude-code.js';
 import { startCodexExtractor } from '../../src/capture/extractors/codex.js';
+import { readBranch } from '../../src/capture/git-state.js';
 import type { Logger } from '../../src/logging/index.js';
 import { MemoryStorage } from '../../src/storage/memory.js';
 import { captureOutput } from '../fixtures/output.js';
@@ -119,5 +121,69 @@ describe('capture memory stays bounded however many session files exist', () => 
 
     expect(handled.filter((path) => path.endsWith('first.jsonl'))).toHaveLength(5);
     expect(handled.filter((path) => path.endsWith('late.jsonl'))).toHaveLength(4);
+  });
+
+  it('reads a directory of many session files a few entries at a time', async () => {
+    const prefix = scratch();
+    const files = 3_000;
+    for (let index = 0; index < files; index += 1) {
+      writeFileSync(join(prefix, `${index}.jsonl`), '{"turn":1}\n');
+    }
+    const offsetMap = new Map<string, { offset: number }>();
+    const watcher = new EventEmitter() as EventEmitter & { close: () => Promise<void> };
+    watcher.close = async () => undefined;
+    const entriesHeld: number[] = [];
+    let handled = 0;
+
+    handle = await wireJsonlExtractor({
+      prefix,
+      offsetMap,
+      log: silentLog,
+      watcherFactory: () => watcher as unknown as FSWatcher,
+      handle: async (path) => {
+        handled += 1;
+        // Directory entries alive in this process while one file is handled.
+        if (handled === 1 || handled === files / 2) {
+          entriesHeld.push(queryObjects(Dirent, { format: 'count' }) as number);
+        }
+        offsetMap.set(path, { offset: statSync(path).size });
+      },
+    });
+    watcher.emit('ready');
+    await handle.initialCatchUp;
+
+    expect(handled).toBe(files);
+    expect(entriesHeld).toHaveLength(2);
+    for (const held of entriesHeld) expect(held).toBeLessThan(files / 10);
+  }, 60_000);
+});
+
+describe('the working-directory caches stay bounded however many directories sessions run in', () => {
+  const roots: string[] = [];
+  afterEach(() => {
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  it('forgets the branch of the oldest directory once a few hundred others have been seen', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'echo-context-branches-'));
+    roots.push(root);
+    const repository = (name: string, branch: string): string => {
+      const dir = join(root, name);
+      mkdirSync(join(dir, '.git'), { recursive: true });
+      writeFileSync(join(dir, '.git', 'HEAD'), `ref: refs/heads/${branch}\n`);
+      return dir;
+    };
+    const first = repository('first', 'before');
+    expect(await readBranch(first)).toBe('before');
+    // The answer is remembered, so a change on disk is not seen at once.
+    repository('first', 'after');
+    expect(await readBranch(first)).toBe('before');
+
+    for (let index = 0; index < 300; index += 1) {
+      await readBranch(join(root, `session-directory-${index}`));
+    }
+
+    // Only a cache that dropped the first directory reads its branch again.
+    expect(await readBranch(first)).toBe('after');
   });
 });
