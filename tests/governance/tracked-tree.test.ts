@@ -17,6 +17,8 @@ describe('tracked source tree', () => {
     expect(rows.filter(({ path }) =>
       /(?:^|\/)(?:node_modules|dist|build|artifacts|\.echo|\.echo-context|launchagents)\//u.test(path) ||
       /(?:^|\/)\.env(?:\.[^/]*)?$/u.test(path) ||
-      /\.(?:db|sqlite|sqlite3|sock|pid|pem|p12|pfx)$/u.test(path))).toEqual([]);
+      /(?:^|\/)\.npmrc$/u.test(path) ||
+      /\.(?:db|db3|sqlite|sqlite3)(?:-wal|-shm|-journal)?$/u.test(path) ||
+      /\.(?:sock|pid|pem|key|p12|pfx)$/u.test(path))).toEqual([]);
   });
 });

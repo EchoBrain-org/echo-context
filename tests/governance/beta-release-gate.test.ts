@@ -554,6 +554,11 @@ describe('beta release manifest and assets', () => {
     expect(beta11Notes).toContain('readable segments of one turn');
   });
 
+  it('has committed notes for the current package version', () => {
+    const { version } = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as { version: string };
+    expect(readFileSync(join(ROOT, 'release-notes', `${version}.md`), 'utf8').trim()).not.toBe('');
+  });
+
   it('treats the reviewed release body as immutable release identity', () => {
     const manifest = manifestFixture();
     const release = {

@@ -91,7 +91,9 @@ describe('lean hosted CI boundary', () => {
       /schemas\/(?:hosted|operation|publication|release)-(?:evidence|plan|authorization)/u.test(path));
     expect(forbidden).toEqual([]);
 
-    const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
+    const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as { private?: boolean; scripts: Record<string, string> };
+    expect(pkg.private).toBe(true);
+    expect(Object.keys(pkg.scripts).filter((name) => /^(?:pre|post)?install$/u.test(name))).toEqual([]);
     expect(pkg.scripts['ci']).toBe('node tools/run-ci.mjs');
     expect(pkg.scripts).toMatchObject({
       'beta:draft': 'node tools/beta-release-gate.mjs draft',

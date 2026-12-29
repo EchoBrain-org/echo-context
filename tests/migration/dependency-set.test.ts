@@ -13,13 +13,15 @@ describe('locked dependency set', () => {
     const lock = JSON.parse(readFileSync(join(ROOT, 'npm-shrinkwrap.json'), 'utf8')) as {
       packages: Record<string, LockRow>;
     };
+    const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as { version: string };
+    expect([(lock as { version?: string }).version, lock.packages['']?.version]).toEqual([pkg.version, pkg.version]);
     const rows = Object.entries(lock.packages).filter(([name]) => name !== '');
     expect(rows.length).toBeGreaterThan(0);
     for (const [name, row] of rows) {
       expect(row.link, `workspace/path link dependency forbidden: ${name}`).not.toBe(true);
       expect(row.version, `unpinned version: ${name}`).toEqual(expect.any(String));
       expect(row.resolved, `non-registry dependency: ${name}`).toMatch(/^https:\/\//);
-      expect(row.integrity, `missing integrity hash: ${name}`).toMatch(/^sha512-/);
+      expect(row.integrity, `missing integrity hash: ${name}`).toMatch(/^sha512-[A-Za-z0-9+/]{86}==$/);
     }
   });
 });
