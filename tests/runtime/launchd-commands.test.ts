@@ -1,32 +1,24 @@
 import { writeFileSync } from 'node:fs';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
+import { NEW, OLD, useScratchHome } from '../fixtures/launchd-scratch-home.js';
 import {
   authorityReceiptPath,
   readAuthorityReceipt,
 } from '../../src/runtime/authority-receipt.js';
-import { rollbackLaunchdCutover } from '../../src/runtime/launchd.js';
 import { fakeLaunchd } from '../fixtures/fake-launchd.js';
-import {
-  ARTIFACT,
-  DEADLINE_MS,
-  eventually,
-  NEW,
-  OLD,
-  useLaunchdScratch,
-} from '../fixtures/launchd-scratch.js';
 
-vi.mock('node:child_process', async (original) =>
-  (await import('../fixtures/launchd-mocks.js')).childProcess(original),
-);
-vi.mock('node:os', async (original) =>
-  (await import('../fixtures/launchd-mocks.js')).os(original),
-);
-vi.mock('../../src/runtime/promotion-receipt.js', async () =>
-  (await import('../fixtures/launchd-mocks.js')).promotionReceipt(),
-);
+const DEADLINE_MS = 2_500;
+
+async function eventually(condition: () => boolean, timeoutMs = 15_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error('condition was not met in time');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
 
 describe('install, cutover, rollback and recover against a scratch home', () => {
-  const scratch = useLaunchdScratch();
+  const scratch = useScratchHome(DEADLINE_MS);
 
   it('installs an agent and waits for its exact health', async () => {
     await scratch.installOld();
@@ -46,14 +38,7 @@ describe('install, cutover, rollback and recover against a scratch home', () => 
 
     // A reboot may also have renumbered the disk since the receipt was written.
     scratch.backdateReceiptDigests();
-    const rolledBack = await rollbackLaunchdCutover({
-      ...ARTIFACT,
-      cliPath: scratch.cliPath,
-      config: scratch.newConfig,
-      nextLabel: NEW,
-      legacyLabel: OLD,
-      healthTimeoutMs: DEADLINE_MS,
-    });
+    const rolledBack = await scratch.rollback();
     expect(rolledBack).toMatchObject({ legacyLabel: OLD, stateDiverged: false });
     expect(readAuthorityReceipt(scratch.newConfig.home).status).toBe('rolled_back');
     expect(fakeLaunchd.running()).toEqual([OLD]);

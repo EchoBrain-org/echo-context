@@ -1,6 +1,9 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { canonicalizeTimestamps, migrate } from '../../src/storage/migrate.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { canonicalizeTimestamps, loadMigrations, migrate } from '../../src/storage/migrate.js';
 
 const MIGRATIONS_DIR = new URL('../../src/storage/migrations/', import.meta.url).pathname;
 
@@ -151,5 +154,43 @@ describe('canonicalizeTimestamps (item 022 Bug A migration)', () => {
     expect(row.id).toBe('a');
     expect(row.source).toBe('git:repo');
     expect(row.content).toBe('commit X');
+  });
+});
+
+describe('migrate against a database another process is migrating', () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'echo-context-migrate-'));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('applies nothing twice when the other process finishes first', () => {
+    const path = join(dir, 'context.db');
+    const first = new Database(path);
+    const second = new Database(path);
+    // The second process reads the schema version, and before it starts its
+    // own migration the first process completes all of them.
+    const pragma = second.pragma.bind(second);
+    let firstHasMigrated = false;
+    vi.spyOn(second, 'pragma').mockImplementation((source, options) => {
+      const result = pragma(source, options);
+      if (source === 'user_version' && !firstHasMigrated) {
+        firstHasMigrated = true;
+        migrate(first, MIGRATIONS_DIR);
+      }
+      return result;
+    });
+
+    const latest = loadMigrations(MIGRATIONS_DIR).length;
+    expect(migrate(second, MIGRATIONS_DIR)).toBe(latest);
+    expect(first.pragma('user_version', { simple: true })).toBe(latest);
+
+    const third = new Database(path);
+    expect(migrate(third, MIGRATIONS_DIR)).toBe(latest);
+    for (const db of [first, second, third]) db.close();
   });
 });

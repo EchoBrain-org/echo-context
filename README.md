@@ -29,6 +29,43 @@ Defaults:
 The HTTP server refuses non-loopback binds. Runtime configuration is isolated
 under `ECHO_CONTEXT_*`; it does not inherit Project_echo product secrets.
 
+## When a session file changes
+
+A session file is known by its inode. Touching it, appending to it, or a
+reboot that gives the disk another device number never makes capture read it
+again from the start. A file is read again only when it was replaced by
+another file, cut short, or rewritten before the point capture had reached.
+
+On such a re-read every turn is compared with what is already stored for the
+file: the provider's turn id (the stored time, for a turn that has none), which
+part of a long turn it is, and the stored words, tool calls and thinking. A
+turn that is already stored is not stored again, wherever it now sits in the
+file, and `wait_for_new_turns` does not report it. A turn that is new, or whose
+words, tool calls or thinking changed, is stored beside the earlier version.
+A first read stores events under the same ids as 0.1.0-beta.11, so the two
+versions can take turns on one database.
+
+Known limits:
+
+- A turn first stored in two segments, because the session paused for more
+  than a minute, is stored once more as one whole turn when its file is read
+  again.
+- A Codex turn with tool calls that 0.1.0-beta.10 or earlier stored is stored
+  once more when its file is read again. Those versions kept only the name of
+  each tool call; the new event also carries its arguments and output.
+- A turn to which the provider gives another turn id in the rewritten file is a
+  different turn, and is stored.
+- A change to an early turn that keeps the file's inode and length is not
+  noticed, whether or not the file's modification time moves: capture proves
+  the file's length and the last page it read, not the whole file.
+- One record larger than a read window is stored as raw fragments, each with
+  its byte range. If part of such a record changes, only the changed fragments
+  are stored again, in a second group. A reader rebuilds the changed record by
+  taking, for each byte range of the same file and record start, the fragment
+  with the highest `source_generation`. If a range later changes back to
+  earlier bytes nothing is stored, so that rule then returns the version in
+  between; every version's bytes remain stored.
+
 ## Logical activity model
 
 The event ledger remains append-only: every physical source observation is
@@ -452,20 +489,95 @@ arguments recorded by cutover (including a nondefault port, when used):
   --db "$FINAL_DB" \
   --label com.echo.context
 
-# Idempotently converge an interrupted cutover or rollback on legacy authority.
+# Settle an interrupted cutover or rollback on one accepted service.
 "$EXACT_CLI" recover \
   --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
   --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST" \
   --home "$FINAL_HOME"
 ```
 
-Both services share one port, and launchd starts every enabled agent at login.
-So the service that authority moves away from is disabled (`launchctl disable`)
-once the other is accepted: the legacy label after a cutover, the next label
-after a rollback or a recovery. Starting a service enables it again. `recover`
-gives the legacy service as long to become healthy as a cutover gives the next
-one; if that is not long enough it reports so and leaves the service running,
-and running it again finishes the recovery.
+Both services share one port, and launchd starts every enabled agent at login,
+so the two are never enabled together. Each command disables one agent
+(`launchctl disable`) before it enables the other, and a command that fails
+puts enablement back: a failed cutover leaves the legacy agent enabled or
+disabled as it found it and the next agent disabled; a failed rollback leaves
+the next agent enabled and the legacy agent disabled. If a command is killed
+part-way, at most one agent can start at the next login, and sometimes none;
+`recover` settles it. For an interrupted cutover it returns to the legacy
+service and gives it as long to become healthy as a cutover gives the next one;
+if that is not long enough it reports so and leaves the service running, and
+running it again finishes the recovery. For an interrupted rollback it finishes
+the rollback; if the legacy service does not become healthy in time it returns
+to the next service, as `rollback` itself does, and reports `next` as the
+accepted authority.
+
+`cutover`, `rollback` and `recover` manage only the two labels they are given.
+Any other agent that uses the same port must be disabled by hand before a
+cutover, or it can win the port at the next login. A machine upgraded from
+0.1.0-beta.10 still has that version's agent, `com.echo.context.live`, enabled
+and not loaded. List what is disabled with
+`launchctl print-disabled gui/$(id -u)`, then either disable the old agent:
+
+```sh
+launchctl disable gui/$(id -u)/com.echo.context.live
+```
+
+or cut over onto its label, which replaces its plist (here from an agent
+labelled `com.echo.context.beta11`; add the port if it is not the default):
+
+```sh
+"$EXACT_CLI" cutover \
+  --label com.echo.context.live --replace \
+  --legacy-label com.echo.context.beta11 \
+  --legacy-db "$LEGACY_DB" \
+  --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
+  --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST" \
+  --home "$FINAL_HOME" --db "$FINAL_DB"
+```
+
+A rollback to 0.1.0-beta.11 lasts only until the disk's device number changes,
+which a reboot can do. That version then refuses its own database, the next
+agent is disabled, and nothing runs; the agent's output is discarded, so no
+message shows. `recover` cannot help, because the legacy service does not
+start. Return to the next service by stopping and disabling the legacy agent
+and reinstalling the next one with the arguments of the original cutover:
+
+```sh
+launchctl bootout gui/$(id -u)/com.echo.daemon   # "No such process" is fine
+launchctl disable gui/$(id -u)/com.echo.daemon
+"$EXACT_CLI" install --replace \
+  --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
+  --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST" \
+  --home "$FINAL_HOME" --db "$FINAL_DB" \
+  --label com.echo.context
+```
+
+`install` refuses, and prints these two `launchctl` commands, while the legacy
+agent named in the receipt can still start. When it succeeds it records the
+next service as the accepted authority again, so `rollback` and `recover` keep
+working. The same steps are the way out when `recover` reports that the
+legacy service of an interrupted cutover cannot start, and when neither service
+was accepted after a failed rollback.
+
+### Restoring the database from a backup
+
+The daemon is bound to its database by path and inode. Stop the service, then
+restore in a way that keeps the file:
+
+```sh
+sqlite3 "$FINAL_DB" ".restore '/path/to/backup.db'"
+# or
+cp /path/to/backup.db "$FINAL_DB"
+```
+
+A restore that puts another file at the path is refused at start with
+`configured database digest does not match runtime database identity`, which
+the agent discards: `mv` into place, copying back a deleted file,
+`VACUUM INTO` followed by a rename, `rsync -a`, or restoring the whole home
+from a copy. When that has happened, run `install --replace` with the usual
+arguments; the daemon then starts on the restored file. `recover` and
+`rollback` remain refused for that receipt
+(`next database identity no longer matches the authority receipt`).
 
 Neither command deletes the legacy database or plist. `rollback` is retained as
 an explicit operator action after a successful cutover. It preserves the next

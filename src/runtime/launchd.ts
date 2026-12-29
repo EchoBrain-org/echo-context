@@ -332,7 +332,8 @@ export async function executeAuthorityRollback(
         'ambiguous',
         'restore_next',
         `${errorMessage(primary)}; restoring the exact next service also failed: ` +
-          errorMessage(restoreErr),
+          `${errorMessage(restoreErr)}; run recover once the cause is fixed, or reinstall the ` +
+          `next service with install --replace`,
       );
     }
     throw transactionError(
@@ -344,7 +345,7 @@ export async function executeAuthorityRollback(
   }
 }
 
-/** Converge an interrupted transaction on the preserved legacy authority. A
+/** Converge an interrupted cutover on the preserved legacy authority. A
  * legacy service that is not accepted in time is left as it is: stopping it
  * would only move further from the state a later run converges on. */
 export async function executeAuthorityRecovery(
@@ -368,7 +369,9 @@ export async function executeAuthorityRecovery(
       'recover',
       'ambiguous',
       'accept_legacy',
-      `${errorMessage(primary)}; legacy was left as it is, so run recover again once it has settled`,
+      `${errorMessage(primary)}; legacy was left as it is, so run recover again once it has ` +
+        `settled; if it cannot start, stop and disable it and reinstall the next service ` +
+        `with install --replace`,
     );
   }
 }
@@ -572,9 +575,23 @@ export function bootstrapAndKickstartLaunchdAgent(
 }
 
 /** launchd loads every enabled agent at login. Two agents on one port must
- * not both be enabled, so the one authority moved away from is disabled. */
+ * never both be enabled, so one is disabled before the other is enabled. */
 function disableLaunchdAgent(label: string): void {
   runLaunchctl(['disable', `${launchDomain()}/${label}`]);
+}
+
+function launchdAgentIsDisabled(label: string): boolean {
+  assertLabel(label);
+  const result = spawnSync('/bin/launchctl', ['print-disabled', launchDomain()], {
+    encoding: 'utf8',
+  });
+  if (result.error !== undefined || result.status !== 0) {
+    throw new Error(`could not read which launchd services are disabled for ${label}`);
+  }
+  // Older launchd prints `=> true` where current prints `=> disabled`.
+  return new RegExp(`"${label.replaceAll('.', '\\.')}" => (?:disabled|true)\\b`).test(
+    result.stdout ?? '',
+  );
 }
 
 async function ensureLaunchdAgentStarted(
@@ -1011,6 +1028,7 @@ async function installLaunchdAgentUnlocked(
 
   const start = options.start ?? true;
   const authorityStopTimeoutMs = Math.min(options.healthTimeoutMs ?? 30_000, 30_000);
+  const wasDisabled = start && previousPlist !== null && launchdAgentIsDisabled(label);
   try {
     if (previousPlist !== null && options.replace === true) {
       await stopLaunchdAgentAndWait(label, options.config, authorityStopTimeoutMs);
@@ -1034,7 +1052,9 @@ async function installLaunchdAgentUnlocked(
       try {
         if (previousPlist !== null) {
           atomicWrite({ filePath: plistPath, content: previousPlist, secretSensitive: true });
-          if (start && options.restorePreviousOnFailure !== false) {
+          if (wasDisabled) {
+            disableLaunchdAgent(label);
+          } else if (start && options.restorePreviousOnFailure !== false) {
             await ensureLaunchdAgentStarted(
               label,
               plistPath,
@@ -1058,12 +1078,50 @@ async function installLaunchdAgentUnlocked(
   }
 }
 
+/** Installing the label a cutover receipt names as next moves authority to
+ * it outside a cutover. That is allowed only once the legacy agent cannot
+ * start, and the receipt then records the reinstalled service as accepted. */
 export async function installLaunchdAgent(
   options: LaunchdInstallOptions,
 ): Promise<LaunchdInstallResult> {
   const operationLock = acquireAuthorityOperationLock();
   try {
-    return await installLaunchdAgentUnlocked(options);
+    const label = options.label ?? DEFAULT_LAUNCHD_LABEL;
+    const start = options.start ?? true;
+    const receipt =
+      start && existsSync(authorityReceiptPath(options.config.home))
+        ? readAuthorityReceipt(options.config.home)
+        : undefined;
+    const supersedes = receipt?.nextLabel === label ? receipt : undefined;
+    if (
+      supersedes !== undefined &&
+      existsSync(plistPathForLabel(supersedes.legacyLabel)) &&
+      !launchdAgentIsDisabled(supersedes.legacyLabel)
+    ) {
+      const target = `${launchDomain()}/${supersedes.legacyLabel}`;
+      throw new Error(
+        `launch agent ${supersedes.legacyLabel} shares this endpoint and can still start; ` +
+          `stop and disable it first: launchctl bootout ${target}; launchctl disable ${target}`,
+      );
+    }
+    const installed = await installLaunchdAgentUnlocked(options);
+    if (supersedes !== undefined) {
+      writeAuthorityReceipt(options.config.home, {
+        ...supersedes,
+        status: 'active_next',
+        artifact: verifyExpectedArtifact(
+          options.cliPath,
+          options.expectedArtifactDigest,
+          options.expectedPromotionReceiptDigest,
+        ),
+        runtime: receiptRuntime(options.config),
+        nextPlist: plistBinding(installed.plistPath),
+        nextDbAtRollback: undefined,
+        updatedAt: new Date().toISOString(),
+        lastError: undefined,
+      });
+    }
+    return installed;
   } finally {
     operationLock.release();
   }
@@ -1277,18 +1335,26 @@ function stopNextForRecoveryAndThen<T>(
   });
 }
 
+/** Put the legacy agent back as the cutover found it, running or stopped,
+ * enabled or disabled. The next agent is disabled first. A receipt written
+ * before enablement was recorded leaves a stopped agent's enablement alone. */
 async function restoreRecordedLegacyState(
-  initiallyRunning: boolean,
-  label: string,
+  receipt: AuthorityReceipt,
   plistPath: string,
   config: ContextRuntimeConfig,
   timeoutMs: number,
 ): Promise<void> {
-  if (initiallyRunning) {
+  const label = receipt.legacyLabel;
+  disableLaunchdAgent(receipt.nextLabel);
+  if (receipt.legacyInitiallyRunning) {
     await ensureLaunchdAgentStarted(label, plistPath, config, timeoutMs);
   } else {
-    runLaunchctl(['enable', `${launchDomain()}/${label}`]);
     await stopLaunchdAgentAndWait(label, config, timeoutMs);
+  }
+  if (receipt.legacyInitiallyEnabled === true) {
+    runLaunchctl(['enable', `${launchDomain()}/${label}`]);
+  } else if (receipt.legacyInitiallyEnabled === false) {
+    disableLaunchdAgent(label);
   }
 }
 
@@ -1350,6 +1416,7 @@ async function cutoverLaunchdAgentUnlocked(
     legacyLabel: options.legacyLabel,
     nextLabel,
     legacyInitiallyRunning,
+    legacyInitiallyEnabled: !launchdAgentIsDisabled(options.legacyLabel),
     artifact,
     runtime: receiptRuntime(options.config),
     legacyPlist,
@@ -1371,6 +1438,7 @@ async function cutoverLaunchdAgentUnlocked(
             options.expectedPromotionReceiptDigest,
           legacyPlistPath,
         });
+        disableLaunchdAgent(nextLabel);
         await stopLaunchdAgentAndThen(
           options.legacyLabel,
           options.config,
@@ -1386,6 +1454,7 @@ async function cutoverLaunchdAgentUnlocked(
             writeAuthorityReceipt(options.config.home, receipt);
           },
         );
+        disableLaunchdAgent(options.legacyLabel);
       },
       startNext: async () => {
         assertReceiptBindings({
@@ -1410,7 +1479,6 @@ async function cutoverLaunchdAgentUnlocked(
           options.config,
           installed,
         );
-        disableLaunchdAgent(options.legacyLabel);
         receipt = {
           ...receipt,
           status: 'active_next',
@@ -1424,8 +1492,7 @@ async function cutoverLaunchdAgentUnlocked(
         stopLaunchdAgentAndWait(nextLabel, options.config, authorityStopTimeoutMs),
       restoreLegacy: () =>
         restoreRecordedLegacyState(
-          receipt.legacyInitiallyRunning,
-          options.legacyLabel,
+          receipt,
           legacyPlistPath,
           options.config,
           authorityStopTimeoutMs,
@@ -1486,7 +1553,8 @@ export async function cutoverLaunchdAgent(
   }
 }
 
-/** Revert authority to the preserved legacy plist without deleting either definition. */
+/** Revert authority to the preserved legacy plist without deleting either
+ * definition. An interrupted rollback is finished by running it again. */
 async function rollbackLaunchdCutoverUnlocked(
   options: LaunchdRollbackOptions,
 ): Promise<{
@@ -1508,7 +1576,7 @@ async function rollbackLaunchdCutoverUnlocked(
     throw new Error(`next launchd plist does not exist: ${nextPlistPath}`);
   }
   let receipt = readAuthorityReceipt(options.config.home);
-  if (receipt.status !== 'active_next') {
+  if (receipt.status !== 'active_next' && receipt.status !== 'rollback_ambiguous') {
     throw new Error(
       `rollback requires an active_next authority receipt, found ${receipt.status}`,
     );
@@ -1543,12 +1611,15 @@ async function rollbackLaunchdCutoverUnlocked(
   try {
     await executeAuthorityRollback({
       stopNext: async () => {
-        nextAtRollback = await stopLaunchdAgentAndThen(
+        nextAtRollback = await stopNextForRecoveryAndThen(
           nextLabel,
+          options.legacyLabel,
+          receipt.legacyPlist,
           options.config,
           authorityStopTimeoutMs,
           () => readDatabaseWatermark(options.config.dbPath),
         );
+        disableLaunchdAgent(nextLabel);
       },
       startLegacy: () =>
         ensureLaunchdAgentStarted(
@@ -1557,21 +1628,21 @@ async function rollbackLaunchdCutoverUnlocked(
           options.config,
           authorityStopTimeoutMs,
         ),
-      verifyLegacy: async () => {
-        await waitForLegacyAuthority(
+      verifyLegacy: () =>
+        waitForLegacyAuthority(
           options.legacyLabel,
           receipt.legacyPlist,
           options.config,
           timeouts.healthMs,
-        );
-        disableLaunchdAgent(nextLabel);
-      },
-      stopLegacy: () =>
-        stopLaunchdAgentAndWait(
+        ),
+      stopLegacy: async () => {
+        await stopLaunchdAgentAndWait(
           options.legacyLabel,
           options.config,
           authorityStopTimeoutMs,
-        ),
+        );
+        disableLaunchdAgent(options.legacyLabel);
+      },
       startNext: () =>
         ensureLaunchdAgentStarted(
           nextLabel,
@@ -1710,65 +1781,70 @@ async function recoverLaunchdAuthorityUnlocked(
     };
   }
 
-  const recoveringPreparing = receipt.status === 'preparing';
-  const recoveringRollback = receipt.status === 'rollback_ambiguous';
-  const recoverLegacyRunning = recoveringRollback || receipt.legacyInitiallyRunning;
+  if (receipt.status === 'rollback_ambiguous') {
+    try {
+      await rollbackLaunchdCutoverUnlocked({
+        legacyLabel: receipt.legacyLabel,
+        nextLabel: receipt.nextLabel,
+        cliPath: options.cliPath,
+        expectedArtifactDigest: options.expectedArtifactDigest,
+        expectedPromotionReceiptDigest: options.expectedPromotionReceiptDigest,
+        config: runtimeConfig,
+        healthTimeoutMs: options.healthTimeoutMs,
+      });
+    } catch (err) {
+      // A rollback that restored and re-verified the next service has settled.
+      const settledOnNext =
+        err instanceof AuthorityTransactionError &&
+        err.acceptedAuthority === 'next' &&
+        err.failedPhase !== 'persist_failure_state';
+      if (!settledOnNext) throw err;
+    }
+    const settled = readAuthorityReceipt(options.config.home);
+    return {
+      status: settled.status,
+      acceptedAuthority: settled.status === 'active_next' ? 'next' : 'legacy',
+      legacyLabel: receipt.legacyLabel,
+      nextLabel: receipt.nextLabel,
+      authorityReceiptPath: receiptPath,
+    };
+  }
+
   const authorityStopTimeoutMs = timeouts.stopMs;
-  let recoveredNextAtRollback: ReturnType<typeof readDatabaseWatermark> | undefined;
-  receipt = {
-    ...receipt,
-    // Keep the phase until authority is terminally accepted.
-    status: recoveringPreparing
-      ? 'preparing'
-      : recoveringRollback
-        ? 'rollback_ambiguous'
-        : 'cutover_ambiguous',
-    nextDbAtRollback: recoveringRollback ? undefined : receipt.nextDbAtRollback,
-    updatedAt: new Date().toISOString(),
-  };
+  // Keep the phase until authority is terminally accepted.
+  receipt = { ...receipt, updatedAt: new Date().toISOString() };
   writeAuthorityReceipt(options.config.home, receipt);
 
   try {
     await executeAuthorityRecovery({
-      stopNext: async () => {
-        const afterStopped = (): ReturnType<typeof readDatabaseWatermark> | undefined =>
-          recoveringRollback
-            ? readDatabaseWatermark(runtimeConfig.dbPath)
-            : undefined;
-        recoveredNextAtRollback = await stopNextForRecoveryAndThen(
+      stopNext: () =>
+        stopNextForRecoveryAndThen(
           receipt.nextLabel,
           receipt.legacyLabel,
           receipt.legacyPlist,
           runtimeConfig,
           authorityStopTimeoutMs,
-          afterStopped,
-        );
-      },
+          () => undefined,
+        ),
       restoreLegacy: () =>
         restoreRecordedLegacyState(
-          recoverLegacyRunning,
-          receipt.legacyLabel,
+          receipt,
           legacyPlistPath,
           runtimeConfig,
           authorityStopTimeoutMs,
         ),
-      verifyLegacy: async () => {
-        await verifyRecordedLegacyState(
-          recoverLegacyRunning,
+      verifyLegacy: () =>
+        verifyRecordedLegacyState(
+          receipt.legacyInitiallyRunning,
           receipt.legacyLabel,
           receipt.legacyPlist,
           runtimeConfig,
           timeouts,
-        );
-        disableLaunchdAgent(receipt.nextLabel);
-      },
+        ),
     });
   } catch (err) {
     receipt = {
       ...receipt,
-      nextDbAtRollback: recoveringRollback
-        ? recoveredNextAtRollback
-        : receipt.nextDbAtRollback,
       updatedAt: new Date().toISOString(),
       lastError: errorMessage(err),
     };
@@ -1785,21 +1861,9 @@ async function recoverLaunchdAuthorityUnlocked(
     throw err;
   }
 
-  if (recoveringRollback && recoveredNextAtRollback === undefined) {
-    throw transactionError(
-      'recover',
-      'legacy',
-      'snapshot_stopped_next',
-      'legacy was recovered, but the stopped next database watermark was not captured; retry recover',
-    );
-  }
-
   receipt = {
     ...receipt,
-    status: recoveringRollback ? 'rolled_back' : 'cutover_failed',
-    nextDbAtRollback: recoveringRollback
-      ? recoveredNextAtRollback
-      : receipt.nextDbAtRollback,
+    status: 'cutover_failed',
     updatedAt: new Date().toISOString(),
     lastError: undefined,
   };
