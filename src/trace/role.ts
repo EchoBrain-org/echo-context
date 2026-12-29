@@ -1,12 +1,5 @@
-// V1.5 trace role taxonomy. Classifies a shared artifact by what it tells you
-// about a pair of atoms — used by the cluster.edges filter to drop edges whose
-// only shared artifacts are scope/session (cluster-membership restatement) and
-// keep edges that carry real cross-tool signal.
-//
-// `unknown: keep` is the deliberate default: future V2+ adapters will emit
-// types this registry doesn't know about (e.g. `opportunity`, `matter`,
-// `patient_record`); generalizability requires keeping their edges until the
-// registry catches up.
+// Classifies a shared artifact by what it says about a pair of atoms. Types
+// not listed here are `unknown`, and their edges are kept.
 
 export type ArtifactRole = 'work' | 'session' | 'scope' | 'unknown';
 export type ArtifactMembership = 'strong' | 'weak' | 'none';

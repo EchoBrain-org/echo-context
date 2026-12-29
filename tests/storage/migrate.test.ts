@@ -67,17 +67,14 @@ describe('canonicalizeTimestamps (item 022 Bug A migration)', () => {
     // 4 non-Z rows: b, c, d, f
     expect(result.converted).toBe(4);
 
-    // Post-migration: 0 non-Z rows
     const remaining = db
       .prepare("SELECT COUNT(*) AS n FROM events WHERE timestamp NOT LIKE '%Z'")
       .get() as { n: number };
     expect(remaining.n).toBe(0);
 
-    // Row IDs preserved
     const rows = readAll(db);
     expect(rows.map((r) => r.id).sort()).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
 
-    // Spot-check correct UTC conversions
     const map = new Map(rows.map((r) => [r.id, r.timestamp]));
     expect(map.get('a')).toBe('2026-05-08T07:00:00.000Z');
     expect(map.get('b')).toBe('2026-05-08T07:00:00.000Z');

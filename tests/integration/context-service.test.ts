@@ -408,8 +408,8 @@ describe('AC8 — committed service contract and fail-closed child ceremony', ()
       format: 'minimal',
     });
 
-    // A 200 response proves the strict committed response schema accepted the
-    // projected atom. Assert the compatibility-sensitive nested shapes too.
+    // A 200 response proves the committed response schema accepted the
+    // projected atom.
     expect(clusters.status).toBe(200);
     const atom = (clusters.json.atoms as Record<string, Record<string, unknown>>)[codexId];
     expect(atom).toBeDefined();

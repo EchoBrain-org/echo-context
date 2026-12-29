@@ -89,11 +89,8 @@ describe('normalize dispatch', () => {
   });
 
   it('first-match-wins: a source that satisfies more than one regex resolves to the earlier registration', () => {
-    // The claude-code regex requires `/.claude/projects/` and `.jsonl`. The
-    // codex regex requires `/.codex/sessions/` and `.jsonl`. They are disjoint
-    // by construction, so we synthesise a case that the dispatch *would* see
-    // as ambiguous if the regexes ever collided: a source that only the FIRST
-    // adapter matches confirms the registration order, not just any-match.
+    // The two adapter regexes are disjoint, so a source only the first adapter
+    // matches confirms registration order.
     const reg = getRegistry();
     const claudeCodeMatch = reg.findIndex((r) => r.matches(claudeCodeFixture.source));
     expect(claudeCodeMatch).toBe(0);

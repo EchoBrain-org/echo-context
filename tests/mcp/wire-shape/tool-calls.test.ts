@@ -23,7 +23,6 @@ describe('projectToolCallsTrajectory — workflow trajectory projection', () => 
     ]);
     expect(r!.by_name).toEqual({ git_status: 1, Read: 2, Edit: 1, Bash: 1, git_commit: 1 });
     expect(r!.original_count).toBe(6);
-    // Bytes dropped is positive — original ~7-8KB, projected ~80B.
     expect(r!.bytes_elided).toBeGreaterThan(5_000);
   });
 
@@ -37,15 +36,9 @@ describe('projectToolCallsTrajectory — workflow trajectory projection', () => 
     const r = projectToolCallsTrajectory(tool_calls);
     expect(r).not.toBeNull();
     expect(r!.trajectory).toHaveLength(100);
-    // Histogram preserves the workflow distribution.
     expect(r!.by_name).toEqual({ Bash: 25, Read: 25, Edit: 25, git_status: 25 });
-    // Projected serialized size — both the trajectory + by_name fit
-    // comfortably under the 1KB metadata_value cap (well, trajectory
-    // alone is ~1KB at 100 entries × ~10 chars each — fits with
-    // marker overhead).
     const projected = JSON.stringify({ tool_calls: r!.trajectory, tool_calls_by_name: r!.by_name });
     expect(projected.length).toBeLessThan(2_000);
-    // Original would have been > 600KB; this is the load-bearing claim.
     expect(r!.bytes_elided).toBeGreaterThan(500_000);
   });
 

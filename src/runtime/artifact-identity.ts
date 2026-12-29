@@ -55,7 +55,6 @@ function canonicalManifestBody(manifest: ArtifactManifest): string {
   });
 }
 
-/** Verify every package-owned file recorded by the build manifest. */
 export function verifyRuntimeArtifact(startPath: string): {
   packageRoot: string;
   digest: string;

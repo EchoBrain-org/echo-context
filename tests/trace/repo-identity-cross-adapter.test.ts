@@ -1,25 +1,7 @@
-// Held-out verification tests — R1: cross-adapter repo identity split.
-//
-// CONTRACT under test (independent oracle; written blind to any fix):
-// For a SINGLE checkout that has a shared git remote, every repo-bearing
-// source (claude_code, codex, git) must resolve the repo to the SAME canonical
-// identity — the normalized remote URL — so that:
-//   (1) derived file artifacts for the same relative path across tools share
-//       the same canonical repo-id prefix (artifact-key equality);
-//   (2) the artifact identity is MACHINE-INDEPENDENT, while local project
-//       identity still prevents two distinct checkouts from becoming one
-//       active-work thread merely because they share a remote.
-//
-// Repo identity is descriptive scope, not thread membership. Two explicit
-// coding-session roots remain separate unless lineage or a declared strong
-// work artifact connects them; the unowned git commit may attach to one.
-//
-// Boundaries (deliberately NOT asserted as failures): a repo with NO remote
-// may fall back to a local, same-machine-only identity.
-//
-// These tests drive the REAL normalize + cluster path. They are expected to be
-// RED on current main, where codex emits the remote-URL identity while
-// claude_code and git fall back to a local-path identity for the same checkout.
+// For one checkout with a shared git remote, every repo-bearing source must
+// resolve the repo to the same canonical identity, the normalized remote
+// URL. Repo identity is descriptive scope, not thread membership. These
+// tests drive the real normalize and cluster path.
 
 import { describe, expect, it } from 'vitest';
 import {
@@ -32,24 +14,17 @@ import { normalizeEvents } from '../../src/context-adapters/normalization.js';
 import type { ArtifactRef, NormalizedContextEvent } from '../../src/normalize/types.js';
 import type { CaptureEvent } from '../../src/storage/interface.js';
 
-// ---------------------------------------------------------------------------
-// One checkout, one shared remote, three tools, one tight time window.
-// ---------------------------------------------------------------------------
-
 const SHARED_REMOTE = 'https://github.com/example/demo-repo.git';
 const POSIX_ROOT = '/Users/dev/Desktop/demo-repo';
 const SHARED_REL = 'src/reader.ts';
 const POSIX_FILE = `${POSIX_ROOT}/${SHARED_REL}`;
 
-// The window is small; all three timestamps fall inside the default 4h window.
 const T_CC = '2026-05-07T06:03:42.830Z';
 const T_CODEX = '2026-05-07T06:05:03.649Z';
 const T_GIT = '2026-05-07T06:07:12.000Z';
 
-// A claude_code turn for the checkout. The remote is supplied via several
-// plausible metadata locations so the assertion targets the CONTRACT (same
-// canonical id) rather than one specific field-plumbing choice. The brief
-// notes the adapter already reads metadata.git_state.origin_url.
+// The remote is supplied in several plausible metadata locations so the
+// assertion targets the contract, not one field.
 function claudeCodeEvent(overrides: Partial<CaptureEvent> = {}): CaptureEvent {
   return {
     id: 'evt_cc_repoid',
@@ -80,9 +55,6 @@ function claudeCodeEvent(overrides: Partial<CaptureEvent> = {}): CaptureEvent {
   };
 }
 
-// A codex turn for the same checkout. Codex already carries the remote under
-// metadata.git.origin_url (today's behaviour) — this anchor establishes the
-// canonical identity the others must match.
 function codexEvent(overrides: Partial<CaptureEvent> = {}): CaptureEvent {
   return {
     id: 'evt_codex_repoid',
@@ -109,9 +81,6 @@ function codexEvent(overrides: Partial<CaptureEvent> = {}): CaptureEvent {
   };
 }
 
-// A git commit on the same checkout. The remote is supplied under several
-// plausible metadata keys so the contract (same canonical id) is what's tested,
-// not the specific field a fix chooses to read.
 function gitEvent(overrides: Partial<CaptureEvent> = {}): CaptureEvent {
   return {
     id: 'evt_git_repoid',
@@ -149,7 +118,6 @@ function fileArtifactsOf(atom: NormalizedContextEvent): ArtifactRef[] {
   return atom.artifacts.filter((a) => a.type === 'file');
 }
 
-// The canonical repo id every source must agree on for a remote-bearing repo.
 const CANONICAL_REPO_ID = normalizeRemoteUrl(SHARED_REMOTE);
 
 describe('R1 — cross-adapter repo identity (shared remote → one identity)', () => {
@@ -158,9 +126,7 @@ describe('R1 — cross-adapter repo identity (shared remote → one identity)', 
     expect(atoms).toHaveLength(3);
 
     const repoIds = atoms.map((a) => repoArtifactOf(a).id);
-    // All equal to one another...
     expect(new Set(repoIds).size).toBe(1);
-    // ...and equal to the normalized-remote canonical identity.
     for (const id of repoIds) {
       expect(id).toBe(CANONICAL_REPO_ID);
     }
@@ -183,7 +149,6 @@ describe('R1 — cross-adapter repo identity (shared remote → one identity)', 
   it('derived file artifacts for the same relative path share one repo-id prefix across tools', () => {
     const atoms = normalizeEvents([claudeCodeEvent(), codexEvent(), gitEvent()]);
 
-    // Collect the artifact key of the shared file from each repo-bearing source.
     const fileKeys = atoms.map((atom) => {
       const files = fileArtifactsOf(atom);
       const match = files.find((f) => f.label === SHARED_REL || f.id.endsWith(`::${SHARED_REL}`));
@@ -193,21 +158,14 @@ describe('R1 — cross-adapter repo identity (shared remote → one identity)', 
       return artifactKey(match);
     });
 
-    // The same relative path under the same repo must produce one identical key.
     expect(new Set(fileKeys).size).toBe(1);
-    // And that key must be repo-scoped on the canonical repo id, not an
-    // absolute-path fallback.
     expect(fileKeys[0]).toContain(`${CANONICAL_REPO_ID}::${SHARED_REL}`);
   });
 
   it('keeps remote artifact identity machine-independent without merging distinct local projects', () => {
-    // Same remote, but the three sessions live on different checkouts: a POSIX
-    // path and a Windows path. Identity must follow the REMOTE, not the local
-    // path, so all atoms resolve to the same repo id and land in one component.
     const WINDOWS_ROOT = 'C:\\Users\\other\\repos\\demo-repo';
     const WINDOWS_FILE = `${WINDOWS_ROOT}\\src\\reader.ts`;
 
-    // claude_code + git on the POSIX machine; codex on the Windows machine.
     const cc = claudeCodeEvent();
     const git = gitEvent();
     const codexOtherMachine = codexEvent({
@@ -227,7 +185,6 @@ describe('R1 — cross-adapter repo identity (shared remote → one identity)', 
     const atoms = normalizeEvents([cc, git, codexOtherMachine]);
     expect(atoms).toHaveLength(3);
 
-    // Same canonical repo id despite different local roots / OS.
     const ids = atoms.map((a) => repoArtifactOf(a).id);
     expect(new Set(ids)).toEqual(new Set([CANONICAL_REPO_ID]));
 

@@ -1,15 +1,4 @@
-// V1.6 (item 030) — `get_atoms`: targeted body fetch by atom_id.
-//
-// Counterpart to `find_clusters` (which returns cluster shape + atom_ids
-// without bodies). The pair replaces the compound `get_recent_work_context`
-// tool: discovery is one cheap call, body fetch is a second targeted call,
-// and the consumer's judgment between them is the actual win.
-//
-// `atom_ids[]` is the load-bearing input — IDs come from
-// `find_clusters.clusters[].atom_ids[]` or `search_memories.matches[].id`.
-// Atom IDs are persisted (echo.db row IDs); cluster IDs are
-// deterministic-ephemeral hashes (system-architecture.md:140) and would
-// be the wrong primitive to base targeted-fetch on.
+// `get_atoms`: body fetch by atom id. Ids come from `find_clusters` or `search_memories`.
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
@@ -31,10 +20,7 @@ import { projectMatch, type ProjectedMatch } from '../wire-shape/match.js';
 
 const SCHEMA_VERSION = 1;
 
-// Hard cap on atom_ids per call. Mirrors search_memories' MAX_LIMIT (50)
-// and is the documented contract (spec §2). The cap is the SOFT bound;
-// the response budget is the HARD bound — even at 50, a request with
-// large projected metadata will deterministic-prefix-drop.
+// Maximum atom_ids per call. The response byte budget may still defer some of them.
 export const GET_ATOMS_MAX_IDS = 50;
 
 export const GET_ATOMS_DESCRIPTION =
@@ -56,23 +42,17 @@ export interface GetAtomsParams {
   cursor?: string;
 }
 
-/** Atom shape on the wire. Mirrors ProjectedMatch but keeps the spec's
- *  spec §2 field set explicitly. `truncations` is always present. */
 export interface GetAtomsAtom {
   id: string;
   source: string;
   timestamp: string;
-  /** Present unless caller's `fields[]` excluded. */
   content?: string;
-  /** Present unless caller's `fields[]` excluded. */
   metadata?: Record<string, unknown>;
-  /** Carries `source`, `content`, `fields_omitted`, and any per-key
-   *  `metadata.<key>` or `metadata.<key>:projected` entries even when
-   *  `metadata` itself is omitted from output. ALWAYS present. */
+  /** Always present. Carries `source`, `content`, `fields_omitted`, `metadata.<key>` and
+   *  `metadata.<key>:projected` entries even when `metadata` itself is omitted. */
   truncations: string[];
   /** Set only when one turn could not fit a page by itself and was clipped. */
   content_bytes_elided?: number;
-  /** Optional metadata-bytes elided count (sum across cap + projector). */
   metadata_bytes_elided?: number;
   /** Count of metadata keys omitted by the whole-metadata budget. */
   metadata_keys_omitted?: number;
@@ -109,9 +89,6 @@ function validateView(view: unknown): ViewMode {
   throw new Error('get_atoms: view must be one of "compact" or "rich"');
 }
 
-/** Project a CaptureEvent through the shared `projectMatch` (so caps +
- *  projector reshapes match search), then optionally narrow to the
- *  caller's `fields[]`. */
 function projectAtom(
   e: CaptureEvent,
   fields: Set<string> | undefined,
@@ -122,8 +99,6 @@ function projectAtom(
 
   const truncations: string[] = [...projected.truncations];
 
-  // V1.5.6's bytes_elided is on `content`; rename here to disambiguate
-  // from `metadata_bytes_elided` per spec §2's response shape.
   const atom: GetAtomsAtom = {
     id: projected.id,
     source: projected.source,
@@ -140,7 +115,6 @@ function projectAtom(
     atom.metadata_keys_omitted = projected.metadata_keys_omitted;
   }
 
-  // Populate content / metadata, then narrow by fields[] if present.
   const fullContent = projected.content;
   const fullMetadata = projected.metadata;
 
@@ -189,19 +163,9 @@ function applyCompactFields(atom: CompactAtom, fields: Set<string> | undefined):
   return out;
 }
 
-/** Build the iteration order for the prefix-drop loop, given the caller's
- *  `prefer` choice. The list returned here is the order atoms are processed
- *  AND the order of unreturned IDs when the budget runs out. Item 032 (`prefer="newest_first"`):
- *    - duplicate IDs in input are de-duplicated to first occurrence BEFORE
- *      sorting (NEW behavior — opt-in; preserves the existing duplicates-
- *      returned-as-repeated-entries contract under `as_requested`),
- *    - existing rows are sorted by `CaptureEvent.timestamp` DESCENDING
- *      (newest first; ties resolve to original input order via stable sort),
- *    - missing IDs (not in storage) are appended at the END preserving
- *      their relative request order so the prefix-drop loop drops them
- *      before any existing atom.
- *  Under `as_requested` (default), the iteration order is the input verbatim
- *  — duplicates pass through, missing IDs sit at their original position. */
+/** Order in which atoms are processed, which is also the order of unreturned ids.
+ *  `as_requested` is the input verbatim. `newest_first` dedupes, sorts existing rows by
+ *  timestamp descending (stable), and appends missing ids last. */
 function buildProcessOrder(
   atom_ids: readonly string[],
   fetchedById: Map<string, CaptureEvent>,
@@ -210,8 +174,6 @@ function buildProcessOrder(
   if (prefer === 'as_requested') {
     return [...atom_ids];
   }
-  // newest_first: dedupe → split existing vs missing → stable-sort existing
-  // by timestamp desc → append missing.
   const seen = new Set<string>();
   const unique: string[] = [];
   for (const id of atom_ids) {
@@ -225,9 +187,7 @@ function buildProcessOrder(
     if (fetchedById.has(id)) existing.push(id);
     else missing.push(id);
   }
-  // Stable timestamp-desc sort: decorate with original position, sort,
-  // then strip. Date.parse on ISO strings; non-parsable timestamps sort
-  // to the end (treated as -Infinity for "newest first" ordering).
+  // Unparsable timestamps sort last.
   const decorated = existing.map((id, idx) => {
     const ev = fetchedById.get(id)!;
     const t = Date.parse(ev.timestamp);
@@ -240,10 +200,8 @@ function buildProcessOrder(
   return [...decorated.map((d) => d.id), ...missing];
 }
 
-/** SQLite rejects an exact-fetch batch whose combined stored payload exceeds
- * its fixed query budget even when every individual atom is admissible.
- * Split only that expected aggregate-budget failure; concatenating the two
- * halves preserves the storage contract's requested order and duplicates. */
+/** Splits a batch when SQLite rejects its combined payload size. Concatenating the halves
+ * preserves requested order and duplicates. */
 async function getByIdsByteAdaptive(
   storage: Storage,
   ids: readonly string[],
@@ -274,8 +232,6 @@ export async function getAtoms(storage: Storage, params: GetAtomsParams): Promis
 
 export async function getAtomsPage(storage: Storage, params: GetAtomsParams): Promise<GetAtomsPage> {
   const { atom_ids, fields, prefer: preferIn } = params;
-  // Schema-side validation runs at registerTool boundary; defense-in-depth
-  // here for in-process callers (tests, future programmatic callers).
   if (atom_ids === undefined) {
     throw new Error('get_atoms: atom_ids is required');
   }
@@ -338,10 +294,7 @@ export async function getAtomsPage(storage: Storage, params: GetAtomsParams): Pr
 
   const atoms: GetAtomsAtom[] = [];
   const warnings: string[] = [];
-  // Page 1 reports every missing entry in the request exactly once, including
-  // missing values positioned after the first byte-budget boundary. Cursors
-  // resume only recoverable existing entries; otherwise the same terminal
-  // absence would be counted again on every page.
+  // Missing ids are terminal, so they are reported on the first page only.
   const missingIds = continuationCall
     ? []
     : processOrder.filter((id) => !fetchedById.has(id));
@@ -360,11 +313,8 @@ export async function getAtomsPage(storage: Storage, params: GetAtomsParams): Pr
     warnings,
   });
 
-  // Keep a deterministic PROCESS-ORDER prefix of existing atoms. A page is
-  // sized as the worst case if it stopped right there: every ID not yet
-  // returned is echoed (the service-v1 shape) and 512 bytes are reserved for
-  // the cursor and warnings. Both the MCP result and the service projection
-  // therefore stay under the ceiling.
+  // A page keeps a process-order prefix and is sized for its worst case: every unreturned
+  // id echoed, plus 512 bytes for the cursor and warnings.
   const PAGE_BYTES = RESULT_BYTE_CEILING - 512;
   const pageBytes = (stop: number): number => {
     const worstCase = unreturnedFrom(stop);
@@ -376,11 +326,8 @@ export async function getAtomsPage(storage: Storage, params: GetAtomsParams): Pr
     if (ev === undefined) continue;
     const first = atoms.length === 0;
     atoms.push(projectAtom(ev, fieldsSet, view, first ? 0 : undefined));
-    // The first atom of a page cannot be deferred, so its content gets the
-    // room the page has around everything else (measured with the content
-    // clipped away). A single requested turn gets all of that room, so it is
-    // clipped only when it cannot fit one result at all; in a multi-ID
-    // request the per-turn budget still applies.
+    // The first atom of a page cannot be deferred, so its content gets the room the page has
+    // left and is clipped only when it cannot fit at all.
     if (first) {
       const room = PAGE_BYTES - pageBytes(i + 1) + jsonByteLength(atoms[0]!.content ?? '');
       atoms[0] = projectAtom(

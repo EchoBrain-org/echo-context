@@ -280,25 +280,14 @@ describe('rankClusters', () => {
     expect(sorted[0]!.cluster_id).toBe('ctx_loop');
   });
 
-  // V1.6 (item 032) AC4 — strict-partition demotion. R2-2: a per-signal
-  // override (recent_activity=0) is insufficient because `hint` and
-  // `openLoop` sort AHEAD of `recent` in the existing 5-key chain; the
-  // demotion must be a NEW primary sort key that dominates the entire chain.
   it('demoteSingleSourceRecent=true: single-source-recent cluster sorts BELOW non-single-source-recent clusters even when its hint+openLoop+recent signals dominate (strict partition, R2-2)', () => {
-    // The single-source-recent cluster has the strongest signals
-    // (matches_artifact_hint=1, has_open_loop=1, recent=1, large size).
-    // The two non-single-source-recent clusters have weak signals
-    // (hint=0, openLoop=0, recent=0, smaller size). Under the existing
-    // 5-key chain alone, the noise cluster would rank FIRST. The primary
-    // partition must override and place BOTH non-single-source-recent
-    // clusters AHEAD of the single-source-recent one.
+    // The single-source-recent cluster has the strongest signals, so without
+    // the partition it would rank first.
     const NOW = new Date('2026-05-10T20:00:00.000Z');
     const NOW_MS = NOW.getTime();
-    const RECENT_TS = new Date(NOW_MS - 60_000).toISOString(); // 1 min ago — single-source-recent
-    const OLD_TS = '2026-05-10T15:00:00.000Z'; // 5h ago — old, multi-source
+    const RECENT_TS = new Date(NOW_MS - 60_000).toISOString();
+    const OLD_TS = '2026-05-10T15:00:00.000Z';
 
-    // Single-source-recent noise cluster (claude_code only, 20 atoms,
-    // recent timestamps). Carries the strongest rank signals.
     const noiseAtoms = Array.from({ length: 20 }, (_, i) =>
       makeAtom({
         id: `noise_${i}`,
@@ -328,8 +317,6 @@ describe('rankClusters', () => {
       time_range: { from: RECENT_TS, to: RECENT_TS },
     };
 
-    // Two multi-source-old clusters (prior work). Weak signals:
-    // no hint, no open-loop, no recent_activity, small size (5 each).
     const workA = makeAtom({
       id: 'work_a1',
       app: 'claude_code',
@@ -384,28 +371,20 @@ describe('rankClusters', () => {
       artifact_hint: { provider: 'local_fs', type: 'file', id: 'r::hot.ts' },
     };
 
-    // Baseline (no demotion): noise ranks FIRST because hint+openLoop+recent
-    // dominate the 5-key chain.
     const baseline = rankClusters([cWorkA, cWorkB, cNoise], map, q);
     expect(baseline[0]!.cluster_id).toBe('ctx_noise');
 
-    // With demotion: noise sorts STRICTLY BELOW both work clusters.
     const demoted = rankClusters([cWorkA, cWorkB, cNoise], map, q, {
       demoteSingleSourceRecent: true,
       nowMs: NOW_MS,
     });
     expect(demoted[demoted.length - 1]!.cluster_id).toBe('ctx_noise');
-    // Both work clusters are ahead of noise — the strict partition
-    // guarantee (not just "noise dropped one rank").
     const orderedIds = demoted.map((c) => c.cluster_id);
     expect(orderedIds.indexOf('ctx_work_a')).toBeLessThan(orderedIds.indexOf('ctx_noise'));
     expect(orderedIds.indexOf('ctx_work_b')).toBeLessThan(orderedIds.indexOf('ctx_noise'));
   });
 
   it('demoteSingleSourceRecent=true with ONLY single-source-recent clusters: existing 5-key chain decides tiebreaker (no synthetic empty)', () => {
-    // Degenerate input: every cluster is single-source-recent. The
-    // partition is uniform → existing 5-key chain orders within the
-    // partition. Larger cluster wins.
     const NOW = new Date('2026-05-10T20:00:00.000Z');
     const NOW_MS = NOW.getTime();
     const RECENT_TS = new Date(NOW_MS - 60_000).toISOString();
@@ -453,7 +432,6 @@ describe('rankClusters', () => {
       demoteSingleSourceRecent: true,
       nowMs: NOW_MS,
     });
-    // Both single-source-recent — partition uniform. Larger wins.
     expect(sorted.map((c) => c.cluster_id)).toEqual(['ctx_big', 'ctx_small']);
   });
 

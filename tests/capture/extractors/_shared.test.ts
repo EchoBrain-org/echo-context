@@ -658,13 +658,11 @@ describe("segmentParts", () => {
         MAX_SEGMENT_TEXT_CHARS,
         10,
       ]);
-      // Told apart at one end offset.
       expect(parts.map((part) => [part.turn_index, part.parts_after])).toEqual([
         [3, 2],
         [4, 1],
         [5, undefined],
       ]);
-      // What the segment says once stays with its last event.
       for (const part of parts.slice(0, -1)) {
         expect(part).toMatchObject({
           byte_offset: 99,
@@ -704,7 +702,6 @@ describe("segmentParts", () => {
       ),
     );
     expect(files).toHaveLength(MAX_FILES_PER_TURN);
-    // A path longer than any real one is not a file reference.
     expect(boundFiles(["/a", "/a", worst, "/b"])).toEqual(["/a", "/b"]);
     const metadataJson = JSON.stringify({
       tool_calls: Array.from({ length: MAX_TOOL_CALLS_PER_TURN }, () => call),

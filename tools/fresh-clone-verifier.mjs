@@ -402,8 +402,8 @@ export async function runFreshClone(argv, injected) {
   const suppliedDeps = injected ?? createProductionDeps();
   if (typeof suppliedDeps.now !== 'function') fail('deadline clock adapter is missing');
   const deps = { ...suppliedDeps, now: checkedMonotonicClock(suppliedDeps.now) };
-  // The aggregate clock is deliberately the first evaluated operational read;
-  // even argument parsing and clone-root derivation consume this one budget.
+  // The aggregate clock is the first operational read; argument parsing and
+  // clone-root derivation consume the same budget.
   const started = deps.now();
   const aggregateEnd = started + LIMITS.aggregate;
   const prefinalCutoff = aggregateEnd - LIMITS.reserve;
@@ -428,9 +428,8 @@ export async function runFreshClone(argv, injected) {
       fail('active-child settlement returned a nonterminal record');
     }
     // A cleanup deadline cannot authorize abandoning the child that cleanup is
-    // waiting on. The production settlement Promise resolves only with terminal
-    // proof, so retain this same Promise until that proof arrives, then report
-    // the original envelope/error outcome without authenticating the helper.
+    // waiting on. Keep awaiting this Promise until terminal proof arrives, then
+    // report the original outcome.
     let terminalValue;
     try {
       terminalValue = await completion;
@@ -453,9 +452,7 @@ export async function runFreshClone(argv, injected) {
     cleanup.state = 'not_started';
     cleanScalar(root, 'owned temporary root', { absolute: true });
   };
-  // Preserve the deadline on the ownership capability itself. This keeps the
-  // historic two-argument temporary-root adapter safe through thin injected
-  // proxies while the explicit third argument remains the production call.
+  // Preserve the deadline on the ownership capability itself.
   Object.defineProperty(recordOwnedRoot, FS_DEADLINE, { value: prefinalCutoff });
 
   const transitionCleanup = async () => {

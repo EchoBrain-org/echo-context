@@ -249,9 +249,8 @@ function rowToCaptureCheckpoint(
   return checkpoint;
 }
 
-/** CASE projections keep oversized or non-text legacy values inside SQLite;
- * only a NULL sentinel and the byte count enter JS, where the row is rejected
- * before JSON parsing or checkpoint materialization. */
+/** Oversized or non-text values stay inside SQLite; only a NULL sentinel and
+ * the byte count enter JS. */
 const CAPTURE_CHECKPOINT_COLUMNS = `
   CASE
     WHEN typeof(extractor) = 'text'
@@ -313,9 +312,7 @@ const QUALIFIED_EVENT_STORED_BYTES_SQL = `(
   COALESCE(length(e.embedding), 0)
 )`;
 
-/** CASE projections ensure an oversized legacy descriptor crosses the native
- * SQLite boundary only as NULL plus its byte length. The full text remains in
- * SQLite and is rejected before any source predicate or payload SELECT. */
+/** An oversized descriptor crosses into JS only as NULL plus its byte length. */
 const EVENT_DESCRIPTOR_COLUMNS_SQL = `
   CASE WHEN length(CAST(id AS BLOB)) <= ${STORAGE_DESCRIPTOR_ID_BYTES} THEN id ELSE NULL END AS id,
   length(CAST(id AS BLOB)) AS id_bytes,
@@ -355,9 +352,8 @@ export class SqliteStorage implements Storage {
       mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
     }
     this.db = new Database(dbPath);
-    // better-sqlite3 creates a new database with the process umask. Tighten
-    // only authority created by this constructor; pre-existing DBs are never
-    // chmodded as they may be caller-owned source material.
+    // Tighten permissions only on a database this constructor created; an
+    // existing database may be caller-owned.
     if (createsAuthority) restrictAuthorityFile(dbPath);
     try {
       // Run the schema-version guard before changing persistent journal mode;
@@ -368,13 +364,11 @@ export class SqliteStorage implements Storage {
       throw error;
     }
     this.db.pragma("journal_mode = WAL");
-    // NORMAL is safe under WAL and avoids per-append fsync — recommended by SQLite for app use.
+    // NORMAL is safe under WAL and avoids an fsync per append.
     this.db.pragma("synchronous = NORMAL");
     this.db.pragma("foreign_keys = ON");
-    // Project filtering runs only across bounded descriptor pages. Register the
-    // shared path predicate as a deterministic scalar so SQLite and the memory
-    // adapter normalize both stored repo_root values and requested roots with
-    // identical dot-segment and component-boundary semantics.
+    // Registered as a SQLite scalar so both adapters normalize stored repo_root
+    // values and requested roots identically.
     this.db.function(
       "echo_path_equals_or_descends_from",
       { deterministic: true },
@@ -386,8 +380,6 @@ export class SqliteStorage implements Storage {
           : 0,
     );
     if (createsAuthority) {
-      // SQLite normally derives these modes from the database, but assert the
-      // authority boundary explicitly for platforms where they currently exist.
       restrictAuthorityFile(`${dbPath}-wal`);
       restrictAuthorityFile(`${dbPath}-shm`);
     }
@@ -492,8 +484,7 @@ export class SqliteStorage implements Storage {
       embedding,
     };
     (dedupe ? this.dedupeInsertStmt : this.insertStmt).run(row);
-    // Deterministic identity is first-write-wins. Capture enrichment can
-    // legitimately differ across crash replay; never rewrite the durable atom.
+    // First write wins: never rewrite the durable atom on replay.
     return id;
   }
 
@@ -515,9 +506,7 @@ export class SqliteStorage implements Storage {
     }
   }
 
-  /** Fetch admitted event payloads in pages bounded by both rows and SQLite
-   * stored bytes. Descriptor sizing happens before this method, so no rejected
-   * content or metadata value crosses the native SQLite → JS boundary. */
+  /** Fetch admitted payloads in pages bounded by rows and stored bytes. */
   private fetchPayloadRows(
     descriptors: readonly EventDescriptor[],
     operation: StoragePayloadOperation,
@@ -661,18 +650,13 @@ export class SqliteStorage implements Storage {
     const clauses: string[] = [];
     const postDescriptorSqlPredicates: string[] = [];
     const params: Record<string, unknown> = {};
-    // Exact path-like sources use a persisted normalized key and composite
-    // index. Explicit app families use order-compatible partial indexes as a
-    // conservative candidate bound. Prefix semantics remain authoritative in
-    // JS; arbitrary prefixes retain the timestamp-ordered bounded scan.
+    // Indexes only bound the candidates; the JS source predicate decides the
+    // result.
     let jsSourcePredicate: ((source: string) => boolean) | undefined;
     if (filter?.source !== undefined) {
       const source = filter.source;
       const normalizedSource = normalizePathLikeSource(source);
       if (normalizedSource === null) {
-        // Non-path-like source: sourceEquals degrades to raw string
-        // equality for every stored row, which SQL's BINARY `=`
-        // implements exactly — keep the pure-SQL fast path.
         clauses.push("source = @source");
         params["source"] = source;
       } else {
@@ -702,9 +686,6 @@ export class SqliteStorage implements Storage {
       params["until"] = until;
     }
     if (filter?.before !== undefined) {
-      // SQLite ≥3.0 supports row-value comparison; this is the canonical way
-      // to express "rows strictly older than (ts, id)" in the composite-key
-      // ordering and matches the JS predicate in MemoryStorage exactly.
       clauses.push("(timestamp, id) < (@before_ts, @before_id)");
       params["before_ts"] = filter.before.timestamp;
       params["before_id"] = filter.before.id;
@@ -715,12 +696,8 @@ export class SqliteStorage implements Storage {
       params["after_id"] = filter.after.id;
     }
     if (filter?.metadata_match !== undefined) {
-      // Whitelist enforcement lives at the storage seam (NOT only the MCP
-      // tool) so even direct storage callers can't probe arbitrary JSON
-      // paths. Empty `{}` is a no-op (no clause added). Each entry binds
-      // its value through a named placeholder — no string interpolation
-      // of either keys (which are whitelisted, then literal-baked into
-      // the SQL text) or values.
+      // Keys are checked against the whitelist before being written into the SQL
+      // text; values are always bound.
       for (const key of Object.keys(filter.metadata_match)) {
         if (!METADATA_MATCH_KEY_WHITELIST.has(key)) {
           throw new Error(
@@ -730,13 +707,8 @@ export class SqliteStorage implements Storage {
           );
         }
       }
-      // Sorted key iteration: keeps the generated SQL text deterministic
-      // across call shapes that pass the same key set in different
-      // orders, so the prepared-statement cache below keys cleanly.
-      // Note: the cache is keyed on the FULL `sql` text, so each distinct
-      // metadata_match key combination produces its own cached prepared
-      // statement. That is fine in practice — the whitelist is deliberately
-      // finite, so the number of possible key combinations remains bounded.
+      // Sorted so the same key set always yields the same SQL text and statement
+      // cache entry.
       const matchKeys = Object.keys(filter.metadata_match).sort();
       matchKeys.forEach((key, i) => {
         const placeholder = `__metadata_match_${i}`;
@@ -786,9 +758,6 @@ export class SqliteStorage implements Storage {
       filter?.exclude_metadata_surface !== undefined &&
       filter.exclude_metadata_surface.length > 0
     ) {
-      // SQL parameter binding doesn't support IN-list expansion directly with
-      // better-sqlite3 named params, so the clause is built with positional
-      // placeholders and the list is encoded into params under indexed names.
       const placeholders: string[] = [];
       filter.exclude_metadata_surface.forEach((surface, i) => {
         const key = `__exclude_surface_${i}`;
@@ -840,11 +809,8 @@ export class SqliteStorage implements Storage {
         postDescriptorSqlPredicates.length === 0
           ? "1"
           : `CASE WHEN ${postDescriptorSqlPredicates.join(" AND ")} THEN 1 ELSE 0 END`;
-      // The MATERIALIZED bounded-descriptor CTE is an optimization fence: every
-      // non-indexable JSON predicate runs only after the timestamp/keyset page
-      // has selected at most 256 candidates. Oversized legacy descriptor text
-      // is projected as NULL; payload columns stay inside SQLite and only byte
-      // lengths / predicate booleans cross into JS before admission.
+      // Non-indexable JSON predicates run only after the keyset page has selected
+      // its bounded candidates. Payload columns stay inside SQLite until admission.
       const sql = `WITH candidate_rows AS MATERIALIZED (
                      SELECT rowid AS event_rowid,
                             ${EVENT_CANDIDATE_DESCRIPTOR_COLUMNS_SQL}
@@ -1049,19 +1015,6 @@ export class SqliteStorage implements Storage {
     };
   }
 
-  // 057a AC3 / 113 AC3 — durable append-order seam. SQLite's `rowid` is
-  // monotonic per insertion and durable across restart (the single-writer
-  // constraint at wiki/architecture/storage.md:119-127 guarantees rowid
-  // reflects ingest order). The events table has no rowid alias on `id`
-  // (UUID strings), so the implicit rowid is what we expose as
-  // `sequence_id`. The generic `iterateAtomsByAppendOrder` accepts an
-  // optional `sourcePrefixes` filter; the coord seam is the special case
-  // `sourcePrefixes: ['coord:']`.
-
-  // Build a `(source LIKE @p0 ESCAPE '\' OR ...)` clause for the given
-  // prefixes, appending its bind params. LIKE-special chars in a prefix are
-  // escaped, mirroring the source_prefix prefilter in query() (line ~143).
-  // Returns null when no prefix filter should be applied.
   private buildPrefixClause(
     prefixes: readonly string[] | undefined,
     params: Record<string, unknown>,

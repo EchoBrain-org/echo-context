@@ -1,8 +1,6 @@
-// The one property the segment design must satisfy. A turn is stored as a
-// sequence of segments, and where the file happened to go quiet decides
-// where the cuts fall. For every cut position of every transcript:
+// For every cut position of every transcript:
 //   (a) every turn keeps its logical_turn_id,
-//   (b) the text and the tool-call ids recovered through projectLogicalTurns
+//   (b) the text and tool-call ids recovered through projectLogicalTurns
 //       are the transcript's, nothing lost and nothing duplicated,
 //   (c) storage accepts every event,
 //   (d) a waiter chaining wait_for_new_turns between every two appends is
@@ -78,7 +76,6 @@ interface Transcript {
   turns: Turn[];
 }
 
-// Every record gets its own second, so no two records share a timestamp.
 function stamped(lines: Line[], from: string, step = 1_000): Line[] {
   const start = Date.parse(from);
   return lines.map((line, index) => ({
@@ -88,8 +85,6 @@ function stamped(lines: Line[], from: string, step = 1_000): Line[] {
 }
 
 const LONG = "z".repeat(3 * MAX_SEGMENT_TEXT_CHARS + 1_000);
-
-// ─── Claude Code ────────────────────────────────────────────────────────────
 
 /** Claude Code names a session's file for its id. */
 const S1 = "4f0f09bf-c672-4010-bfe2-323dd85312b9";
@@ -237,8 +232,6 @@ const claudeTranscripts: Record<string, Transcript> = {
     ],
   },
 };
-
-// ─── Codex ──────────────────────────────────────────────────────────────────
 
 const THREAD = "019de2b0-6551-7682-a51b-2affaa0a7bbf";
 const PARENT = "019f88f9-3aba-77f0-9683-18fae4a82acb";
@@ -442,8 +435,6 @@ const codexTranscripts: Record<string, Transcript> = {
     ],
   },
 };
-
-// ─── The property ───────────────────────────────────────────────────────────
 
 describe("the segment design", () => {
   let dir: string;

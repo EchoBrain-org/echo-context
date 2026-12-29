@@ -8,11 +8,6 @@ import {
 import type { Cluster } from '../../src/trace/types.js';
 import { makeAtom } from './fixtures/atoms.js';
 
-// V1.6 (item 032) — AC4 predicate unit tests.
-// Four fixture cases: empty, all-single-source-recent, all-single-source-
-// but-old, mixed. `noUsefulCluster` returns true only for empty + all-
-// single-source-recent.
-
 function buildAtomMap(atoms: NormalizedContextEvent[]): Map<string, NormalizedContextEvent> {
   return new Map(atoms.map((a) => [a.id, a]));
 }
@@ -37,9 +32,7 @@ function makeCluster(opts: {
 
 const NOW = new Date('2026-05-10T20:00:00.000Z');
 const NOW_MS = NOW.getTime();
-// 1 minute ago — well inside SINGLE_SOURCE_RECENT_THRESHOLD_MS (5 minutes)
 const RECENT_TS = new Date(NOW_MS - 60_000).toISOString();
-// 10 minutes ago — outside the 5min threshold
 const OLD_TS = new Date(NOW_MS - 10 * 60_000).toISOString();
 
 describe('isSingleSourceRecent', () => {
@@ -95,8 +88,8 @@ describe('isSingleSourceRecent', () => {
   });
 
   it('uses the LATEST atom in the cluster for the recency check (not oldest)', () => {
-    // Mixed atoms: one old + one recent in the SAME single-source cluster.
-    // The cluster is recent overall because its newest atom is fresh.
+    // One old and one recent atom in the same single-source cluster. The
+    // cluster is recent because its newest atom is fresh.
     const aOld = makeAtom({
       id: 'a_old',
       app: 'claude_code',
@@ -135,12 +128,10 @@ describe('isSingleSourceRecent', () => {
 });
 
 describe('noUsefulCluster', () => {
-  // (a) empty → vacuously true
   it('returns true for the empty cluster set (vacuous truth — preserves empty auto-expand)', () => {
     expect(noUsefulCluster([], new Map(), NOW_MS)).toBe(true);
   });
 
-  // (b) all clusters single-source-recent → true
   it('returns true when every cluster is single-source-recent', () => {
     const a1 = makeAtom({
       id: 'a1',
@@ -167,7 +158,6 @@ describe('noUsefulCluster', () => {
     expect(noUsefulCluster([c1, c2], buildAtomMap([a1, a2]), NOW_MS)).toBe(true);
   });
 
-  // (c) all single-source but ALL old → false (the predicate keys on recency)
   it('returns false when every cluster is single-source but all old (outside 5min)', () => {
     const a = makeAtom({
       id: 'a1',
@@ -183,7 +173,6 @@ describe('noUsefulCluster', () => {
     expect(noUsefulCluster([c], buildAtomMap([a]), NOW_MS)).toBe(false);
   });
 
-  // (d) mixed — at least one non-single-source-recent → false
   it('returns false when the set contains BOTH single-source-recent AND multi-source-recent clusters', () => {
     const aNoise = makeAtom({
       id: 'a_noise',

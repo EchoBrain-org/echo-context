@@ -12,12 +12,8 @@ function eventInput(overrides: Partial<Omit<CaptureEvent, 'id'>> = {}): Omit<Cap
   };
 }
 
-// Conformance suite: the SAME table of source / source_prefix cases runs
-// against BOTH storage adapters. MemoryStorage's normalization semantics
-// (src/storage/source-match.ts — backslash→slash, trailing-slash strip,
-// Windows case-folding, component-boundary prefix matching) ARE the
-// contract; SqliteStorage must produce identical results, not raw
-// `source = ?` / ASCII-case-insensitive `LIKE prefix%` results.
+// The same table of source / source_prefix cases runs against both storage
+// adapters. MemoryStorage's normalization semantics are the contract.
 const backends = [
   { name: 'MemoryStorage', create: (): Storage => new MemoryStorage() },
   { name: 'SqliteStorage', create: (): Storage => new SqliteStorage(':memory:') },
@@ -34,12 +30,6 @@ describe.each(backends)('source matching conformance — $name', ({ create }) =>
     if (store instanceof SqliteStorage) store.close();
   });
 
-  // 101-retro r2 codex MED refutation pin: `source` + `source_prefix`
-  // together is structurally impossible — every adapter throws before any
-  // predicate is built, so the "prefix branch overwrites the exact-source
-  // predicate" scenario cannot be reached. This case makes the contract
-  // visible in the conformance table (the guard sits above the diff hunks
-  // a packet-only reviewer sees).
   it('rejects source + source_prefix together (mutually exclusive by contract)', async () => {
     await store.append(eventInput({ source: 'fs:/a/b/c.jsonl' }));
     await expect(

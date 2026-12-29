@@ -62,14 +62,10 @@ function chooseRepresentative(
   })[0]!;
 }
 
-/** Collapse physical observations onto provider-stable logical turns.
- *
- * Raw event ids remain the only ids exposed: the representative is always one
- * stored observation, so callers can hydrate it through get_atoms. The trace
- * layer filters by canonical occurrence time before this projection, so an
- * inherited-only group that reaches here is retained: its original may simply
- * be absent from this ledger.
- */
+/** Collapse physical observations onto logical turns. The representative is
+ * always one stored observation, so its raw event id can be hydrated. An
+ * inherited-only group is retained: its original may be absent from this
+ * ledger. */
 export function projectLogicalTurns(
   observations: readonly NormalizedContextEvent[],
 ): LogicalTurnProjection {

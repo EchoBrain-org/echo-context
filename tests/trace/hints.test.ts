@@ -281,7 +281,7 @@ describe('enrichHints', () => {
         id: 'evt_q',
         app: 'claude_code',
         occurred_at: '2026-05-06T08:00:00.000Z',
-        artifacts: [], // no conversation artifact
+        artifacts: [],
         input: 'should I refactor it?',
         output: '',
         hints: ['ends_with_question'],
@@ -402,7 +402,7 @@ describe('enrichHints', () => {
         id: 'evt_todo',
         app: 'cursor',
         occurred_at: '2026-05-06T08:00:00.000Z',
-        artifacts: [CONV_S1], // conversation only, no file
+        artifacts: [CONV_S1],
         input: '',
         output: '// TODO: handle empty case',
         hints: ['contains_todo'],
@@ -429,7 +429,6 @@ describe('enrichHints', () => {
         output: '',
         hints: ['explicit_followup'],
       });
-      // even with an extremely strong "closure-like" later atom in same conv + same file
       const closure = makeAtom({
         id: 'evt_closure',
         app: 'claude_code',

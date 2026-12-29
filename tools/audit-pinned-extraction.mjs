@@ -1,17 +1,8 @@
 #!/usr/bin/env node
-// audit-pinned-extraction.mjs — AC6/AC7 operator audit (item 135).
-//
-// Independently recomputes the 217-path source closure from the pinned
-// Project_echo commit (the 20 sealed roots) and cross-checks it against
-// provenance/source-evidence.v1.json and provenance/parity-matrix.v1.json:
-//   - the recomputed inventory equals 217 paths with SHA-256
-//     8b0280660ea5eb64851a5ce0d1a9d56b707d6e29ce00d113ec6656b055d72d37;
-//   - every inventory path appears exactly once in source-evidence and in
-//     parity-matrix, with a matching pinned blob OID;
-//   - the partition ported+rewritten+excluded == the full inventory.
-//
-//   node tools/audit-pinned-extraction.mjs --source-git-dir <project_echo>/.git \
-//        --source-sha <oid> --target <target-root>
+// Recomputes the source closure from the pinned Project_echo commit and
+// cross-checks it against provenance/source-evidence.v1.json and
+// provenance/parity-matrix.v1.json.
+// Usage: node tools/audit-pinned-extraction.mjs --source-git-dir <project_echo>/.git --source-sha <oid> --target <target-root>
 
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -50,7 +41,6 @@ function replayCommandFor(row) {
   return `Apply this row's replay_patch (unified diff) to the pinned source blob ${row.source_blob_oid} — the result reproduces target_content_sha256. Enforced by: node tools/check-parity.mjs --source-git-dir <project_echo>/.git --source-sha ${SRC_SHA} --target .`;
 }
 
-// Recompute the closure: full recursive tree, filter to root-or-descendant, byte-sort.
 if (SRC_SHA !== PINNED_SOURCE_COMMIT) fail(`source SHA ${SRC_SHA} != pinned ${PINNED_SOURCE_COMMIT}`);
 const raw = git(['ls-tree', '-r', '-z', SRC_SHA]);
 const rows = [];
@@ -83,7 +73,6 @@ const srcCount = invPaths.filter((p) => p.startsWith('src/')).length;
 const testCount = invPaths.filter((p) => p.startsWith('tests/')).length;
 if (srcCount !== 110 || testCount !== 107) fail(`split ${srcCount}/${testCount} != 110/107`);
 
-// Cross-check against provenance.
 const evidence = JSON.parse(readFileSync(EVIDENCE_PATH, 'utf8'));
 const parity = JSON.parse(readFileSync(PARITY_PATH, 'utf8'));
 const targetOnlyPolicy = JSON.parse(readFileSync(TARGET_POLICY_PATH, 'utf8'));

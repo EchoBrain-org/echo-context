@@ -93,7 +93,6 @@ describe('get_atoms', () => {
       expect(solo.atoms.map((a) => a.id)).toEqual([id]);
       const atom = solo.atoms[0]!;
       if (atom.truncations.includes('content')) {
-        // Clipped only because it cannot fit: the result is full, not half empty.
         expect(atom.content_bytes_elided).toBeGreaterThan(0);
         expect(size).toBeGreaterThan(RESULT_BYTE_CEILING - 1_024);
       } else {
@@ -121,7 +120,6 @@ describe('get_atoms', () => {
         seen.push(atom.id);
         if (atom.content !== (atom.id === ids[1] ? body : atom.content)) {
           expect(atom.truncations).toContain('content');
-          // The per-turn budget is used, not half of it.
           expect(Buffer.byteLength(JSON.stringify(atom.content), 'utf8')).toBeGreaterThan(63_000);
         }
       }
@@ -315,9 +313,6 @@ describe('get_atoms', () => {
           content: PAGE_FILLING_BODY,
           metadata: {
             session_id: `s${i}`,
-            // 30 mostly-equal tool-calls projects to 30-string trajectory
-            // ~600 bytes; several atoms accumulate before
-            // crossing the ceiling.
             tool_calls: Array.from({ length: 30 }, () => ({
               name: 'Bash',
               args: 'x'.repeat(2_000),
@@ -334,11 +329,8 @@ describe('get_atoms', () => {
     expect(r.atoms.length).toBeGreaterThan(0);
     expect(r.atoms.length).toBeLessThan(50);
     expect(r.atoms_deferred).toBe(50 - r.atoms.length);
-    // Unreturned IDs are the contiguous tail of the requested order — NOT
-    // a hole in the middle.
     const expectedTail = ids.slice(r.atoms.length);
     expect(droppedIds).toEqual(expectedTail);
-    // Envelope respects the ceiling.
     expect(JSON.stringify(r).length).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
   });
 
@@ -548,11 +540,8 @@ describe('get_atoms', () => {
 
   it('many individually-small metadata keys are bounded before one atom can exceed the ceiling', async () => {
     const store = new MemoryStorage();
-    // Reproduce the former hole: many values individually fit the per-key
-    // cap but collectively exceeded the result budget.
     const huge: Record<string, unknown> = {};
-    // 40 metadata keys, each with a ~960B structured value just under the
-    // per-key cap. The whole-metadata cap must now keep the atom usable.
+    // 40 metadata keys, each just under the per-key cap.
     for (let i = 0; i < 40; i++) {
       huge[`key_${i.toString().padStart(2, '0')}`] = { payload: 'a'.repeat(950) };
     }
@@ -567,13 +556,9 @@ describe('get_atoms', () => {
   });
 
   it('REGRESSION (post-build review): final envelope respects the ceiling even with many missing IDs after a near-ceiling accepted prefix', async () => {
-    // Cursor + Codex flagged: previously the size check used a tentative
-    // envelope without the missing-ID echo the final envelope carries. With ~36-char
-    // UUIDs + JSON quoting/commas, a near-ceiling accepted prefix plus
-    // many missing IDs could push the final envelope over the ceiling.
     const store = new MemoryStorage();
-    // Build 10 atoms whose projected bodies sit just under the ceiling
-    // collectively. Then request them interleaved with 40 missing UUIDs.
+    // 10 atoms whose projected bodies sit just under the ceiling together,
+    // requested with 40 missing UUIDs.
     const realIds: string[] = [];
     for (let i = 0; i < 10; i++) {
       const id = await store.append(
@@ -591,8 +576,6 @@ describe('get_atoms', () => {
       );
       realIds.push(id);
     }
-    // 40 missing UUIDs (each 36 chars) interleaved at the END so they all
-    // get echoed in the final response.
     const missingIds = Array.from(
       { length: 40 },
       (_, i) => `00000000-0000-0000-0000-${i.toString().padStart(12, '0')}`,
@@ -601,8 +584,6 @@ describe('get_atoms', () => {
 
     const r = await getAtoms(store, { atom_ids: requested });
 
-    // Final envelope MUST respect the ceiling — this is the load-bearing
-    // assertion that was previously not actually enforced.
     expect(JSON.stringify(r).length).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
   });
 
@@ -623,16 +604,13 @@ describe('get_atoms', () => {
     expect(
       Buffer.byteLength(JSON.stringify({ atoms: r.atoms, ids: page.unreturned_ids }), 'utf8'),
     ).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
-    // The real atom is still returned once the caller drops the bogus IDs.
     const retry = await getAtoms(store, { atom_ids: [realId] });
     expect(retry.atoms.map((atom) => atom.id)).toEqual([realId]);
   });
 
-  // V1.6 (item 032) AC4 — prefer='newest_first' resume-friendly ordering.
   describe("prefer='newest_first' (item 032)", () => {
     it('sorts returned atoms by timestamp DESCENDING (newest first)', async () => {
       const store = new MemoryStorage();
-      // Insert in ascending order; request in same order; expect descending.
       const ids: string[] = [];
       for (let i = 0; i < 5; i++) {
         ids.push(await store.append(evShape(i)));
@@ -651,9 +629,6 @@ describe('get_atoms', () => {
       const id1 = await store.append(evShape(1));
       const id2 = await store.append(evShape(2));
       const fake = '00000000-0000-0000-0000-000000000000';
-      // Request: [fake, id1, id2]. Under newest_first: existing sorted desc
-      // = [id2, id1]; missing appended = [fake]. atoms[] = [id2, id1].
-      // No drop fires (envelope small), so fake still lands in dropped_ids.
       const r = await getAtoms(store, {
         atom_ids: [fake, id1, id2],
         prefer: 'newest_first',
@@ -666,13 +641,10 @@ describe('get_atoms', () => {
       const store = new MemoryStorage();
       const id1 = await store.append(evShape(1));
       const id2 = await store.append(evShape(2));
-      // Pass id1 three times + id2 once.
       const r = await getAtoms(store, {
         atom_ids: [id1, id1, id2, id1],
         prefer: 'newest_first',
       });
-      // Dedup → unique = [id1, id2]; desc → [id2, id1].
-      // Each unique ID appears at most once in atoms[].
       expect(r.atoms.map((a) => a.id)).toEqual([id2, id1]);
       expect(r.atoms.length).toBe(2);
     });
@@ -680,27 +652,14 @@ describe('get_atoms', () => {
     it("prefer='as_requested' (default) preserves the existing duplicate-returns-duplicates contract (R2-3 asymmetry)", async () => {
       const store = new MemoryStorage();
       const id1 = await store.append(evShape(1));
-      // Without prefer (default 'as_requested'), the existing storage
-      // contract is preserved — duplicates pass through unchanged.
       const r = await getAtoms(store, { atom_ids: [id1, id1, id1] });
-      // Note: storage.getByIds may return one row per unique ID; under
-      // 'as_requested', the iteration order matches input verbatim, so
-      // the same atom may appear multiple times if storage emits dupes.
-      // Either way, we MUST NOT silently dedupe under the default path —
-      // and the input-order contract is preserved.
       expect(r.atoms.length).toBeGreaterThanOrEqual(1);
-      // The order matches request order (atoms[] is built by walking
-      // input atom_ids verbatim under 'as_requested').
       for (const a of r.atoms) expect(a.id).toBe(id1);
     });
 
     it('AC4 demotion-of-drops: budget overflow drops the OLDEST atoms (and missing IDs) first, NOT the newest', async () => {
-      // Fixture: 8 atoms with mixed timestamps + 2 missing IDs. The budget
-      // can fit ~4 atoms by projected size. Under 'newest_first':
-      //   - the 4 newest atoms survive (dropped: 4 oldest + 2 missing)
-      // Under 'as_requested':
-      //   - the 4 atoms at the END of input order get dropped
-      // Diff the two output orderings.
+      // 8 atoms with mixed timestamps plus 2 missing IDs; the budget fits about
+      // 4 atoms.
       const store = new MemoryStorage();
       const heavyMeta = {
         session_id: 's',
@@ -712,7 +671,6 @@ describe('get_atoms', () => {
       };
       const ids: string[] = [];
       for (let i = 0; i < 8; i++) {
-        // Timestamps span 10:00 .. 10:07 — insert order = ascending.
         const ts = `2026-05-09T10:${i.toString().padStart(2, '0')}:00.000Z`;
         const id = await store.append({
           source: `fs:/tmp/sess-${i}.jsonl`,
@@ -724,27 +682,17 @@ describe('get_atoms', () => {
       }
       const missing1 = '00000000-0000-0000-0000-000000000001';
       const missing2 = '00000000-0000-0000-0000-000000000002';
-      // Input: ids in ascending order + missing IDs at the end.
       const input = [...ids, missing1, missing2];
 
-      // newest_first: 4 newest survive, oldest + missing drop.
       const { result: rNewest, unreturned_ids: droppedIds } = await getAtomsPage(store, {
         atom_ids: input,
         prefer: 'newest_first',
       });
-      // The four atoms that survived must all have timestamp ≥ the four
-      // that got dropped — that's the load-bearing resume-call guarantee.
       const survivedIds = rNewest.atoms.map((a) => a.id);
-      // Sanity: missing IDs are in dropped (they never had a chance to
-      // survive — newest_first appends them last in the iteration order).
       expect(droppedIds).toContain(missing1);
       expect(droppedIds).toContain(missing2);
-      // The atoms that survived are a contiguous suffix of `ids` (by
-      // insertion order = timestamp ASC). I.e. survived are the latest N.
       for (const sid of survivedIds) {
         const sIdx = ids.indexOf(sid);
-        // Every surviving id is later in `ids` than every dropped *real*
-        // id (dropped reals = droppedIds minus the two missing).
         const droppedReals = droppedIds.filter((d) => d !== missing1 && d !== missing2);
         for (const dropped of droppedReals) {
           const dIdx = ids.indexOf(dropped);
@@ -752,22 +700,15 @@ describe('get_atoms', () => {
         }
       }
 
-      // as_requested (baseline): the LAST N in request order drop. Since
-      // ids[] is appended in ascending timestamp order + missing at the
-      // end, the dropped tail = some real-ids tail + missing IDs.
       const { result: rAsReq, unreturned_ids: asReqDropped } = await getAtomsPage(store, {
         atom_ids: input,
       });
-      // The accepted prefix is contiguous from input[0]. Equivalently:
-      // for every atom in rAsReq.atoms, its index in input is strictly
-      // less than the smallest index of any dropped ID in input.
       const acceptedIdxs = rAsReq.atoms.map((a) => input.indexOf(a.id));
       const droppedIdxs = asReqDropped.map((d) => input.indexOf(d));
       const maxAccepted = Math.max(...acceptedIdxs);
       const minDropped = Math.min(...droppedIdxs);
       expect(maxAccepted).toBeLessThan(minDropped);
 
-      // Diff the two output orderings — the contracts differ.
       expect(survivedIds).not.toEqual(rAsReq.atoms.map((a) => a.id));
     });
 

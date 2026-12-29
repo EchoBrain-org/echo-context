@@ -1,23 +1,10 @@
 #!/usr/bin/env node
-// check-parity.mjs — AC6 parity verifier (item 135).
-//
-// Verifies provenance/source-evidence.v1.json and provenance/parity-matrix.v1.json
-// against (a) the pinned Project_echo source objects and (b) the accepted target:
-//   - source-evidence: every row's blob_oid + content_sha256 matches the pinned object;
-//   - ported: target bytes == source blob byte-for-byte;
-//   - rewritten: the row's `replay_patch` is a DETERMINISTIC unified diff that, applied
-//     to the pinned source blob, reproduces the exact target bytes (target_content_sha256).
-//     A whole-blob substitution FAILS (the rewrite must retain a substantial share of the
-//     source; an authored full replacement is rejected). This is AC6's exact-replay /
-//     anti-whole-blob guarantee, enforced fail-closed — not a hash+field-presence check.
-//   - duplicated (AC5): an authored minimal generic duplicate (e.g. the item-133-owned
-//     granola-signals subset). It is NOT a byte-diff of the source, so it carries a
-//     `duplication_rationale` and is verified to (a) exist, (b) differ from the source blob,
-//     and (c) not be a byte-copy — never a silent double-claim. No replay is executed.
-//   - excluded: absent from the target, with a recorded rationale.
-//
-//   node tools/check-parity.mjs --source-git-dir <project_echo>/.git \
-//        --source-sha <oid> --target <target-root>
+// Verifies provenance/source-evidence.v1.json and
+// provenance/parity-matrix.v1.json against the pinned Project_echo source
+// objects and the target tree. A rewritten row's `replay_patch` must
+// reproduce the exact target bytes when applied to the pinned source blob;
+// a whole-blob substitution fails.
+// Usage: node tools/check-parity.mjs --source-git-dir <project_echo>/.git --source-sha <oid> --target <target-root>
 
 import { execFileSync } from 'node:child_process';
 import { readFileSync, existsSync } from 'node:fs';
@@ -30,11 +17,8 @@ const PINNED_SOURCE_COMMIT = '2971310441b69735cbe759293abd8c4d044bf347';
 const EXPECTED_INVENTORY_SHA256 = '8b0280660ea5eb64851a5ce0d1a9d56b707d6e29ce00d113ec6656b055d72d37';
 const EXPECTED_PATH_COUNT = 217;
 const READY_CONTENT_SHA = 'aa9fa9d89c30b2ba2823d6b3eecdc32e389120bb9f3bc46538b9335a301c8392';
-// SHA-256 of the ready-reviewed, UTF-8 byte-sorted stream
-//   path + NUL + disposition + LF
-// for all 217 rows. This makes the reviewed product/loop exclusion map the
-// cannot-exclude policy: changing a protected row to `excluded` (or changing
-// any other disposition), even while self-consistently editing counts, fails.
+// SHA-256 of the UTF-8 byte-sorted stream `path + NUL + disposition + LF`
+// over all rows. Changing any row's disposition fails the check.
 const EXPECTED_DISPOSITION_POLICY_SHA256 = '7f905d1e3b64828e7b10e794af2c93a64daf12f92b53b11439b6bf18ac2d7069';
 const DISPOSITIONS = ['ported', 'rewritten', 'duplicated', 'excluded'];
 export const WHOLE_BLOB_MIN_SHARED_LINE_FRACTION = 0.3;
@@ -43,30 +27,27 @@ export function sha256(buf) {
   return createHash('sha256').update(buf).digest('hex');
 }
 
-// The Git blob object id of a byte buffer: sha1("blob <len>\0" + bytes). AC6
-// requires each rewritten (and, for uniform completeness, duplicated) row to
-// bind the TARGET blob OID; this recomputes it from the target file bytes.
+// The Git blob object id of a byte buffer: sha1("blob <len>\0" + bytes).
 export function gitBlobOid(buf) {
   const header = Buffer.from(`blob ${buf.length}\0`, 'utf8');
   return createHash('sha1').update(Buffer.concat([header, buf])).digest('hex');
 }
 
-// Minimal unified-diff applier (git `--no-index` output). Applies the hunks to
-// `sourceText` and returns the transformed text; throws on any context mismatch,
-// making the replay deterministic and fail-closed.
+// Minimal unified-diff applier (git `--no-index` output). Throws on any
+// context mismatch.
 export function applyUnifiedDiff(sourceText, patchText) {
   const srcLines = sourceText.split('\n');
   const out = [];
-  let srcIdx = 0; // 0-based cursor into srcLines
+  let srcIdx = 0;
   const lines = patchText.split('\n');
   let i = 0;
-  while (i < lines.length && !lines[i].startsWith('@@')) i++; // skip file headers
+  while (i < lines.length && !lines[i].startsWith('@@')) i++;
   while (i < lines.length) {
     const h = lines[i];
     if (!h.startsWith('@@')) { i++; continue; }
     const m = h.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
     if (!m) throw new Error(`bad hunk header: ${h}`);
-    const srcStart = parseInt(m[1], 10) - 1; // 0-based
+    const srcStart = parseInt(m[1], 10) - 1;
     while (srcIdx < srcStart) out.push(srcLines[srcIdx++]);
     i++;
     while (i < lines.length && !lines[i].startsWith('@@')) {
@@ -94,22 +75,16 @@ export function applyUnifiedDiff(sourceText, patchText) {
   return out.join('\n');
 }
 
-// Anti-whole-blob: ordered, multiplicity-bounded retention of substantive
-// lines. Blank/whitespace-only lines carry no evidence. Longest-common-
-// subsequence matching means one source occurrence can justify at most one
-// target occurrence and line order must be preserved, so repeating a common
-// line (or injecting blank lines) cannot inflate the score as it could with a
-// Set-membership metric. The max(source,target) denominator also rejects a
-// tiny harvested subset and insertion-heavy authored replacements.
+// Fraction of substantive lines retained in order: longest common
+// subsequence over non-blank lines, divided by max(source, target), so
+// repeated or blank lines cannot inflate the score.
 export function sharedLineFraction(sourceText, targetText) {
   const src = sourceText.split('\n').filter((line) => line.trim().length > 0);
   const tgt = targetText.split('\n').filter((line) => line.trim().length > 0);
   const denominator = Math.max(src.length, tgt.length);
   if (denominator === 0) return 0;
 
-  // O(source*target) time, O(target) memory. The sealed rewritten files are
-  // small enough for this deterministic exact algorithm (the largest is a
-  // test module of roughly 1.6k lines).
+  // O(source*target) time, O(target) memory.
   let previous = new Uint32Array(tgt.length + 1);
   for (const sourceLine of src) {
     const current = new Uint32Array(tgt.length + 1);
@@ -208,7 +183,6 @@ function verifyEvidenceEnvelope(evidence) {
 export function verifyRewrittenRow(sourceBytes, targetBytes, row) {
   if (!row.replay_patch || typeof row.replay_patch !== 'string') throw new Error(`rewritten row lacks replay_patch: ${row.path}`);
   if (!row.replay_command) throw new Error(`rewritten row lacks replay_command: ${row.path}`);
-  // AC6 (F6): the row must bind the full target Git blob OID; recompute + verify.
   if (!row.target_blob_oid || !/^[0-9a-f]{40}$/.test(row.target_blob_oid)) throw new Error(`rewritten row lacks a full target_blob_oid: ${row.path}`);
   const computedOid = gitBlobOid(targetBytes);
   if (computedOid !== row.target_blob_oid) throw new Error(`target_blob_oid mismatch for ${row.path}: row ${row.target_blob_oid} != git ${computedOid}`);
@@ -232,7 +206,6 @@ export function verifyDuplicatedRow(sourceBytes, targetBytes, row) {
   if (!row.duplication_rationale) throw new Error(`duplicated row lacks duplication_rationale: ${row.path}`);
   if (targetBytes.equals(sourceBytes)) throw new Error(`duplicated row is a byte-copy of the source (silent double-claim): ${row.path}`);
   if (!row.target_content_sha256 || sha256(targetBytes) !== row.target_content_sha256) throw new Error(`duplicated row target hash mismatch: ${row.path}`);
-  // Bind the full target Git blob OID (uniform with rewritten rows).
   if (!row.target_blob_oid || !/^[0-9a-f]{40}$/.test(row.target_blob_oid)) throw new Error(`duplicated row lacks a full target_blob_oid: ${row.path}`);
   if (gitBlobOid(targetBytes) !== row.target_blob_oid) throw new Error(`target_blob_oid mismatch for ${row.path}`);
 }

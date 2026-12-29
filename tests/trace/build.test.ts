@@ -6,8 +6,7 @@ import { roleOf } from '../../src/trace/role.js';
 import type { Query } from '../../src/trace/types.js';
 import { makeAtom, type AtomSpec } from './fixtures/atoms.js';
 
-// An ArtifactKey is `${provider}:${type}:${id}` where id may itself contain
-// colons. Mirror the parser used in src/trace/cluster.ts.
+// The id may itself contain colons.
 function typeFromArtifactKey(key: string): string {
   const first = key.indexOf(':');
   if (first < 0) return '';
@@ -55,8 +54,6 @@ describe('buildRecentWorkContext', () => {
       clusters_returned: 0,
       clusters_total: 0,
       truncated: false,
-      // Item 029: window-wide source_breakdown is always present, empty when
-      // there are no atoms in window.
       source_breakdown: {},
     });
     expect(r.warnings).toEqual([]);
@@ -293,7 +290,6 @@ describe('buildRecentWorkContext', () => {
     expect(r.truncation.truncated).toBe(true);
     expect(r.truncation.atoms_returned).toBe(5);
     expect(r.truncation.atoms_total_in_window).toBe(10);
-    // Single-cluster truncation does not drop a whole cluster — no warning.
     expect(
       r.warnings.some((w) => w.includes('limit dropped') && w.includes('cluster')),
     ).toBe(false);
@@ -453,7 +449,6 @@ describe('buildRecentWorkContext', () => {
 
   it('end-to-end: 3 separate work threads produce 3 clusters with rank 1..3', () => {
     const { events, normalize } = asCapture([
-      // Thread 1: shared types.ts
       {
         id: 't1_a',
         app: 'claude_code',
@@ -472,7 +467,6 @@ describe('buildRecentWorkContext', () => {
         ],
         verb: 'edit',
       },
-      // Thread 2: shared sqlite.ts (older)
       {
         id: 't2_a',
         app: 'cursor',
@@ -491,7 +485,6 @@ describe('buildRecentWorkContext', () => {
         ],
         verb: 'edit',
       },
-      // Thread 3: lone atom (singleton)
       {
         id: 't3_a',
         app: 'git',
@@ -550,10 +543,8 @@ describe('buildRecentWorkContext', () => {
       QUERY,
       normalize,
     );
-    // Good events still cluster.
     expect(r.clusters.length).toBeGreaterThan(0);
     expect(r.truncation.atoms_total_in_window).toBe(2);
-    // Warnings dedupe by message: shared boom (2×) collapses; distinct boom is its own entry.
     expect(r.warnings).toHaveLength(2);
     expect(r.warnings.some((w) => w.includes('shared boom') && w.includes('2×'))).toBe(
       true,
@@ -567,7 +558,6 @@ describe('buildRecentWorkContext', () => {
     const specs: AtomSpec[] = [];
     const baseTs = Date.parse('2026-05-06T05:00:00.000Z');
     for (let i = 0; i < 500; i++) {
-      // Distribute across 5 shared files; each file gets ~100 atoms within window
       const fileId = `r::file_${i % 5}.ts`;
       specs.push({
         id: `evt_${i}`,
@@ -590,10 +580,8 @@ describe('buildRecentWorkContext', () => {
 
   describe('V1.5 trace edge-filter (item 019)', () => {
     it('every retained edge has at least one work-role or unknown-role artifact', () => {
-      // Mixed cluster: same repo + same conversation; some pairs additionally
-      // share a specific file. After filter, only pairs with the file edge
-      // should survive — and every retained edge should carry a non-scope,
-      // non-session artifact.
+      // Same repo and same conversation; some pairs also share a file. Only pairs
+      // with the file edge survive the filter.
       const baseTs = Date.parse('2026-05-06T08:00:00.000Z');
       const specs: AtomSpec[] = [];
       for (let i = 0; i < 6; i++) {
@@ -623,7 +611,6 @@ describe('buildRecentWorkContext', () => {
         });
         expect(hasSignal).toBe(true);
       }
-      // The 3 file-sharing atoms use a two-edge spanning tree.
       expect(cluster.edges).toHaveLength(2);
     });
 
@@ -702,7 +689,6 @@ describe('buildRecentWorkContext', () => {
 
     it('at least one resolved hint and one unresolved hint coexist in the same cluster on a fixture mixing closed and open loops', () => {
       const { events, normalize } = asCapture([
-        // Closed loop: question + later non-question reply, same conversation.
         {
           id: 'evt_q_closed',
           app: 'claude_code',
@@ -726,7 +712,6 @@ describe('buildRecentWorkContext', () => {
           input: 'yes go ahead',
           output: 'will do.',
         },
-        // Open loop: explicit_followup, never resolves per R1.FU.
         {
           id: 'evt_open_fu',
           app: 'claude_code',
@@ -752,9 +737,6 @@ describe('buildRecentWorkContext', () => {
 
   describe('V1.5 cross-gap (item 021)', () => {
     it('atoms returned to the trace builder are re-sorted ascending after DESC fetch (cluster determinism preserved)', () => {
-      // Storage now defaults to DESC; the trace layer must re-sort ASC so
-      // cluster_id (a hash of sorted atom ids) and edge construction stay
-      // deterministic regardless of upstream order.
       const specs: AtomSpec[] = [
         {
           id: 'evt_b',
@@ -775,15 +757,11 @@ describe('buildRecentWorkContext', () => {
           artifacts: [{ provider: 'local_fs', type: 'file', id: 'r::a.ts' }],
         },
       ];
-      // Build twice with different feed orders; cluster_id must match because
-      // the trace layer sorts internally.
       const desc = asCapture([...specs].sort((a, b) => (a.occurred_at < b.occurred_at ? 1 : -1)));
       const asc = asCapture([...specs].sort((a, b) => (a.occurred_at < b.occurred_at ? -1 : 1)));
       const rDesc = buildRecentWorkContext(desc.events, QUERY, desc.normalize);
       const rAsc = buildRecentWorkContext(asc.events, QUERY, asc.normalize);
       expect(rDesc.clusters[0]!.cluster_id).toBe(rAsc.clusters[0]!.cluster_id);
-      // Atoms list is implementation-detail-ordered, but the cluster id (which
-      // sorts internally) and the time_range bounds must be stable.
       expect(rDesc.clusters[0]!.time_range).toEqual(rAsc.clusters[0]!.time_range);
     });
 
@@ -798,9 +776,6 @@ describe('buildRecentWorkContext', () => {
     });
 
     it('cluster spans the full (since, until) window when window_hours = span (atoms 5h apart in same project DO cluster together)', () => {
-      // Without raising window_hours above 4, two atoms 5h apart sharing only
-      // a file artifact would never form an edge. With window_hours = 24,
-      // they should cluster.
       const specs: AtomSpec[] = [
         {
           id: 'morning',

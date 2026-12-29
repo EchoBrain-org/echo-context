@@ -1,9 +1,3 @@
-// Item 038 / AC5: tests for the shared fs-watcher exclusion helper, plus a
-// CI grep-scan that fails if any future retrieval tool or internal module
-// re-hardcodes the literal pattern. Closes the Bug B 2026-05-08 regression
-// loop structurally — re-shipping `exclude_metadata_surface: ['fs']` inline
-// somewhere new is now caught by this test, not by post-merge dogfooding.
-
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,22 +18,18 @@ describe('fs-exclusion helper', () => {
 
   it('withFsExclusion preserves existing fields without aliasing the readonly tuple', () => {
     const f = withFsExclusion({});
-    f.exclude_metadata_surface.push('other'); // must not mutate the shared constant
+    f.exclude_metadata_surface.push('other');
     expect([...EXCLUDE_FS_SURFACE]).toEqual(['fs']);
   });
 });
 
-// CI grep-scan integration test. Scans every TypeScript file under src/mcp
-// (excluding the helper itself) for any inline literal of the form
-// `exclude_metadata_surface : [...` — single or double quoted, with or
-// without whitespace, single- or multi-element. If a hit is found, the test
-// fails with a pointer to the offending file + line so the author migrates
-// to `withFsExclusion(...)` instead of re-hardcoding.
+// Scans every TypeScript file under src/mcp except the helper for an inline
+// `exclude_metadata_surface: [...` literal.
 describe('AC5 — exclude_metadata_surface single source of truth', () => {
   it('no inline `exclude_metadata_surface: [...]` literal survives outside the helper file', () => {
     const HERE = dirname(fileURLToPath(import.meta.url));
     const MCP_ROOT = join(HERE, '..', '..', '..', 'src', 'mcp');
-    const HELPER_REL = join('util', 'fs-exclusion.ts'); // path-suffix to exclude
+    const HELPER_REL = join('util', 'fs-exclusion.ts');
     const PATTERN = /\bexclude_metadata_surface\s*:\s*\[/;
     const offenders: { path: string; line: number; text: string }[] = [];
 

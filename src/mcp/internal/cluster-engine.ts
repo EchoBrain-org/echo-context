@@ -1,10 +1,4 @@
-// Item 038 / AC3: canonical home for the cluster-discovery engine.
-//
-// The engine is not an MCP tool. Its consumers are `find_clusters`
-// (`src/mcp/tools/find-clusters.ts`) and the service API's `/v1/clusters`.
-//
-// `repo_path` is normalized once at engine entry and converted to the shared
-// canonical project key used by all retrieval tools.
+// Cluster-discovery engine behind `find_clusters` and the service API's `/v1/clusters`.
 
 import { normalizeEvent } from '../../context-adapters/normalization.js';
 import { logicalTurnKey } from '../../normalize/logical-turns.js';
@@ -32,10 +26,6 @@ import {
 } from '../util/repo-path.js';
 import { WIRE_SHAPE_CAPS } from '../wire-shape/caps.js';
 
-// Cost-safer defaults (item 025): every retrieval today blew the consumer's
-// 25k-char tool-result budget on first try (dogfooding 2026-05-08 entries
-// 13:27 PDT and 14:43 PDT) even with explicit `format='minimal'`, `limit=50`.
-// limit=20 produces ~22k envelopes on realistic 200-atom multi-file fixtures.
 export const DEFAULT_LIMIT = 20;
 export const MAX_LIMIT = 500;
 export const DEFAULT_WINDOW_HOURS = 4;
@@ -46,13 +36,8 @@ export const CLUSTER_STORAGE_PAGE_ROWS = 500;
 export const CLUSTER_MAX_RAW_OBSERVATIONS = 4_000;
 export const CLUSTER_MAX_RAW_STORED_BYTES = 32 * 1024 * 1024;
 
-// V1.5.7 polish (2026-05-09): no-args resume auto-expand. The 4h default
-// is right for "what just happened" but wrong for "where did I leave off
-// after a quiet stretch."
 export const NO_ARGS_AUTO_EXPAND_WINDOW_HOURS = 24;
 
-// V1.5.6: re-export from the shared wire-shape caps table so all three
-// retrieval tools see one source of truth.
 export const MINIMAL_CONTENT_CAP = WIRE_SHAPE_CAPS.minimal_action;
 
 export interface RecentWorkContextParams {
@@ -62,10 +47,7 @@ export interface RecentWorkContextParams {
   limit?: number;
   window_hours?: number;
   format?: ResponseFormat;
-  /** Item 037 / AC4: absolute project root path. When set, scopes the
-   *  candidate set by canonical metadata.project_key, with bounded legacy
-   *  fallback through canonical_root/repo_root. Cross-source; no source_app
-   *  gating. */
+  /** Absolute project root; scopes candidates across sources by canonical project key. */
   repo_path?: string;
 }
 
@@ -113,12 +95,8 @@ interface CandidateWindow {
 
 const LOCAL_WORKSPACE_PROJECT_PREFIX = 'local:workspace:';
 
-/** A repo-scoped storage query deliberately admits pre-project-identity rows
- * through their legacy repo_root. Normalize only those admitted legacy rows
- * onto the query's authoritative local-workspace identity before adapters run.
- * This keeps nested historical working directories in one project partition
- * while preserving the actually observed root for provenance. Rows carrying
- * either explicit identity field remain authoritative and are never changed. */
+/** Rows admitted through legacy repo_root are normalized onto the query's project
+ * identity. Rows carrying an explicit identity field are never changed. */
 function normalizeLegacyProjectObservation(
   event: CaptureEvent,
   projectKey: string | undefined,
@@ -180,12 +158,7 @@ function inspectLogicalCandidate(
   try {
     atom = normalizeEvent(event);
   } catch {
-    // Preserve malformed observations selected by the indexed physical-time
-    // lane so buildRecentWorkContext can emit its existing bounded, deduped
-    // normalization warning. They deliberately receive no logical key and
-    // therefore cannot satisfy the early-stop target. A delayed physical
-    // observation at/after `until` is not retained merely because it failed to
-    // reveal a trustworthy occurrence time.
+    // Malformed observations get no logical key, so they cannot satisfy the early-stop target.
     return {
       inWindow: timestampFallsWithinCandidateWindow(event.timestamp, window),
     };
@@ -195,9 +168,8 @@ function inspectLogicalCandidate(
   if (!timestampFallsWithinCandidateWindow(atom.time.occurred_at, window)) {
     return { inWindow: false };
   }
-  // Inherited rows remain available as representatives but cannot satisfy the
-  // early-stop target before an older stored original is fetched. Rows with
-  // no trustworthy identity remain distinct physical candidates.
+  // Inherited rows cannot satisfy the early-stop target. Rows with no identity stay
+  // distinct candidates.
   const logicalKey = logicalTurnKey(atom);
   if (logicalKey !== undefined) {
     return atom.conversation?.observation_kind === 'inherited'
@@ -223,10 +195,8 @@ interface AdaptiveQueryPage {
   rowLimit: number;
 }
 
-/** SQLite admits payload bytes only after its bounded descriptor pass. A row
- * request can therefore be count-safe but byte-unsafe. Retry the same keyset
- * boundary with a smaller row limit until one byte-safe page is available;
- * the caller advances only after that successful page, so no row is skipped. */
+/** Retries the same keyset boundary with a smaller row limit until a page fits the byte
+ * budget. The caller advances only after a successful page, so no row is skipped. */
 async function queryClusterPage(
   storage: Storage,
   filter: QueryFilter,
@@ -266,10 +236,8 @@ async function hydrateClusterIdBatch(
   }
 }
 
-/** Hydrate sparse-scan matches in input-budgeted increments. Adaptive binary
- * splitting handles variable row sizes, and consuming each successful batch
- * immediately prevents the combined hydrated set from exceeding the cluster
- * engine's retained-byte ceiling in memory. */
+/** Hydrates matches in byte-budgeted batches so the hydrated set stays under the
+ * retained-byte ceiling. */
 async function hydrateClusterMatches(
   storage: Storage,
   ids: readonly string[],
@@ -305,15 +273,9 @@ interface ClusterLaneScan {
   order: 'asc' | 'desc';
 }
 
-/** Retrieve cluster input through two bounded physical-time lanes. The first
- * lane is the indexed, authoritative `[since, until)` observation window. It
- * always runs first, so an unbounded tail of newer observations cannot evict
- * historical on-time results. Once that lane is exhausted, a smaller
- * ascending lane scans observations captured at or after `until` and retains
- * only those whose normalized occurrence time belongs to the requested
- * window. Both lanes consume sparse-storage resume cursors and share the same
- * retained row/byte ceilings; irrelevant delayed rows consume only the
- * delayed scan-window budget, never the retained-input budget. */
+/** Reads cluster input through two bounded lanes: first the indexed `[since, until)`
+ * observation window, then observations captured at or after `until` whose occurrence
+ * time falls in the window. Both lanes share the retained row/byte ceilings. */
 async function queryClusterEvents(
   storage: Storage,
   filter: QueryFilter,
@@ -343,11 +305,7 @@ async function queryClusterEvents(
       );
       const inspection = inspectLogicalCandidate(event, candidateWindow);
       seen.add(event.id);
-      // Physical timestamp filters select observations; clustering selects
-      // logical work. An inherited observation captured inside the indexed
-      // lane can describe work that occurred outside the requested window.
-      // Reject it before either retained-input ceiling is charged so an
-      // irrelevant large-copy burst cannot evict valid in-window work.
+      // Out-of-window rows are rejected before the retained-input ceilings are charged.
       if (!inspection.inWindow) continue;
       if (events.length >= CLUSTER_MAX_RAW_OBSERVATIONS) {
         return 'raw_observations';
@@ -475,9 +433,7 @@ function compareCaptureEventsNewestFirst(left: CaptureEvent, right: CaptureEvent
   return 0;
 }
 
-// Thread continuity is independent of retrieval lookback. Auto-expanding a
-// candidate window must not silently turn a four-hour work gap into a 24-hour
-// merge gap.
+// Thread continuity is independent of retrieval lookback.
 export function inferWindowHours(
   _sinceMs: number,
   _untilMs: number,
@@ -487,9 +443,6 @@ export function inferWindowHours(
   return DEFAULT_WINDOW_HOURS;
 }
 
-// Single-pass query + trace build. Extracted so the no-args auto-expand
-// path can call it twice (4h, then 24h) without duplicating the storage
-// query / cap-warning logic.
 async function runRecentWorkContextPass(
   storage: Storage,
   since: string,
@@ -502,14 +455,11 @@ async function runRecentWorkContextPass(
   mode: ClusterMode,
 ): Promise<RecentWorkContextResponse> {
   const storageCap = limit * STORAGE_OVERFETCH;
-  // Historical raw-fs exclusion uses one shared retrieval helper.
   const storagePage = await queryClusterEvents(
     storage,
     withFsExclusion({
       since,
       until,
-      // Item 037 / AC4: cross-source canonical project scoping. Storage uses
-      // explicit project_key first, then bounded legacy canonical/root fields.
       ...(repoPath !== null
         ? {
             project_key: repoPath.project_key,
@@ -537,10 +487,6 @@ async function runRecentWorkContextPass(
 
   const response = buildRecentWorkContext(events, query, normalizeEvent, mode);
 
-  // Storage-cap silent-truncation guard. When the storage query returned
-  // exactly `limit * STORAGE_OVERFETCH` rows, additional in-window atoms may
-  // have been silently dropped at the storage layer; surface a single warning
-  // so the consumer can narrow the window.
   if (storagePage.logicalCandidateCount >= storageCap) {
     response.truncation.truncated = true;
     response.warnings.push(
@@ -585,17 +531,7 @@ async function runRecentWorkContextPass(
   return response;
 }
 
-/**
- * Core cluster-discovery engine. Returns clusters of related events from the
- * captured atom stream, joined by shared artifacts within a recent time window.
- * Honours the no-args 4h→24h auto-expand (with single-source-recent demotion),
- * historical raw-fs exclusion, repo_path forwarding (item 037), and minimal-mode
- * content trimming.
- *
- * Strategy-internal: NOT exposed as an MCP tool. The two consumers are
- * `find_clusters` (bodyless discovery, the V1.6 split) and the deprecated
- * `recent_work_context` wrapper (kept until the 2026-05-17 follow-up).
- */
+/** Returns clusters of related events joined by shared artifacts within a recent time window. */
 export async function getRecentWorkContext(
   storage: Storage,
   params: RecentWorkContextParams,
@@ -608,11 +544,8 @@ export async function getRecentWorkContext(
   const windowMs = DEFAULT_WINDOW_HOURS * 60 * 60 * 1000;
   const until = params.until ?? now.toISOString();
   const since = params.since ?? new Date(Date.parse(until) - windowMs).toISOString();
-  // Default flipped to 'minimal' (item 025): full content envelopes routinely
-  // exceed the consumer's 25k-char tool-result budget on first call.
   const format: ResponseFormat = params.format ?? 'minimal';
 
-  // Item 037 / AC4: validate + normalise repo_path before either pass.
   let repoPath: ResolvedRepoPath | null = null;
   if (params.repo_path !== undefined) {
     assertAbsoluteRepoPath('get_recent_work_context', params.repo_path);
@@ -635,8 +568,6 @@ export async function getRecentWorkContext(
     mode,
   );
 
-  // V1.5.7 polish (2026-05-09) + item 032 (2026-05-10): no-args auto-expand
-  // with generalized trigger predicate (empty or single-source-recent).
   const isNoArgsShape = params.since === undefined && params.until === undefined;
   if (isNoArgsShape && NO_ARGS_AUTO_EXPAND_WINDOW_HOURS > DEFAULT_WINDOW_HOURS) {
     const nowMs = now.getTime();
@@ -667,8 +598,6 @@ export async function getRecentWorkContext(
         mode,
       );
 
-      // Apply the rank demotion ONLY when the single-source-recent trigger
-      // fired. Strict-partition rank rule from item 032.
       if (mode === 'ranked' && trigger === 'single-source-recent') {
         const atomsById24h = atomsByIdFor(response);
         const queryEcho: Query = {

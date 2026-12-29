@@ -6,31 +6,12 @@ import type { Cluster, Query, RankSignals } from './types.js';
 const RECENT_HOURS = 1;
 const CODE_SESSION_ARTIFACT_TYPES = new Set(['repo', 'file', 'commit']);
 
-// `has_open_loop` is retained in the internal signal shape for compatibility,
-// but now means an unresolved loop. Resolved hints are evidence, not urgency.
-
-// V1.6 (item 032) — options for the no-args auto-expand demotion path.
-// When `demoteSingleSourceRecent` is true, a new PRIMARY sort key is added
-// BEFORE the existing 5-key chain (hint > recent > openLoop > size >
-// negMedianAge): single-source-recent clusters sort STRICTLY BELOW all
-// non-single-source-recent clusters. This is a strict partition, not a
-// per-signal nudge — an earlier R1 draft tried to neutralize the `recent`
-// signal alone, but `rank.ts`'s 5-key chain still places `hint` ahead of
-// `recent`, so a noise cluster carrying `matches_artifact_hint=1` could
-// still outrank prior multi-source work. The strict partition is the
-// structural guarantee the demo bar requires
-// (clusters[0] = prior multi-source work whenever prior work exists in
-// 24h). See AC1 + R2-2 in the item 032 spec.
-//
-// Default `demoteSingleSourceRecent=false` preserves all existing rank
-// semantics for non-auto-expand callers (direct rankClusters consumers,
-// caller-specified since/until, the empty-trigger auto-expand path).
+// When `demoteSingleSourceRecent` is true, single-source-recent clusters
+// sort strictly below all others, ahead of every other sort key.
 export interface RankOptions {
   demoteSingleSourceRecent?: boolean;
-  /** Required when demoteSingleSourceRecent=true. The reference instant
-   *  for the single-source-recent threshold. Pass the caller's `now` so
-   *  the predicate stays consistent with the auto-expand trigger that
-   *  set demote=true upstream. */
+  /** Reference instant for the single-source-recent threshold. Required when
+   * demoteSingleSourceRecent is true. */
   nowMs?: number;
 }
 
@@ -110,11 +91,8 @@ export function signalsFor(
 }
 
 interface SortKey {
-  /** V1.6 (item 032) — primary partition. 1 when cluster is single-source-
-   *  recent AND demoteSingleSourceRecent is true; 0 otherwise. Sorted
-   *  ASCENDING so non-single-source-recent clusters (key=0) come first.
-   *  When demoteSingleSourceRecent is false, every cluster's key is 0 and
-   *  this partition is a no-op — the existing 5-key chain decides order. */
+  /** 1 when the cluster is demoted as single-source-recent, else 0. Sorted
+   * ascending. */
   singleSourceRecent: number;
   hint: number;
   openLoop: number;
@@ -151,10 +129,7 @@ export function rankClusters(
           ? ((ages[mid - 1] as number) + (ages[mid] as number)) / 2
           : (ages[mid] as number);
     }
-    // Primary partition only fires when the caller opts in AND nowMs is
-    // supplied. Without nowMs the predicate cannot evaluate recency, so
-    // we skip demotion (defensive: callers that pass demote=true without
-    // nowMs degenerate to no-op rather than throwing).
+    // Without nowMs recency cannot be evaluated, so demotion is skipped.
     const partition =
       demote && nowMs !== undefined && isSingleSourceRecent(c, atomsById, nowMs) ? 1 : 0;
     return {
@@ -169,8 +144,6 @@ export function rankClusters(
   });
 
   decorated.sort((a, b) => {
-    // V1.6 (item 032) — primary partition: single-source-recent clusters
-    // sort STRICTLY BELOW non-single-source-recent. Ascending: 0 first.
     if (a.singleSourceRecent !== b.singleSourceRecent)
       return a.singleSourceRecent - b.singleSourceRecent;
     if (a.hint !== b.hint) return b.hint - a.hint;

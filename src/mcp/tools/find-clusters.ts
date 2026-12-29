@@ -1,29 +1,5 @@
-// V1.6 (item 030) — `find_clusters`: cheap, cross-source discovery primitive.
-//
-// Counterpart to `get_atoms` (which materialises bodies for ids you already
-// have). The pair replaces the compound `get_recent_work_context` tool, whose
-// >90% of envelope/truncation friction in V1.5 traced back to the all-in-one
-// shape: discovery and body fetch shared one tool, so cap tuning could only
-// trade off one against the other.
-//
-// Re-uses the trace cluster builder via `getRecentWorkContext` so the
-// no-args 4h→24h auto-expand + storage-cap warning
-// machinery is shared. Differences from `get_recent_work_context`'s
-// `format='skeleton'` wire shape:
-//
-//   - atom_ids[] stays complete for the trace builder's bounded membership
-//     when the response budget permits. If it does not, explicit
-//     atom_ids_truncated/atom_ids_total signals accompany a head+tail slice;
-//     response shaping shrinks membership before dropping a sibling header.
-//     Work windows above the trace builder's MAX_LIMIT are already a bounded
-//     partial view and surface result_caps.truncated.
-//   - `result_caps` (renamed from `truncation`) describes RESPONSE-LEVEL
-//     budget application. `truncations: string[]` (per-FIELD clipping
-//     inside an atom) lives on `get_atoms` results, not here. Different
-//     concepts; different names. Spec §1 footnote.
-//   - No atoms map — find_clusters is body-less discovery.
-//   - Per-cluster `atom_ids_truncated`/`atom_ids_total` flags fire if a
-//     single cluster's atom_ids alone would overflow the response budget.
+// `find_clusters`: body-less cross-source discovery. Returns cluster headers and atom ids;
+// bodies come from `get_atoms`.
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
@@ -48,14 +24,7 @@ import { strictInputSchema } from '../util/strict-input.js';
 const SCHEMA_VERSION = 1;
 const SKELETON_CLUSTER_OPEN_LOOP_HINTS_CAP = 30;
 
-// Per-cluster atom_ids[] is the load-bearing input to `get_atoms`. If a
-// single cluster's atom_ids[] is large enough to dominate the response
-// budget on its own (atom UUIDs are ~36 chars, so 200 IDs ≈ 7-8KB), we
-// set `atom_ids_truncated: true` AND `atom_ids_total: number` so the
-// consumer can either narrow the window OR explicitly accept partial
-// coverage. Pre-computed cap: leave headroom for envelope + other
-// clusters by capping at half the response ceiling. In practice almost
-// no clusters trip this; it's a safety net, not a routine path.
+// Upper bound on atom_ids[] returned per cluster.
 export const PER_CLUSTER_ATOM_IDS_HARD_CAP = 200;
 
 export const FIND_CLUSTERS_DESCRIPTION =
@@ -71,12 +40,9 @@ export interface FindClustersParams {
   until?: string;
   window_hours?: number;
   view?: ViewMode;
-  /** Item 037 / AC4: absolute project root path. Pass-through to the
-   *  underlying cluster query; scopes the candidate set cross-source by
-   *  canonical project identity. Echoed in `query.repo_path`. */
+  /** Absolute project root; scopes candidates across sources by canonical project identity. */
   repo_path?: string;
-  /** Scope 6: opt-in agent-routing projection. Absence preserves the legacy
-   * ranked-cluster response byte-for-byte. */
+  /** Opt-in grouped projection. */
   group_by?: DiscoveryGroupBy;
   /** Group headers per page. Grouped initial calls only. */
   page_size?: number;
@@ -90,23 +56,16 @@ export interface FindClustersCluster {
   cluster_id: string;
   rank: number;
   rank_reason: string[];
-  /** FULL atom_ids[] — load-bearing input to `get_atoms`. Capped only by
-   *  the per-cluster hard cap (very rarely fires). When the cap fires,
-   *  `atom_ids_truncated: true` + `atom_ids_total: N` are set. */
+  /** Complete unless the per-cluster cap fired; then a head+tail slice, with
+   *  `atom_ids_truncated` and `atom_ids_total` set. */
   atom_ids: string[];
-  /** Set ONLY when this cluster's atom_ids[] was clipped by the
-   *  per-cluster hard cap. */
   atom_ids_truncated?: true;
-  /** Set ONLY when atom_ids_truncated is true. The original count. */
   atom_ids_total?: number;
   source_breakdown: Record<string, number>;
   time_range: { from: string; to: string };
   label?: string;
-  /** Body-less open-loop hints. Capped at SKELETON_CLUSTER_OPEN_LOOP_HINTS_CAP
-   *  (head+tail). Useful for "is anything still open in this cluster?" without
-   *  paying for hint text bodies. */
+  /** Body-less open-loop hints, capped head+tail. */
   open_loop_hints: { atom_id: string; resolved: boolean }[];
-  /** Set when open_loop_hints[] was clipped by its cap. */
   open_loop_hints_omitted?: number;
 }
 
@@ -117,35 +76,26 @@ export interface FindClustersResult {
     since: string;
     until: string;
     window_hours: number;
-    /** Constant kept so schema_version 1 response validators still pass. */
     format: 'skeleton';
-    /** Item 037 / AC4: echoes the normalized canonical-project filter.
-     * `null` when not passed. */
+    /** Normalized echo of the input; null when not passed. */
     repo_path: string | null;
-    /** Present only in the opt-in grouped response. */
     group_by?: DiscoveryGroupBy;
-    /** Present only in the opt-in grouped response. */
     page_size?: number;
-    /** Present only in the opt-in grouped response. */
     representative_limit?: number;
   };
   clusters: FindClustersCluster[];
-  /** Present only in grouped mode; legacy mode omits it. */
   mode?: 'groups' | 'members';
-  /** Present only in grouped mode; never overloaded into clusters[]. */
   groups?: DiscoveryGroup[];
-  /** Present only when a membership cursor is being consumed. */
   membership_page?: {
     group_id: string;
     atom_ids: string[];
     atoms_returned: number;
     atoms_total: number;
   };
-  /** Group-page or member-page continuation. Present only in grouped mode. */
+  /** Group-page or member-page continuation. */
   next_cursor?: string | null;
-  /** RESPONSE-LEVEL budget application — distinct from per-FIELD clipping
-   *  inside an atom (which lives in `truncations: string[]` on `get_atoms`
-   *  results). Two different concepts; two different names. */
+  /** Response-level budget application. Per-field clipping is reported in `truncations`
+   *  on `get_atoms` results. */
   result_caps: {
     clusters_returned: number;
     clusters_total: number;
@@ -154,7 +104,6 @@ export interface FindClustersResult {
     /** Source counts across the scanned window before rank/response caps. */
     source_breakdown: Record<string, number>;
     truncated: boolean;
-    /** Grouped-mode coverage fields. Omitted from the legacy response. */
     groups_returned?: number;
     groups_total?: number;
     unique_turns_total?: number;
@@ -184,10 +133,7 @@ function projectCluster(
   c: Cluster,
   atomIdCap: number = PER_CLUSTER_ATOM_IDS_HARD_CAP,
 ): FindClustersCluster {
-  // Per-cluster atom_ids hard cap. Keep head+tail so the consumer still
-  // sees both ends of the cluster (relevant when the consumer paginates
-  // get_atoms over the slice). Atom IDs are ~36 chars — even at the cap
-  // this is ~7-8KB per cluster, well under the response ceiling.
+  // Over the cap, keep head+tail so both ends of the cluster stay visible.
   let atomIds: string[];
   let atomIdsTruncated: true | undefined;
   let atomIdsTotal: number | undefined;
@@ -201,9 +147,7 @@ function projectCluster(
     atomIdsTotal = c.atom_ids.length;
   }
   const visibleAtomIds = new Set(atomIds);
-  // Hints are only actionable when their originating atom and any resolver
-  // evidence are present in the directly hydratable ID slice. Treat all other
-  // hints as omitted instead of returning dangling references.
+  // Hints whose atom or resolver evidence is outside the returned id slice count as omitted.
   const visibleHints = c.open_loop_hints.filter(
     (hint) =>
       visibleAtomIds.has(hint.atom_id) &&
@@ -253,12 +197,8 @@ export async function findClusters(
       'find_clusters: page_size and representative_limit require group_by',
     );
   }
-  // Re-use getRecentWorkContext for: no-args 4h→24h auto-expand,
-  // storage-cap warning, exclude_metadata_surface=['fs'].
-  // Pass MAX_LIMIT to maximize the trace builder's bounded membership. A work
-  // window above this limit remains explicitly partial through
-  // result_caps.truncated; the trace builder rebuilds every returned cluster
-  // summary from the membership it actually retained.
+  // MAX_LIMIT maximizes the trace builder's bounded membership. A larger work window stays
+  // partial and is reported through result_caps.truncated.
   const view = validateView(params.view);
   const rwc = await getRecentWorkContext(
     storage,
@@ -266,10 +206,6 @@ export async function findClusters(
       ...(params.since !== undefined ? { since: params.since } : {}),
       ...(params.until !== undefined ? { until: params.until } : {}),
       ...(params.window_hours !== undefined ? { window_hours: params.window_hours } : {}),
-      // Item 037 / AC4: pass-through. recent_work_context's
-      // `getRecentWorkContext` validates + normalises; we just forward the
-      // raw value. The normalised form rides through rwc.query.repo_path
-      // and is re-surfaced in find_clusters' own envelope below.
       ...(params.repo_path !== undefined ? { repo_path: params.repo_path } : {}),
       limit: MAX_LIMIT,
       format: 'skeleton',
@@ -286,11 +222,7 @@ export async function findClusters(
   let activeAtomIdCap = PER_CLUSTER_ATOM_IDS_HARD_CAP;
   let projectedClusters = projectClusters(activeAtomIdCap);
 
-  // Apply the response-level envelope ceiling. Trim trailing clusters
-  // (lowest-rank first; rwc.clusters is rank-ordered) until the
-  // serialized envelope fits under the ceiling. Reserve headroom for the
-  // cap-fired warning so adding it post-trim doesn't push the envelope
-  // back over the ceiling.
+  // Trim lowest-ranked clusters until the envelope fits, reserving room for the cap warning.
   const CAP_WARNING_RESERVE_BYTES = 1_024;
   const sizeBudget = RESULT_BYTE_CEILING - CAP_WARNING_RESERVE_BYTES;
   let clusters = projectedClusters;
@@ -306,9 +238,6 @@ export async function findClusters(
         until: rwc.query.until,
         window_hours: rwc.query.window_hours,
         format: 'skeleton',
-        // Item 037 / AC4: surface the same normalised path the underlying
-        // storage filter saw, so callers see what scoped their result set
-        // (and can detect a trailing-slash normalisation).
         repo_path: rwc.query.repo_path,
       },
       clusters: cs,
@@ -318,11 +247,7 @@ export async function findClusters(
         atoms_returned: cs.reduce((s, c) => s + c.atom_ids.length, 0),
         atoms_total_in_window: rwc.truncation.atoms_total_in_window,
         source_breakdown: rwc.truncation.source_breakdown ?? {},
-        // truncated reflects ANY truncation: upstream (rwc cluster cap),
-        // per-cluster (atom_ids hard cap), or response-level (this trim).
-        // Previously only mirrored upstream — consumers relying on this
-        // signal couldn't tell when atom_ids[] was clipped per-cluster or
-        // when trailing clusters were dropped to fit the envelope.
+        // Any truncation: upstream cluster cap, per-cluster id cap, or the response trim.
         truncated:
           rwc.truncation.truncated || perClusterCapFired || idBudgetFired || responseCapFired,
       },
@@ -333,9 +258,7 @@ export async function findClusters(
   const fits = (candidate: FindClustersCluster[], warnings: string[] = []): boolean =>
     jsonByteLength(buildResult(candidate, warnings)) <= sizeBudget;
 
-  // Preserve every cluster header before dropping a sibling. Full ID lists
-  // remain intact when they fit; only an over-budget response steps down to
-  // directly hydratable slices and then progressively smaller evidence slices.
+  // Shrink id lists step by step before dropping any cluster header.
   for (const cap of [50, 25, 12, 6, 3, 1]) {
     if (fits(clusters)) break;
     activeAtomIdCap = cap;
@@ -436,9 +359,7 @@ export function registerFindClusters(server: McpServer, storage: Storage): void 
     'find_clusters',
     {
       description: FIND_CLUSTERS_DESCRIPTION,
-      // B2: response-field names used as input keys were the audited trap —
-      // unknown keys are rejected, and the two known offenders get guidance
-      // pointing at the real continuation parameter.
+      // Unknown input keys are rejected.
       inputSchema: strictInputSchema('find_clusters', {
         since: isoStringWithOffset.optional(),
         until: isoStringWithOffset.optional(),
@@ -506,8 +427,6 @@ export function registerFindClusters(server: McpServer, storage: Storage): void 
           structuredContent: result as unknown as Record<string, unknown>,
         };
       } catch (err) {
-        // Item 037 / AC4: repo_path validation errors thrown from the
-        // underlying `getRecentWorkContext` surface via `isError`.
         if (
           err instanceof Error &&
           (err instanceof DiscoveryCursorError ||

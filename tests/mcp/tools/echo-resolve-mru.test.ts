@@ -1,16 +1,3 @@
-// Item 038 / AC1 tests — `echo_resolve_mru` primitive.
-//
-// Coverage matrix (≥ 15 unit tests per AC1 contract #7):
-//   - 8 matrix cases: each source_app (4) × {with, without} repo_path
-//   - Historical Cursor atoms remain resolvable from stored metadata
-//   - Mixed-entry-type input — source-app names AND literal paths together
-//   - Validation: empty array; absolute-path check
-//   - End-to-end composition: echo_resolve_mru → search_memories(source, ...filter)
-//     recovers only atoms from the named repo (Codex R2 HIGH #2 closure)
-//   - Git two-path OR (post-AC1 fixture + legacy fixture both recoverable)
-//   - Git two-path OR null (no eligible git atoms for the named repo)
-//   - Registered-handler integration (tools/list advertises echo_resolve_mru)
-
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -262,7 +249,6 @@ describe('echoResolveMru — matrix: each source_app, with/without repo_path', (
     });
     expect(r.sources['git']).not.toBeNull();
     const desc = r.sources['git']!;
-    // Either path A (metadata.repo_root) won — filter carries repo_path through.
     expect(desc.source).toBe(`git:${REPO_A}`);
     expect(desc.filter.repo_path).toBe(REPO_A);
   });
@@ -273,7 +259,6 @@ describe('echoResolveMru — git two-path OR (R3 Codex #2 port from 037 AC6 Note
     const store = new MemoryStorage();
     // Legacy: source encodes the repo, no metadata.repo_root.
     await store.append(ev(`git:${REPO_A}`, ts(20), 'legacy commit'));
-    // Post-AC1 atom in REPO_B (Should NOT be picked).
     await store.append(ev(`git:${REPO_B}`, ts(0), 'wrong repo', { repo_root: REPO_B }));
     const r = await echoResolveMru(store, {
       sources: ['git'],
@@ -282,8 +267,6 @@ describe('echoResolveMru — git two-path OR (R3 Codex #2 port from 037 AC6 Note
     expect(r.sources['git']).not.toBeNull();
     const desc = r.sources['git']!;
     expect(desc.source).toBe(`git:${REPO_A}`);
-    // Path B won. The downstream project predicate preserves this source-only
-    // legacy row while remaining fail-closed for modern identity.
     expect(desc.filter).toEqual({ repo_path: REPO_A });
     const search = await searchMemories(store, {
       source: desc.source,
@@ -410,10 +393,8 @@ describe('echoResolveMru — mixed input types + validation', () => {
     const r = await echoResolveMru(store, {
       sources: [literalPath, 'codex'],
     });
-    // Literal path resolves to itself (exact match).
     expect(r.sources[literalPath]).not.toBeNull();
     expect(r.sources[literalPath]!.source).toBe(literalPath);
-    // App-name resolves to the newest codex source.
     expect(r.sources['codex']).not.toBeNull();
     expect(r.sources['codex']!.source).toContain('rollout-Y.jsonl');
   });
@@ -464,7 +445,6 @@ describe('echoResolveMru — end-to-end composition with search_memories (Codex 
     expect(desc.source).toBe(cursorSource);
     expect(desc.filter.repo_path).toBe(REPO_A);
 
-    // Compose: search_memories(source=desc.source, ...desc.filter).
     const search = await searchMemories(store, {
       source: desc.source,
       ...desc.filter,
@@ -472,8 +452,6 @@ describe('echoResolveMru — end-to-end composition with search_memories (Codex 
     });
     expect(search.total_returned).toBe(1);
     expect(search.matches[0]!.content).toBe('repo A turn');
-    // Cross-repo leak structurally impossible — the repo B turn is gone
-    // despite sharing the resolved source.
   });
 });
 

@@ -184,8 +184,7 @@ function projectIdentity(
       projectKey,
     };
   }
-  // Missing identity must not create a machine-wide "unknown project" bucket.
-  // The current bounded cluster is the widest truthful fallback boundary.
+  // Missing identity falls back to the current cluster, never a machine-wide bucket.
   return {
     key: `project-fallback\u0000${clusterId}`,
     quality: 'fallback',
@@ -333,9 +332,7 @@ export function buildDiscoveryGroups(
       );
       return byTime === 0 ? left.id.localeCompare(right.id) : byTime;
     });
-    // A route is only truthful when every retained atom that carries a root
-    // agrees on the same value. Do not fall back to the first atom's root when
-    // inconsistent legacy rows share a project key.
+    // A route is emitted only when every retained atom that carries a root agrees on it.
     const canonicalRoot = canonicalRouteFor(atoms);
     const wire: Omit<DiscoveryGroup, 'membership_cursor'> = {
       group_id: groupId(groupBy, group.identity.key),

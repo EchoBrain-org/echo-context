@@ -89,9 +89,8 @@ export interface CodexSessionMeta {
   permission_file_system_type?: string;
   permission_network?: string;
   file_system_sandbox_kind?: string;
-  /** Physical Codex thread represented by this JSONL file. */
   thread_id?: string;
-  /** Root founder thread. Codex carries this directly as session_id. */
+  /** Root thread. Codex carries this as session_id. */
   root_thread_id?: string;
   parent_thread_id?: string;
   forked_from_id?: string;
@@ -112,10 +111,9 @@ export interface CodexTurn {
   mtime: number;
   timestamp: string;
   had_tool_use: boolean;
-  byte_offset: number; // file offset just past the LAST line consumed for this turn
+  byte_offset: number;
   /** Set on all but the last event of one record stored as several. */
   parts_after?: number;
-  /** The turn this segment leaves open, for the checkpoint at its end. */
   open?: CodexOpenTurn;
   git?: CodexGitMeta;
   codex?: CodexSessionMeta;
@@ -141,20 +139,16 @@ export interface CodexOpenTurn {
   identity_conflict: boolean;
   initiator: ContextInitiator;
   local_trigger: boolean;
-  /** When the next segment starts: the previous segment's end. */
   at: string;
-  /** The turn has said something, in this segment or one before it. */
   answered?: boolean;
   /** Tool calls stored in an earlier segment whose output is still due. */
   pending_tools?: { call_id: string; name: string }[];
 }
 
 export interface ExtractCodexResult {
-  /** Stored segments: a whole turn, or one readable part of a longer one. */
   turns: CodexTurn[];
   newOffset: number;
   readSnapshot?: JsonlReadSnapshot;
-  /** The turn still open at `newOffset`, for the checkpoint to carry. */
   open?: CodexOpenTurn;
   /** The page holds (part of) one record larger than a read window. */
   rawRecord?: { through: number; ended: boolean };
@@ -183,11 +177,9 @@ interface ParsedLine {
   cwd?: string;
   timestamp?: string;
   git?: CodexGitMeta;
-  // session_meta-derived fields (subset of CodexSessionMeta)
   source?: string;
   cli_version?: string;
   model_provider?: string;
-  // turn_context-derived fields (subset of CodexSessionMeta)
   model?: string;
   reasoning_effort?: string;
   personality?: string;
@@ -211,7 +203,6 @@ interface ParsedLine {
   agent_nickname?: string;
   history_mode?: string;
   session_started_at?: string;
-  // Tool / reasoning payload extras
   tool_call_name?: string;
   tool_call_args?: string;
   tool_call_id?: string;
@@ -630,8 +621,8 @@ function deriveSessionId(jsonlPath: string): string {
 
 function deriveRolloutPhysicalThreadId(jsonlPath: string): string | undefined {
   const base = basename(jsonlPath);
-  // rollout-<ISO>-<uuid>.jsonl → take the trailing UUID. Generic fixture and
-  // imported filenames intentionally retain header-only identity fallback.
+  // rollout-<ISO>-<uuid>.jsonl: take the trailing UUID. Other filenames fall
+  // back to header-only identity.
   const m = base.match(
     /^rollout-.*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/,
   );
@@ -651,10 +642,8 @@ interface PendingCluster {
    *  may receive output for the tool calls an earlier segment stored. */
   carriedTools?: { call_id: string; name: string }[];
   userText: string;
-  /** Prompt plus reply text so far, counted as it will be stored. */
   textChars: number;
   userTimestamp: string;
-  /** The turn has said something, in this segment or one before it. */
   answered: boolean;
   assistantTexts: string[];
   lastLineEndOffset: number;
@@ -833,10 +822,8 @@ function codexTurnContextPatch(
   return patch;
 }
 
-/** Rebuild a legacy checkpoint from the physical first header while retaining
- * only fields whose authority comes from turn_context records. Older
- * extractors let copied ancestor session_meta records overwrite cwd/git and
- * session-level fields, so those values cannot be trusted during migration. */
+/** Rebuild a legacy checkpoint from the physical first header, keeping only
+ * fields that come from turn_context records. */
 function repairLegacyCodexMetaFromHeader(
   header: CodexSessionMeta | undefined,
   checkpoint: CodexSessionMeta | undefined,
@@ -850,9 +837,7 @@ interface CodexSessionHeader {
   codex?: CodexSessionMeta;
 }
 
-/** Recover only the first session_meta record through the extractor's proven,
- * 4 MiB-bounded reader. This upgrades old nonzero checkpoints without
- * replaying historical turns or introducing a second filesystem reader. */
+/** Read only the first session_meta record, through the bounded reader. */
 async function readCodexSessionHeader(
   jsonlPath: string,
 ): Promise<CodexSessionHeader | null> {
@@ -908,9 +893,9 @@ const CODEX_LINEAGE_KEYS = [
   "session_started_at",
 ] as const satisfies readonly (keyof CodexSessionMeta)[];
 
-/** Lineage is one trust unit. Replacing it field-by-field can combine a new
- * classification with identifiers left behind by older contradictory
- * evidence, so clear the entire unit before accepting one source. */
+/** Lineage is one trust unit: clear all of it before accepting a source, so
+ * a new classification never combines with identifiers left by
+ * contradictory evidence. */
 function replaceCodexLineage(
   base: CodexSessionMeta | undefined,
   source: CodexSessionMeta | Partial<CodexSessionMeta> | undefined,
@@ -927,10 +912,8 @@ function replaceCodexLineage(
   return Object.keys(next).length > 0 ? next : undefined;
 }
 
-/** A canonical rollout filename and its first physical session header are two
- * independent observations of the same Codex thread. Never promote lineage
- * when they disagree. Generic/imported filenames intentionally retain the
- * header-only fallback used by supported capture imports. */
+/** A canonical rollout filename and the first session header are two
+ * observations of the same thread. Never promote lineage when they disagree. */
 function reconcileCodexPhysicalSession(
   meta: CodexSessionMeta | undefined,
   expectedThreadId: string | undefined,
@@ -1000,12 +983,9 @@ function codexAncestorFrontier(
   ).slice(0, 2);
 }
 
-/** A subagent JSONL starts with its physical child header, then may copy the
- * full ancestor header chain. Accept only an exact next hop declared by the
- * preceding accepted node; the root may also be recognized directly because
- * the physical child independently pins its root ID. A same-root sibling is
- * not ancestry. The returned frontier is fixed-size, so arbitrarily deep
- * chains do not grow memory. */
+/** A subagent JSONL starts with its own header, then may copy the ancestor
+ * header chain. Accept only the exact next hop declared by the preceding
+ * accepted node, or the root. A same-root sibling is not ancestry. */
 function advanceCopiedCodexAncestor(
   current: Partial<CodexSessionMeta>,
   incoming: Partial<CodexSessionMeta>,
@@ -1080,9 +1060,8 @@ function mergeCodexSessionMeta(
           ancestorFrontier,
         );
   if (nextAncestorFrontier !== undefined) {
-    // The complete copied session_meta record belongs to inherited history.
-    // Its cwd/git/config are no more authoritative for this physical child
-    // than its lineage, so the caller must ignore the whole record.
+    // The copied session_meta record is inherited history; the caller must
+    // ignore all of it, including cwd/git/config.
     return {
       codex: current,
       disposition: "copied_ancestor",
@@ -1127,7 +1106,6 @@ export interface ExtractCodexInput {
   lastKnownCwd?: string;
   lastKnownGit?: CodexGitMeta;
   lastKnownCodex?: CodexSessionMeta;
-  /** The turn left open at `lastByteOffset` by an earlier segment. */
   open?: CodexOpenTurn;
   /** Re-read exactly the page an interrupted pass was storing. */
   replayThrough?: number;
@@ -1198,7 +1176,6 @@ export async function extractCodexTurns(
   // cluster stays behind it, and is re-read, until a segment is emitted.
   let confirmedThroughOffset = lastByteOffset;
   let open: CodexOpenTurn | undefined;
-  /** The cluster that carries on, from `offset`, the turn `o` left there. */
   function resumed(o: CodexOpenTurn, offset: number): PendingCluster {
     const p: PendingCluster = {
       clusterStartOffset: offset,
@@ -1228,7 +1205,6 @@ export async function extractCodexTurns(
     if (codexMeta !== undefined) p.codex = codexMeta;
     return p;
   }
-  // The open turn an unfinished continuation was resumed from.
   let resumedFrom = input.open;
   if (resumedFrom !== undefined) pending = resumed(resumedFrom, lastByteOffset);
 
@@ -1262,7 +1238,6 @@ export async function extractCodexTurns(
     return p.assistantTexts.length > 0 || p.toolCalls.length > 0;
   }
 
-  /** Store the open cluster as one segment ending at `endOffset`. */
   function emitPending(pending: PendingCluster, endOffset: number): void {
     const turn: CodexTurn = {
       session_id,
@@ -1545,8 +1520,8 @@ export async function extractCodexTurns(
       if (pending !== null) {
         pending.hadTool = true;
         consumeRecord(pending, lineEndOffset, parsed.timestamp);
-        // Match to the most recent tool_call with the same call_id (or, lacking
-        // an id, the most recent un-resolved call). Single forward scan.
+        // Match the most recent tool_call with the same call_id or, lacking an id,
+        // the most recent unresolved call.
         let matched = false;
         for (let i = pending.toolCalls.length - 1; i >= 0; i--) {
           const tc = pending.toolCalls[i]!;
@@ -1560,7 +1535,6 @@ export async function extractCodexTurns(
           matched = true;
           break;
         }
-        // Output for a call that an earlier segment of this turn stored.
         const carried = matched
           ? undefined
           : pending.carriedTools?.find(
@@ -1656,7 +1630,6 @@ export async function extractCodexTurns(
       let contextIdentity = queuedTurnIdentity;
       queuedTurnIdentity = undefined;
       queuedTurnIdentityIsAgentAssociated = false;
-      // A new user closes any prior cluster.
       if (pending !== null) {
         if (hasOutput(pending)) {
           emitPending(pending, pending.lastLineEndOffset);
@@ -1718,8 +1691,6 @@ export async function extractCodexTurns(
         log.warn("orphan_assistant", { session_id });
         markSafeThrough(lineEndOffset);
       } else if ((parsed.text ?? "").length > 0) {
-        // A segment's text stays within one event's budget: cut before the
-        // record that would take it past, as a full window cuts.
         if (
           pending.textChars > 0 &&
           pending.textChars + parsed.text!.length > MAX_SEGMENT_TEXT_CHARS
@@ -1811,7 +1782,6 @@ interface OffsetEntry {
   page_start?: CodexPageStart;
   raw_fallback?: JsonlRawFallback;
   open_turn?: CodexOpenTurn;
-  /** The timestamp of the last event stored from this file. */
   last_timestamp?: string;
 }
 
@@ -1825,7 +1795,6 @@ interface CodexPageStart {
   open_turn?: CodexOpenTurn;
 }
 
-/** The parts of a checkpoint that describe what is true at its offset. */
 function boundaryState(
   entry: CodexPageStart | undefined,
 ): Pick<OffsetEntry, "cwd" | "git" | "codex" | "raw_fallback" | "open_turn"> {
@@ -2068,8 +2037,8 @@ export async function startCodexExtractor(
   const capturePolicy = createExtractorFilesystemPolicy({
     roots: [sessionsPrefix],
   });
-  // The map is a hot cache only. Durable startup progress comes from the
-  // compact checkpoint table one resource at a time; no event-history replay.
+  // The map is a hot cache only. Durable progress comes from the checkpoint
+  // table, one resource at a time.
   const offsetMap = createBoundedResourceCache<OffsetEntry>();
 
   async function loadCheckpoint(path: string): Promise<OffsetEntry> {
@@ -2340,10 +2309,8 @@ export async function startCodexExtractor(
       });
     }
     cur = await backfillLegacyCodexLineage(path, cur);
-    // Keep the catch path aligned with the checkpoint that actually reached
-    // storage. A snapshot wrapper can reject during its post-operation check
-    // after saveCheckpoint has already committed, so `cur` is not necessarily
-    // the latest durable boundary by the time control reaches the catch.
+    // A snapshot wrapper can reject after saveCheckpoint has already committed,
+    // so `cur` is not necessarily the latest durable boundary in the catch.
     let latestDurableEntry = cur;
     let latestDurableInspection = sourceAtResume;
     const extractInput: ExtractCodexInput = {};
@@ -2491,7 +2458,6 @@ export async function startCodexExtractor(
           dedupeParts.push(`source-generation:${cur.source!.generation}`);
           metadata["source_generation"] = cur.source!.generation;
         }
-        // Parts of one record share its segment's end offset.
         if (turn.parts_after !== undefined) {
           dedupeParts.push(`parts-after:${turn.parts_after}`);
           metadata["parts_after"] = turn.parts_after;
@@ -2519,9 +2485,8 @@ export async function startCodexExtractor(
         } else {
           log.warn("candidate_rejected", { reason: result.reason, path });
         }
-        // Checkpoint each processed turn so a later mid-batch failure resumes
-        // after durable work instead of replaying the whole batch. A segment
-        // is durable once its last part is.
+        // Checkpoint each processed turn so a mid-batch failure resumes after
+        // durable work. A segment is durable once its last part is.
         if (turn.parts_after !== undefined) continue;
         const checkpoint: OffsetEntry = {
           offset: turn.byte_offset,

@@ -93,9 +93,8 @@ export function parseCreatedMainPorcelain(result) {
 }
 
 /**
- * Execute the frozen bootstrap state machine exclusively through injected
- * adapters. Production code intentionally provides no live adapter: item 136's
- * create and baseline push already happened, and tests replay recorded fixtures.
+ * Runs the bootstrap state machine only through injected adapters. There is
+ * no live adapter; tests replay recorded fixtures.
  */
 export async function runRepositoryBootstrapGate(adapter, expected = FROZEN_BOOTSTRAP) {
   const required = [

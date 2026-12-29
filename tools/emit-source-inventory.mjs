@@ -1,19 +1,9 @@
 #!/usr/bin/env node
-// emit-source-inventory.mjs — canonical AC6 source-closure inventory (item 135).
-//
-// Emits the exact set of tracked paths under the 20 sealed roots at a pinned
-// Project_echo commit, one path per line (LF-terminated, including a final LF),
-// sorted by raw UTF-8 bytes. The pinned expectation for item 135 is 217 paths
-// (110 source, 107 test/fixture) with SHA-256
-// 8b0280660ea5eb64851a5ce0d1a9d56b707d6e29ce00d113ec6656b055d72d37.
-//
-// Reads source objects only. Never checks out, mutates, or writes into the
-// source repository. Runs git under a config-free envelope (AC1).
-//
-// Usage:
-//   node tools/emit-source-inventory.mjs \
-//     --git /usr/local/bin/git --git-dir <project_echo>/.git \
-//     --sha <commit> --root <root> [--root <root> ...]
+// Emits the tracked paths under the given roots at a pinned Project_echo
+// commit, one per line, LF-terminated, sorted by raw UTF-8 bytes. Reads
+// source objects only; never checks out, mutates, or writes into the source
+// repository.
+// Usage: node tools/emit-source-inventory.mjs --git /usr/local/bin/git --git-dir <project_echo>/.git --sha <commit> --root <root> [--root <root> ...]
 
 import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
@@ -48,8 +38,8 @@ function parseArgs(argv) {
   return out;
 }
 
-// AC6: refuse any --git that does not equal AND resolve (after symlinks) to the
-// literal /usr/local/bin/git.
+// Refuse any --git that does not equal and resolve (after symlinks) to
+// /usr/local/bin/git.
 function assertLiteralGit(gitArg) {
   if (gitArg !== LITERAL_GIT) fail(`--git must be literally ${LITERAL_GIT}, got ${gitArg}`);
   let resolved;
@@ -69,9 +59,7 @@ function assertLiteralGit(gitArg) {
   }
 }
 
-// AC1 config-free envelope: env -i allowlist. Omits GIT_DIR, GIT_WORK_TREE,
-// GIT_COMMON_DIR, GIT_OBJECT_DIRECTORY, GIT_ALTERNATE_OBJECT_DIRECTORIES,
-// GIT_NAMESPACE, GIT_EXEC_PATH, GIT_CONFIG_COUNT/KEY/VALUE.
+// Config-free environment: an allowlist that omits every GIT_* override.
 function configFreeEnv() {
   return {
     PATH: '/usr/bin:/bin:/usr/local/bin',
@@ -83,8 +71,8 @@ function configFreeEnv() {
   };
 }
 
-// AC6: exact root-or-descendant membership. A root is either an exact file path
-// or a directory whose descendants match on a '/' boundary.
+// A root is either an exact file path or a directory whose descendants
+// match on a '/' boundary.
 function isMember(path, roots) {
   for (const root of roots) {
     if (path === root) return true;
@@ -97,7 +85,6 @@ function main() {
   const args = parseArgs(process.argv.slice(2));
   assertLiteralGit(args.git);
 
-  // Full recursive tree at the pinned commit, NUL-delimited names only.
   const res = spawnSync(
     LITERAL_GIT,
     ['--git-dir', args.gitDir, 'ls-tree', '-r', '-z', '--name-only', args.sha],
@@ -107,8 +94,7 @@ function main() {
   if (res.signal) fail(`git terminated by signal ${res.signal}`);
   if (res.status !== 0) fail(`git ls-tree exited ${res.status}: ${res.stderr}`);
 
-  const raw = res.stdout; // Buffer
-  // Split on NUL; git -z terminates each record with NUL (trailing NUL after last).
+  const raw = res.stdout;
   const records = [];
   let start = 0;
   for (let i = 0; i < raw.length; i++) {
@@ -121,7 +107,6 @@ function main() {
 
   const selected = [];
   for (const buf of records) {
-    // Reject embedded NUL (cannot occur post-split) and LF; validate UTF-8.
     if (buf.includes(0x0a)) fail('path contains LF byte; rejected');
     const path = buf.toString('utf8');
     // Round-trip check: rejects invalid UTF-8 (replacement char re-encodes differently).
@@ -129,10 +114,8 @@ function main() {
     if (isMember(path, args.roots)) selected.push(buf);
   }
 
-  // Sort by raw UTF-8 bytes.
   selected.sort(Buffer.compare);
 
-  // Emit each path + LF, including final LF.
   const parts = [];
   for (const buf of selected) {
     parts.push(buf);

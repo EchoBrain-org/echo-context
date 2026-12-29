@@ -27,8 +27,6 @@ export type {
   FreshnessProbe,
 } from "../contracts.js";
 
-/** A segment is stamped with the latest record it consumed, a tool record as
- *  much as text: its end offset and its timestamp advance together. */
 export function consumeRecord(
   pending: { lastLineEndOffset: number; timestamp: string },
   lineEndOffset: number,
@@ -38,14 +36,10 @@ export function consumeRecord(
   if (timestamp !== undefined) pending.timestamp = timestamp;
 }
 
-/** The most prompt-plus-reply text one stored event carries. Storage rejects
- *  an event over STORAGE_PAYLOAD_PAGE_BYTES (4 MiB). At three UTF-8 bytes a
- *  UTF-16 unit this is at most 768 KiB, which leaves the metadata (capped in
- *  _turn_meta.ts) more room than it can use. A segment is cut before the
- *  record that would take its text past this. */
+/** The most prompt-plus-reply text one stored event carries; a segment is
+ * cut before the record that would take its text past this. */
 export const MAX_SEGMENT_TEXT_CHARS = 256 * 1024;
 
-/** What a segment says once, however many events its text needs. */
 const SEGMENT_ONCE_KEYS = [
   "tool_calls",
   "tool_call_total",
@@ -55,10 +49,8 @@ const SEGMENT_ONCE_KEYS = [
   "open",
 ] as const;
 
-/** One record whose own text is over the budget is stored as several events:
- *  text-only parts, then the segment with the rest. They share the segment's
- *  end offset, so `parts_after` tells them apart; nextEventTimestamp keeps
- *  them, like any events of one file, in the order they are stored. */
+/** One record whose text is over the budget is stored as several events
+ * sharing the segment's end offset; `parts_after` tells them apart. */
 export function segmentParts<
   T extends {
     turn_index: number;
@@ -95,14 +87,10 @@ export function segmentParts<
   });
 }
 
-/** The stored timestamps of one file's events strictly increase in the order
- *  they are stored: an event carries the time of the last record it consumed,
- *  raised if need be to a millisecond after the event stored before it.
- *  Storage orders rows by (timestamp, id) and a waiter resumes strictly after
- *  the last timestamp it was handed, so two events of one file sharing a
- *  timestamp would read back in arbitrary order and the later-stored one
- *  could be missed. `previous` rides in the checkpoint, so a replayed page
- *  stamps its events as the interrupted pass did. */
+/** Stored timestamps of one file's events strictly increase in storage order:
+ * a waiter resumes strictly after the last timestamp it saw, so two events
+ * sharing a timestamp could be missed. `previous` rides in the checkpoint,
+ * so a replayed page stamps its events as the interrupted pass did. */
 export function nextEventTimestamp(
   timestamp: string,
   previous: string | undefined,
@@ -125,9 +113,6 @@ export function dedupStrings(values: string[]): string[] {
   return out;
 }
 
-// Test factories retain the historical chokidar option shape. Production
-// uses one native recursive FSEvents watcher, which does not build a JS entry
-// index proportional to the number of historical files.
 export const JSONL_WATCH_OPTS = {
   ignoreInitial: true,
   persistent: true,
@@ -137,11 +122,8 @@ export const JSONL_WATCH_OPTS = {
 } as const;
 
 const JSONL_RECONCILIATION_INTERVAL_MS = 60_000;
-/** A file untouched for one whole reconciliation interval is quiet: its open
- * turn is stored as a segment instead of waiting for a close that may never
- * come. Only the reconciliation pass revisits a file without a write, once
- * per interval, so that happens one to two intervals after the last write.
- * A shorter period would split turns at ordinary model and tool pauses. */
+/** A file untouched for one reconciliation interval is quiet: its open turn
+ * is stored as a segment instead of waiting for a close that may never come. */
 export const JSONL_QUIET_MS = JSONL_RECONCILIATION_INTERVAL_MS;
 
 function nativeJsonlWatcher(prefix: string): FSWatcher {
@@ -181,13 +163,11 @@ export const JSONL_RAW_FRAGMENT_CONTENT_PREFIX =
 export const MAX_EXTRACTOR_RESOURCE_CACHE_ENTRIES = 1024;
 const JSONL_CHECKPOINT_BOUNDARY_BYTES = 4 * 1024;
 
-/** A small, content-free description of the source file that an offset was
- * measured against. It is persisted in the capture-checkpoint state so an
- * equal-sized replacement (or an in-place rewrite) cannot be mistaken for an
- * append-only continuation after a daemon restart. */
+/** Content-free description of the source file an offset was measured
+ * against. Persisted in the checkpoint so an equal-sized replacement or an
+ * in-place rewrite is not mistaken for an append. */
 export interface JsonlCheckpointSource {
   identity: string;
-  /** Opaque stat token for detecting same-size writes across a crash. */
   change_token?: string;
   size: number;
   boundary_offset: number;
@@ -213,9 +193,7 @@ export interface JsonlSourceInspection {
   page_sha256?: string;
 }
 
-/** Bounded proof for the exact unread byte page parsed by an extractor.
- * Callers cannot access raw bytes through this proof. The explicit fragment
- * visitor below is the sole bounded path for preserving an oversized record. */
+/** Bounded proof for the exact unread byte page parsed by an extractor. */
 export interface JsonlReadSnapshot {
   identity: string;
   change_token: string;
@@ -227,12 +205,9 @@ export interface JsonlReadSnapshot {
     offset: number,
     pageThroughOffset?: number,
   ) => JsonlSourceInspection;
-  /** Derive a proof for a subrange without exposing or copying raw content. */
   rangeAt: (firstOffset: number, throughOffset: number) => JsonlReadSnapshot;
 }
 
-/** Progress through one JSONL record larger than a read window. The field
- * names predate segments, when whole clusters were stored this way. */
 export interface JsonlRawFallback {
   cluster_start_offset: number;
   next_fragment: number;
@@ -276,9 +251,8 @@ function jsonlFileChangeToken(st: {
   return `${st.ctimeNs}:${st.mtimeNs}`;
 }
 
-/** Inspect a fixed boundary window plus, when supplied, one persisted bounded
- * page proof. The handle is re-statted so metadata and bytes cannot come from
- * different versions of a same-inode file. */
+/** The handle is re-statted so metadata and bytes cannot come from different
+ * versions of a same-inode file. */
 export async function inspectJsonlSource(
   jsonlPath: string,
   boundaryOffset: number,
@@ -398,10 +372,9 @@ export async function inspectJsonlSource(
   }
 }
 
-/** Recheck the exact identity and already-durable byte boundary observed
- * before a tail read. This runs before candidates cross the storage boundary,
- * so an atomic replacement or truncate/regrow race is retried under a new
- * generation instead of being appended under the prior file's generation. */
+/** Recheck source identity and the durable byte boundary before candidates
+ * reach storage, so a replacement or truncate/regrow is retried under a new
+ * generation. */
 export async function assertJsonlSourceSnapshotCurrent(
   jsonlPath: string,
   expected: JsonlSourceInspection,
@@ -416,9 +389,8 @@ export async function assertJsonlSourceSnapshotCurrent(
   }
 }
 
-/** Verify the complete bounded byte page used for parsing, not merely the
- * already-durable boundary before it. Replacements and same-inode rewrites
- * therefore fail before any candidate is appended. */
+/** Verify the whole byte page used for parsing, not only the durable
+ * boundary before it. */
 export async function assertJsonlReadSnapshotCurrent(
   jsonlPath: string,
   expected: JsonlReadSnapshot,
@@ -442,10 +414,8 @@ export async function assertJsonlReadSnapshotCurrent(
     ) {
       throw new JsonlSourceChangedError(jsonlPath);
     }
-    // ctime cannot be restored by the writer. When it is unchanged, the same
-    // inode has not been written since the page was read, so no content read
-    // is necessary. On change, hash the bounded cumulative page proof to
-    // distinguish a benign append beyond it from a rewrite within it.
+    // An unchanged ctime means the inode has not been written since the page
+    // was read; otherwise hash the page to tell an append from a rewrite.
     if (jsonlFileChangeToken(before) === expected.change_token) {
       const unchanged = await fh.stat({ bigint: true });
       if (
@@ -486,8 +456,7 @@ export async function assertJsonlReadSnapshotCurrent(
   }
 }
 
-/** Parse only the exact small schema emitted by the extractors. Legacy
- * checkpoints have no source state and intentionally return undefined. */
+/** Legacy checkpoints have no source state and return undefined. */
 export function readJsonlCheckpointSource(
   state: Record<string, unknown> | undefined,
   stateKey = "jsonl_source",
@@ -672,18 +641,14 @@ export type JsonlCheckpointProofResult =
       status: "changed";
       inspection: JsonlSourceInspection;
       discontinuity: JsonlDiscontinuity;
-      /** The full inflight page changed, but the separately hashed cumulative
-       * durable prefix did not. Recovery can therefore resume at the durable
-       * offset without replaying already-accepted turns. */
+      /** The inflight page changed but the durable prefix did not, so recovery can
+       * resume at the durable offset without replaying accepted turns. */
       retry_at_durable_boundary: boolean;
     }
   | { status: "unstable" };
 
-/** Inspect the full write-ahead page and the cumulative durable prefix as two
- * independent bounded proofs. A racing writer is reported as `unstable` and
- * must not mutate generation/checkpoint state. A full-page mismatch may resume
- * at the durable boundary only when the accepted-prefix proof independently
- * remains current; otherwise recovery must use the bounded page start. */
+/** A racing writer is reported as `unstable` and must not change generation
+ * or checkpoint state. */
 export async function inspectJsonlCheckpointProof(
   jsonlPath: string,
   checkpointOffset: number,
@@ -721,9 +686,6 @@ export async function inspectJsonlCheckpointProof(
   const inflightDiscontinuity = classifyJsonlPageProof(inflightSource, current);
   if (inflightDiscontinuity === null) {
     if (source === undefined) return { status: "current", inspection: current };
-    // A matching full-page hash proves every byte of its accepted prefix. Use
-    // the persisted prefix coordinates with the current identity/boundary
-    // fields rather than issuing a redundant second read.
     const durableCurrent: JsonlSourceInspection = {
       ...current,
       ...(source.page_start_offset !== undefined
@@ -857,8 +819,7 @@ export async function probeFreshness(
   return { maxGapBytes, maxGapPath, filesChecked };
 }
 
-/** Stream JSONL paths beneath `prefix` without materialising the directory
- *  tree. Only the current directory iterator (and its ancestors) are held. */
+/** Streams paths without materialising the directory tree. */
 export async function* discoverJsonlPaths(
   prefix: string,
 ): AsyncGenerator<string> {
@@ -866,9 +827,8 @@ export async function* discoverJsonlPaths(
   try {
     dir = await opendir(prefix);
   } catch (err) {
-    // Files and nested directories can disappear normally during rotation.
-    // Treat that resource as gone; the watcher or periodic discovery will
-    // observe it if it reappears. Other I/O failures remain health failures.
+    // Files and directories can disappear during rotation; other I/O failures
+    // remain health failures.
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
     throw err;
   }
@@ -882,8 +842,6 @@ export async function* discoverJsonlPaths(
   }
 }
 
-/** Visit boot files one-at-a-time. The callback is awaited before discovery
- *  advances, keeping both filesystem discovery and downstream work bounded. */
 export async function bootScanJsonl(
   prefix: string,
   visit: (path: string) => Promise<boolean | void>,
@@ -904,14 +862,9 @@ export async function bootScanJsonl(
   }
 }
 
-/** Read newly-appended lines from a JSONL file since `lastByteOffset`.
- *  Returns `null` on stat/open failures (caller should bail). On success,
- *  `lineEndOffsets` contains the exact file-byte boundary after each parallel
- *  `lines` entry. Blank lines are deliberately retained: they occupy bytes
- *  and therefore must advance a durable capture checkpoint even though the
- *  extractors ignore their content. The returned `lines` array is empty
- *  (with a defined `mtimeMs`) when the file has not grown or has no complete
- *  line. */
+/** Read lines appended since `lastByteOffset`; `null` on stat/open failure.
+ * Blank lines are retained: they occupy bytes and must advance the
+ * checkpoint. */
 export async function readJsonlTail(
   jsonlPath: string,
   lastByteOffset: number,
@@ -923,7 +876,6 @@ export async function readJsonlTail(
   lineEndOffsets: number[];
   firstLineOffset: number;
   mtimeMs: number;
-  /** Unread bytes remain beyond this window's byte budget. */
   capped: boolean;
   snapshot?: JsonlReadSnapshot;
 } | null> {
@@ -1032,10 +984,9 @@ export async function readJsonlTail(
         capped: false,
       };
     }
-    // If no newline fits in one full bounded page, expose an opaque proven
-    // range instead of materialising an unbounded JSON record. A shorter
-    // incomplete tail remains uncheckpointed until its terminating newline
-    // arrives, so a partially written next-user record is never consumed raw.
+    // If no newline fits in one bounded page, expose a proven range instead of
+    // materialising an unbounded record. A shorter incomplete tail stays
+    // uncheckpointed until its newline arrives.
     const consumableLength =
       lastNewline === -1 ? unreadReadLength : lastNewline + 1;
     const consumable = buffer.subarray(
@@ -1143,9 +1094,8 @@ export async function readJsonlTail(
   }
 }
 
-/** Keep one asynchronous storage operation bound to the exact source page.
- * If the operation itself fails, a concurrent source rewrite takes
- * precedence so the extractor can rewind and retry under a new generation. */
+/** If the operation fails, a concurrent source rewrite takes precedence so
+ * the extractor can rewind and retry under a new generation. */
 export async function withJsonlReadSnapshot<T>(
   jsonlPath: string,
   snapshot: JsonlReadSnapshot,
@@ -1162,9 +1112,7 @@ export async function withJsonlReadSnapshot<T>(
   }
 }
 
-/** Visit exact bounded source fragments without ever retaining more than one
- * fragment in memory. Every visitor call is wrapped by the fragment's source
- * proof, so a rewrite wins over a concurrent append/checkpoint operation. */
+/** Visit bounded source fragments one at a time, each under its source proof. */
 export async function visitJsonlRawFragments(
   jsonlPath: string,
   snapshot: JsonlReadSnapshot,
@@ -1235,16 +1183,14 @@ export async function visitJsonlRawFragments(
   return index;
 }
 
-/** One record larger than a read window cannot be parsed within the memory
- * budget. Keep this page of it as raw fragment events and checkpoint past
- * them; parsing resumes at the newline that ends the record. Dedupe keys bind
- * path, generation, range and digest, so a replayed page stores nothing
- * twice. */
+/** One record larger than a read window is kept as raw fragment events and
+ * checkpointed past; parsing resumes at the newline that ends it. Dedupe
+ * keys bind path, generation, range and digest, so a replayed page stores
+ * nothing twice. */
 export async function storeOversizedRecordPage(opts: {
   path: string;
   snapshot: JsonlReadSnapshot;
   record: { through: number; ended: boolean };
-  /** Progress so far, when an earlier page began this record. */
   fallback: JsonlRawFallback | undefined;
   generation: number;
   namespace: string;
@@ -1252,7 +1198,6 @@ export async function storeOversizedRecordPage(opts: {
   storage: Storage;
   policy: CaptureSourcePolicy<"unknown_path">;
   log: Logger;
-  /** Persist the checkpoint at `inspection.boundary_offset`. */
   save: (
     inspection: JsonlSourceInspection,
     fallback: JsonlRawFallback | undefined,
@@ -1327,25 +1272,17 @@ export async function storeOversizedRecordPage(opts: {
   });
 }
 
-/** Wire up a native watcher + serialised processing queue + boot scan for a
- *  JSONL prefix. Returns an `ExtractorHandle` whose `stop` shuts the watcher
- *  and drains the queue. Caller supplies the per-file handler and the offset
- *  map the freshness probe should read. */
 export async function wireJsonlExtractor(opts: {
   prefix: string;
   offsetMap: Map<string, { offset: number }>;
   handle: (path: string) => Promise<void>;
   log: Logger;
-  /** Exact durable offset lookup used only on bounded-cache misses. */
   getPersistedOffset?: (path: string) => Promise<number>;
-  /** Optional source-identity check. This catches equal-sized replacement
-   * files that an offset-only comparison would incorrectly treat as done. */
+  /** Catches equal-sized replacement files that an offset-only comparison
+   * would treat as done. */
   isCheckpointCurrent?: (path: string) => Promise<boolean>;
-  /** Maximum number of distinct paths waiting behind the active handler. */
   maxPendingPaths?: number;
-  /** Maximum paths inspected per reconciliation turn before live work wins. */
   reconciliationBatchSize?: number;
-  /** Test seam; production callers use a native recursive fs.watch. */
   watcherFactory?: (
     prefix: string,
     options: typeof JSONL_WATCH_OPTS,
@@ -1425,8 +1362,7 @@ export async function wireJsonlExtractor(opts: {
         retryAfterTransientChange = true;
         log.warn("handler_source_changed", { path });
       } else if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-        // A delete/rename gap is expected during log rotation. Do not poison
-        // health permanently; an add/change event will enqueue the new file.
+        // A delete/rename gap is expected during log rotation.
         log.debug("handler_source_absent", { path });
       } else {
         const message = (err as Error).message;
@@ -1478,8 +1414,7 @@ export async function wireJsonlExtractor(opts: {
       }
       return known !== current.size;
     } catch (err) {
-      // The file may disappear after stat but before the identity probe. A
-      // later add/change event will enqueue it if it reappears.
+      // The file may disappear after stat but before the identity probe.
       if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
       throw err;
     }
@@ -1643,8 +1578,7 @@ export async function wireJsonlExtractor(opts: {
           (_, index) => paths[(cachedProbeCursor + index) % paths.length]!,
         );
         // Live sessions are the most recently used paths. Probe them every
-        // interval, and last so that they stay most recent: a file that has
-        // gone quiet has its open turn stored within two intervals.
+        // interval, and last, so they stay most recent.
         for (const path of new Set([
           ...rotating.slice(0, checks),
           ...paths.slice(-checks),

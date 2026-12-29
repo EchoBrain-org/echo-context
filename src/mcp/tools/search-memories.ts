@@ -30,8 +30,6 @@ import { RESULT_BYTE_CEILING } from '../wire-shape/caps.js';
 import { clipJsonString } from '../wire-shape/clip.js';
 import { projectMatch, type ProjectedMatch } from '../wire-shape/match.js';
 import { CursorDecodeError, decodeCursor, emitCursor, encodeCursor } from './_cursor.js';
-// Re-export for any pre-existing callers / tests that imported the cursor
-// helpers from search-memories. New callers should import from `_cursor.ts`.
 export { CursorDecodeError, decodeCursor, encodeCursor, type DecodedCursor } from './_cursor.js';
 
 export const SEARCH_MEMORIES_DESCRIPTION =
@@ -42,11 +40,8 @@ export const SEARCH_MEMORIES_DESCRIPTION =
 export const DEFAULT_LIMIT = 10;
 export const MAX_LIMIT = 50;
 export const SEARCH_QUERY_ECHO_BYTE_CEILING = 4_096;
-// Hard work budget for paths that need post-storage filtering (literal
-// substring search, array-valued metadata filters, and current-Granola-run
-// filtering). A request inspects at most PAGE_ROWS * MAX_PAGES rows and stops
-// early at MAX_BYTES. Continuing older history is explicit through the opaque
-// next_cursor; no request is allowed to materialise the whole ledger.
+// Scan budget for requests that filter after storage: at most PAGE_ROWS * MAX_PAGES rows,
+// stopping early at MAX_BYTES. Older history continues through next_cursor.
 export const SEARCH_SCAN_PAGE_ROWS = 128;
 export const SEARCH_SCAN_MAX_PAGES = 16;
 export const SEARCH_SCAN_MAX_ROWS = SEARCH_SCAN_PAGE_ROWS * SEARCH_SCAN_MAX_PAGES;
@@ -67,7 +62,6 @@ const TOOL_METADATA_MATCH_KEYS: ReadonlySet<string> = new Set([
   'extraction_run_id',
 ]);
 
-// Resolved once at module load via os.homedir().
 const SOURCE_APP_MAP = buildSourceAppMap();
 
 export interface SearchMatch {
@@ -76,29 +70,20 @@ export interface SearchMatch {
   timestamp: string;
   /** Whole unless the turn could not fit a page by itself. */
   content: string;
-  /** Present only when `content` was clipped. */
   bytes_elided?: number;
-  /** Per-KEY clipped: any single value whose JSON-stringified form exceeds
-   *  `WIRE_SHAPE_CAPS.metadata_value` is replaced by
-   *  `{__elided: true, original_size: N}`. Other keys pass through verbatim. */
+  /** A value over `WIRE_SHAPE_CAPS.metadata_value` is replaced by
+   *  `{__elided: true, original_size: N}`. */
   metadata?: Record<string, unknown>;
-  /** Sum of bytes dropped across (a) per-key elision placeholders and
-   *  (b) shape-aware projections (e.g. tool_calls → name trajectory). */
+  /** Bytes dropped by elision placeholders and by projections. */
   metadata_bytes_elided?: number;
-  /** Keys whose value was REPLACED by `{__elided: true, original_size: N}`.
-   *  Original shape is opaque on the wire; consumers wanting depth must
-   *  hydrate via a follow-up call (deferred V1.6 deep-dive primitive). */
+  /** Keys whose value was replaced by the elision placeholder. */
   metadata_keys_elided?: string[];
   /** Count of keys omitted by the per-match whole-metadata budget. */
   metadata_keys_omitted?: number;
-  /** V1.5.6.1: keys whose value was RESHAPED to a smaller useful
-   *  representation (NOT opaqued). Today: `["tool_calls"]` when the
-   *  original ToolCall[] was projected to its name trajectory. The
-   *  consumer can read the projected value at face value — it carries
-   *  legitimate signal (workflow shape), not just a size hint. */
+  /** Keys whose value was reshaped to a smaller representation, e.g. `tool_calls` to its
+   *  name trajectory. The projected value is real data, not a placeholder. */
   metadata_keys_projected?: string[];
-  /** V1.6 (item 030): additive trust signal — ALWAYS present (possibly
-   *  empty). See `ProjectedMatch.truncations` for the vocabulary. */
+  /** Always present. See `ProjectedMatch.truncations` for the vocabulary. */
   truncations: string[];
 }
 
@@ -116,19 +101,12 @@ export interface SearchResult {
     until: string | null;
     cursor: string | null;
     limit: number;
-    /** Item 037 / AC3: the normalised form (post `normaliseRepoPath`) of
-     *  the caller-supplied `repo_path` — `null` when not passed. Echoing
-     *  the normalised form lets the caller see what actually filtered
-     *  storage (e.g. a trailing-slash input vs. the stored shape). */
+    /** Normalized echo of the input; null when not passed. */
     repo_path: string | null;
-    /** Item 038 / AC0: the caller-supplied `metadata_match`, verbatim and
-     *  separate from repo_path's canonical project filter. Lets the caller
-     *  verify which exact metadata-equality keys were forwarded. */
+    /** The caller's `metadata_match`, verbatim. */
     metadata_match: Record<string, MetadataMatchValue> | null;
   };
-  /** Non-blocking coded advisories. Always present
-   *  (possibly empty) so consumers can do `r.warnings.length > 0` without
-   *  optional-chaining. */
+  /** Always present, possibly empty. */
   warnings: string[];
 }
 
@@ -138,23 +116,16 @@ export interface SearchMemoriesParams {
   query?: string;
   source_app?: SourceApp;
   source_prefix?: string;
-  /** Exact-source filter; at most one source selector per call. Used by
-   *  the descriptor-spread composition (`search_memories(source: desc.source,
-   *  ...desc.filter)`) where `echo_resolve_mru` returns an exact path. */
+  /** Exact-source filter; at most one source selector per call. */
   source?: string;
   since?: string;
   until?: string;
   cursor?: string;
   limit?: number;
-  /** Item 037 / AC3: canonical project scoping. Absolute project root path.
-   *  Joins AND with other filters while retaining nested adapter cwd values. */
+  /** Absolute project root; AND-joined with the other filters. */
   repo_path?: string;
-  /** Item 038 / AC0: arbitrary metadata-equality predicate. Each key/value
-   *  pair AND-joins as `metadata[key] === value`. Allowed keys are the
-   *  storage whitelist (`workspace_id`, `composer_id`, `session_id`,
-   *  `repo_root`); non-whitelisted keys → isError at the tool layer
-   *  (defense-in-depth on top of the storage-seam check). Conflicts on
-   *  `repo_root` with `repo_path` → isError. */
+  /** Metadata-equality predicates, AND-joined. A key outside the storage whitelist, or a
+   *  `repo_root` that conflicts with `repo_path`, is an error. */
   metadata_match?: Record<string, MetadataMatchValue>;
 }
 
@@ -225,9 +196,7 @@ function identityStub(event: CaptureEvent): ProjectedMatch {
 }
 
 function sortDesc(events: CaptureEvent[]): CaptureEvent[] {
-  // Mirror the storage `ORDER BY timestamp DESC, id DESC` contract: ties on
-  // millisecond-equal timestamps break on id lex DESC for deterministic
-  // pagination. Same direction as timestamp — never mix asc/desc.
+  // Same order as storage: timestamp DESC, id DESC.
   return [...events].sort((a, b) => {
     if (a.timestamp < b.timestamp) return 1;
     if (a.timestamp > b.timestamp) return -1;
@@ -317,10 +286,8 @@ async function hydrateSearchMatches(
   return rows;
 }
 
-/** Retry one keyset page at the same cursor with a smaller row limit when
- * SQLite's aggregate stored-byte budget rejects an otherwise count-safe
- * request. The caller advances only after a successful page, so adaptive
- * paging cannot skip rows. */
+/** Retries the same keyset page with a smaller row limit when the byte budget rejects it.
+ * The caller advances only after a successful page, so no row is skipped. */
 async function queryStoragePage(
   storage: Storage,
   filter: QueryFilter,
@@ -430,9 +397,7 @@ async function scanFilteredPages(
     let rowsConsumedFromPage = 0;
     for (const row of rows) {
       const size = eventBytes(row);
-      // Always permit one row so a single large atom cannot pin the cursor
-      // forever. The SQLite adapter independently enforces its per-call byte
-      // ceiling before this layer receives rows.
+      // Always admit one row so a single large atom cannot pin the cursor.
       if (rowsScanned > 0 && bytesScanned + size > SEARCH_SCAN_MAX_BYTES) {
         break;
       }
@@ -455,11 +420,8 @@ async function scanFilteredPages(
       if (rowsScanned >= SEARCH_SCAN_MAX_ROWS || bytesScanned >= SEARCH_SCAN_MAX_BYTES) break;
     }
 
-    // A byte/row stop can happen in the middle of even a short final storage
-    // page. In that case the page length says nothing about end-of-history:
-    // the unconsumed suffix must remain reachable from `lastScanned` on the
-    // next request. The same rule takes precedence over a deeper storage-scan
-    // resume cursor, which may already be older than the hydrated page.
+    // A budget stop mid-page leaves a suffix that must stay reachable from `lastScanned`.
+    // This takes precedence over a deeper storage-scan resume cursor.
     const pagePartiallyConsumed = rowsConsumedFromPage < rows.length;
 
     if (storagePage.scanBudgetExhausted) {
@@ -517,16 +479,8 @@ function metadataValue(event: CaptureEvent, key: string): string | null {
   if (key === 'source') return event.source;
   const value = event.metadata?.[key];
   if (typeof value === 'string') return value;
-  // AC5 (item 112): legacy team-decision atoms predate `canonical_subject`
-  // and carry only `normalized_subject`. Fall back to `normalized_subject`
-  // so a `{canonical_subject}` filter (the drift/`loop` join path) still
-  // reaches them. Scoped strictly to team-decision atoms, identified by
-  // `metadata.decision_atom_type === 'team_decision'` (the source-equivalent
-  // discriminator the spec permits; using it keeps this tool layer from
-  // importing the ceo-slack-responder surface, which is not in the packed CLI
-  // closure). A signal atom or any other source carrying `normalized_subject`
-  // must NOT satisfy a `{canonical_subject}` filter via this fallback. New
-  // decision atoms carry `canonical_subject` directly and never reach here.
+  // Legacy team-decision atoms carry only `normalized_subject`. The fallback is limited to
+  // them: other atoms with `normalized_subject` must not match a `canonical_subject` filter.
   if (key === 'canonical_subject' && event.metadata?.['decision_atom_type'] === 'team_decision') {
     const fallback = event.metadata['normalized_subject'];
     return typeof fallback === 'string' ? fallback : null;
@@ -605,9 +559,6 @@ export async function searchMemories(
   assertIsoWithOffset('search_memories', 'since', since);
   assertIsoWithOffset('search_memories', 'until', until);
 
-  // Item 037 / AC3: validate + normalise repo_path before any storage call.
-  // Throwing here surfaces through the MCP envelope handler as `isError`
-  // (same pattern as the historical `search_memories: ` error prefix).
   let normalisedRepoPath: string | null = null;
   let resolvedRepoPath: ResolvedRepoPath | null = null;
   if (repo_path !== undefined) {
@@ -622,16 +573,10 @@ export async function searchMemories(
   const effectivePrefix =
     source_prefix ?? (source_app !== undefined ? SOURCE_APP_MAP[source_app] : undefined);
 
-  // Item 038 / AC0: validate + merge `metadata_match`. The storage seam ALSO
-  // enforces the whitelist (defense-in-depth — see `METADATA_MATCH_KEY_WHITELIST`
-  // in storage/interface.ts); the tool-layer check produces a clean, source-
-  // attributed isError envelope instead of letting the storage error bubble up.
   let storageMetadataMatch = storageMetadataMatchFrom(metadata_match);
   if (metadata_match !== undefined) {
     for (const [key, value] of Object.entries(metadata_match)) {
       if (!TOOL_METADATA_MATCH_KEYS.has(key)) {
-        // Dynamic whitelist interpolation (R2 #7): the error message can never
-        // drift behind the constant if the whitelist is extended.
         throw new Error(
           `search_memories: metadata_match contains non-whitelisted key '${key}'; allowed: ${Array.from(
             TOOL_METADATA_MATCH_KEYS,
@@ -644,8 +589,7 @@ export async function searchMemories(
     }
   }
   if (normalisedRepoPath !== null) {
-    // An explicit repo_root equality predicate must agree with the broader
-    // canonical-project filter. Equal values remain an idempotent AND.
+    // An explicit repo_root must agree with repo_path.
     const requestedRepoRoot = metadata_match?.['repo_root'];
     if (
       requestedRepoRoot !== undefined &&
@@ -655,8 +599,6 @@ export async function searchMemories(
         'search_memories: metadata_match.repo_root conflicts with repo_path; pass one or the other',
       );
     }
-    // Canonical project scoping is applied separately below. Keep an explicit
-    // metadata_match.repo_root only when the caller intentionally supplied it.
   }
 
   let before: { timestamp: string; id: string } | undefined;
@@ -664,20 +606,11 @@ export async function searchMemories(
     before = decodeCursor(cursor);
   }
 
-  // Keep migrated raw filesystem notifications out of semantic results. The
-  // shared helper prevents retrieval tools from drifting on this filter.
   const filter: QueryFilter = withFsExclusion({});
   if (source !== undefined) filter.source = source;
   if (effectivePrefix !== undefined) filter.source_prefix = effectivePrefix;
   if (source_app !== undefined) filter.source_family = source_app;
-  // 057a AC1 non-pollution: search_memories() with no filter MUST NOT
-  // return coord atoms by default — they're substrate plumbing, not
-  // user-facing knowledge. The dedicated exclusion lives here (NOT in
-  // the shared withFsExclusion helper — that would also block
-  // wait_for_new_turns(source_prefix="coord:") per AC4). The opt-in is
-  // an explicit source_prefix starting with "coord:" (forensic
-  // retrieval); a coord-targeted exact source filter or source_prefix
-  // also opts in.
+  // Coord atoms are excluded unless the caller asks for a `coord:` source or source_prefix.
   const coordExplicitlyRequested =
     (source !== undefined && source.startsWith('coord:')) ||
     (effectivePrefix !== undefined && effectivePrefix.startsWith('coord:'));
@@ -702,12 +635,8 @@ export async function searchMemories(
     metadata_match,
   );
 
-  // Two bounded paths through the result list:
-  //   (A) recency-only requests overfetch exactly one row in SQLite.
-  //   (B) requests needing a JS predicate scan fixed-size keyset pages until
-  //       limit+1 matches, end-of-window, or a hard rows/bytes/pages budget.
-  //       A budget stop returns a cursor at the last INSPECTED row, allowing
-  //       the caller to continue without reloading or skipping history.
+  // Recency-only requests overfetch one row. Requests needing a JS predicate scan bounded
+  // keyset pages; a budget stop returns a cursor at the last inspected row.
   const requiresFullWindowFilter =
     query !== undefined || metadata_match !== undefined || restrictToCurrentGranolaSignals;
   let kept: CaptureEvent[];
@@ -838,38 +767,20 @@ export async function searchMemories(
   return result;
 }
 
-// Single source-of-truth Zod shape for a captured atom in MCP tool responses.
-// Exported so any future retrieval tool can reuse the exact same atom shape —
-// keeps consumers stable when ECHO adds a tool.
 export const searchMatchSchema = z.object({
   id: z.string(),
   source: z.string(),
   timestamp: z.string(),
   content: z.string(),
-  // Optional — set by the wire-shape projector when content was clipped.
   bytes_elided: z.number().int().nonnegative().optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
-  // Optional — set by the wire-shape projector when one or more metadata
-  // values exceeded the per-key cap and were replaced by elision placeholders.
   metadata_bytes_elided: z.number().int().nonnegative().optional(),
   metadata_keys_elided: z.array(z.string()).optional(),
   metadata_keys_omitted: z.number().int().nonnegative().optional(),
-  // V1.5.6.1 — optional, set when one or more metadata values were
-  // RESHAPED to a smaller useful representation (e.g. tool_calls → name
-  // trajectory). Distinct semantics from metadata_keys_elided.
   metadata_keys_projected: z.array(z.string()).optional(),
-  // V1.6 (item 030) — additive trust signal that unifies BOTH per-field
-  // caps AND projector reshapes in one place. ALWAYS present (possibly
-  // []). Vocabulary: "source" (serialized source cap fired), "content"
-  // (content cap fired), "metadata.<k>" (per-key cap fired — value
-  // opaqued), "metadata.<k>:projected" (projector reshaped — value
-  // reformatted, not clipped).
   truncations: z.array(z.string()),
 });
 
-// outputSchema for `tools/list` advertisement and structured-content
-// validation by the SDK. Mirrors SearchResult; matches use `z.unknown()` for
-// the optional metadata bag (its shape varies per source).
 const searchMemoriesOutputSchema = {
   matches: z.array(searchMatchSchema),
   total_returned: z.number(),
@@ -889,7 +800,6 @@ const searchMemoriesOutputSchema = {
       .record(z.string(), z.union([z.string(), z.array(z.string()).nonempty()]))
       .nullable(),
   }),
-  // V1.5.7 (Gap 6): non-blocking advisories. Always present (possibly empty).
   warnings: z.array(z.string()),
 };
 
@@ -942,19 +852,12 @@ export function registerSearchMemories(server: McpServer, storage: Storage): voi
         result = await searchMemories(storage, input as SearchMemoriesParams);
       } catch (err) {
         if (err instanceof CursorDecodeError) {
-          // MCP semantics: tool errors are signalled by isError:true on the
-          // result envelope — NOT by a JSON-RPC validation rejection. We
-          // deliberately omit `structuredContent` because the success
-          // outputSchema's `next_cursor: nullable string` cannot represent
-          // the error variant.
+          // No structuredContent: the success outputSchema cannot represent the error variant.
           return {
             isError: true,
             content: [{ type: 'text', text: err.message }],
           };
         }
-        // Item 037 / AC3: repo_path validation errors surface through the
-        // same `isError` envelope (one consistent pattern across retrieval
-        // tools — see `src/mcp/util/repo-path.ts`).
         if (err instanceof Error && err.message.startsWith('search_memories: ')) {
           return {
             isError: true,

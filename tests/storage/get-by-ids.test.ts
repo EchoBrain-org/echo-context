@@ -3,9 +3,7 @@ import type { CaptureEvent, Storage } from '../../src/storage/interface.js';
 import { MemoryStorage } from '../../src/storage/memory.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 
-// Run the same suite against both storage backends so the order-preserving
-// + missing-id-drops contract is enforced uniformly. Required by item 030
-// (V1.6 `get_atoms` MCP tool depends on Storage.getByIds).
+// Run the same suite against both storage backends.
 
 function eventInput(
   overrides: Partial<Omit<CaptureEvent, 'id'>> = {},
@@ -41,8 +39,6 @@ for (const backend of backends) {
     });
 
     it('returns empty array for empty input without hitting storage', async () => {
-      // No append; verifies getByIds([]) is a fast no-op even when the store
-      // is empty, mirroring the get_atoms contract.
       const out = await store.getByIds([]);
       expect(out).toEqual([]);
     });
@@ -52,9 +48,7 @@ for (const backend of backends) {
       const id2 = await store.append(eventInput({ content: 'second' }));
       const id3 = await store.append(eventInput({ content: 'third' }));
 
-      // Request in reverse-of-insertion order — both backends MUST honour
-      // it. The SQLite naive impl returns IN-clause rows in storage order,
-      // not request order; the explicit reorder closes that gap.
+      // Request in reverse-of-insertion order.
       const out = await store.getByIds([id3, id1, id2]);
       expect(out.map((e) => e.content)).toEqual(['third', 'first', 'second']);
       expect(out.map((e) => e.id)).toEqual([id3, id1, id2]);
@@ -75,7 +69,6 @@ for (const backend of backends) {
       const fakeId = '00000000-0000-0000-0000-000000000000';
 
       const out = await store.getByIds([fakeId, id2, id1]);
-      // Missing ids are dropped; surviving ids stay in input order.
       expect(out.map((e) => e.content)).toEqual(['b', 'a']);
     });
 
@@ -108,9 +101,7 @@ for (const backend of backends) {
     });
 
     it('handles duplicates in input by returning the event multiple times', async () => {
-      // The contract is "events in input order"; if the caller passes the
-      // same id twice they get two copies. Documented as such so get_atoms
-      // can rely on `len(out) === len(input) - drops`.
+      // The same id passed twice yields two copies.
       const id1 = await store.append(eventInput({ content: 'dup' }));
       const out = await store.getByIds([id1, id1, id1]);
       expect(out).toHaveLength(3);

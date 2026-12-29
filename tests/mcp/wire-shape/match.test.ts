@@ -106,15 +106,11 @@ describe('projectMatch — per-metadata-value cap', () => {
         },
       }),
     );
-    // V1.5.6.1: tool_calls is now PROJECTED to its name trajectory
-    // (preserving workflow shape) instead of being opaqued out. Small
-    // structured neighbours still pass through verbatim.
     expect(m.metadata).toBeDefined();
     expect(m.metadata!['session_id']).toBe('abc');
     expect(m.metadata!['git_state']).toEqual({ branch: 'main' });
     expect(m.metadata!['tool_calls']).toEqual(Array(50).fill('Bash'));
     expect(m.metadata!['tool_calls_by_name']).toEqual({ Bash: 50 });
-    // Projected, not elided — distinct semantic.
     expect(m.metadata_keys_projected).toEqual(['tool_calls']);
     expect(m.metadata_keys_elided).toBeUndefined();
     expect(m.metadata_bytes_elided).toBeGreaterThan(0);
@@ -178,9 +174,6 @@ describe('projectMatch — truncations vocabulary (V1.6 item 030)', () => {
   });
 
   it('projector reshape (tool_calls) → truncations contains "metadata.<key>:projected" (NOT "metadata.<key>")', () => {
-    // Critical: the :projected suffix lets consumers distinguish
-    // "this got clipped" from "this got rewritten by a known projector
-    // with a documented schema."
     const big_tool_calls = Array.from({ length: 30 }, () => ({
       name: 'Bash',
       args: 'a'.repeat(2_000),
@@ -214,9 +207,6 @@ describe('projectMatch — truncations vocabulary (V1.6 item 030)', () => {
 
 describe('projectMatch — realistic-density envelope', () => {
   it('10 matches, each carrying 100KB tool_calls (the 16:14 PDT failure mode), serialize under 25k bytes', () => {
-    // Reproduce the live failure: substring-grep over a busy Codex window
-    // returns ~10 matches, each atom carries ~100KB tool_calls metadata
-    // alongside ~1KB content. Pre-projector this overflowed at 305k chars.
     const matches = Array.from({ length: 10 }, (_, i) =>
       projectMatch(
         ev({
@@ -224,7 +214,7 @@ describe('projectMatch — realistic-density envelope', () => {
           source: `fs:/Users/redacted/.codex/sessions/rollout-${i}.jsonl`,
           timestamp: `2026-05-08T22:00:${i.toString().padStart(2, '0')}.000Z`,
           content: `USER: question ${i} about JSON-RPC\n\nASSISTANT: long answer about ` +
-            'm'.repeat(600), // ~640 chars of content (well under match_content cap)
+            'm'.repeat(600),
           metadata: {
             session_id: `019e09${i}d`,
             turn_index: i,
@@ -236,32 +226,21 @@ describe('projectMatch — realistic-density envelope', () => {
               args: 'a'.repeat(2_000),
               output: 'b'.repeat(1_000),
               call_id: `c_${j}`,
-            })), // ~95KB serialized — the dominant byte source pre-fix
+            })),
           },
         }),
       ),
     );
     const envelope = JSON.stringify({ matches });
     expect(envelope.length).toBeLessThan(25_000);
-    // V1.5.6.1: every match's tool_calls is now PROJECTED to a name
-    // trajectory (workflow shape preserved), not opaqued out.
     expect(matches.every((m) => m.metadata_keys_projected?.includes('tool_calls'))).toBe(
       true,
     );
-    // Trajectory survives — first match's tool_calls is the 30-entry
-    // exec_command sequence.
     expect(matches[0]!.metadata!['tool_calls']).toEqual(Array(30).fill('exec_command'));
     expect(matches[0]!.metadata!['tool_calls_by_name']).toEqual({ exec_command: 30 });
   });
 
   it('V1.5.6.1: tool_calls trajectory preserves the workflow shape across MIXED tool names', () => {
-    // The whole point of the trajectory: a consumer should be able to
-    // infer agent intent from the ordered name list. e.g.
-    // "git_status → Read → Read → Edit → Bash → git_commit" reads as
-    // "the agent investigated, read two files, edited one, ran tests,
-    // committed." Pre-V1.5.6.1 the consumer got tool_call_total: 6 — a
-    // useless count. Post: the trajectory + histogram answer "what was
-    // the agent doing?".
     const m = projectMatch(
       ev({
         metadata: {

@@ -89,9 +89,8 @@ function validationError(validate: ValidateFunction): string {
   return ajv.errorsText(validate.errors, { separator: '; ' });
 }
 
-/** The service-v1 atom schema is frozen independently of the internal
- * normalization model. Keep this as an explicit allowlist projection so new
- * internal context fields cannot accidentally break the committed HTTP API. */
+/** service-v1 atoms are a frozen allowlist projection, so new internal fields cannot
+ * leak into the HTTP API. */
 function projectServiceV1Atom(atom: NormalizedContextEvent): NormalizedContextEvent {
   const projected: NormalizedContextEvent = {
     schema_version: atom.schema_version,
@@ -196,9 +195,7 @@ function projectServiceV1Clusters(
   return { ...response, atoms };
 }
 
-/** The MCP result can evolve additively, but service-v1 is a frozen external
- * contract. Keep continuation-only MCP fields out of the HTTP response until a
- * separately versioned service contract explicitly adopts them. */
+/** Continuation-only MCP fields stay out of the frozen service-v1 response. */
 function projectServiceV1GetAtoms({ result, unreturned_ids }: GetAtomsPage): unknown {
   return {
     schema_version: result.schema_version,
@@ -225,7 +222,6 @@ function sendContractResponse(
   sendJson(response, 200, value);
 }
 
-/** Handle the committed loopback service API on the same authority socket. */
 export async function handleServiceApi(
   request: IncomingMessage,
   response: ServerResponse,

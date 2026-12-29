@@ -92,9 +92,7 @@ export interface LaunchdInstallOptions {
   replace?: boolean;
   start?: boolean;
   cliPath: string;
-  /** Reviewed package-manifest digest emitted by the exact-artifact smoke. */
   expectedArtifactDigest: string;
-  /** SHA-256 of the exact reviewed promotion receipt bytes. */
   expectedPromotionReceiptDigest: string;
   config: ContextRuntimeConfig;
   healthTimeoutMs?: number;
@@ -180,8 +178,8 @@ export async function executeConfirmedStop<T>(ops: ConfirmedStopOps<T>): Promise
 
 export type AcceptedAuthority = 'legacy' | 'next' | 'ambiguous';
 
-/** Machine-readable transaction failure. Callers must persist a terminal
- * receipt only for a positively accepted authority. */
+/** Callers must persist a terminal receipt only for a positively accepted
+ * authority. */
 export class AuthorityTransactionError extends Error {
   readonly operation: 'cutover' | 'rollback' | 'recover';
   readonly acceptedAuthority: AcceptedAuthority;
@@ -567,9 +565,9 @@ function runLaunchctl(args: string[], allowMissing = false): void {
   throw new Error(`launchctl ${args[0] ?? ''} failed${detail.length > 0 ? `: ${detail}` : ''}`);
 }
 
-/** Load a launchd definition and explicitly request its first run. RunAtLoad
- * is retained as declarative policy, but `bootstrap` alone is not an
- * immediate-start contract on every supported macOS launchd. */
+/** Load a launchd definition and explicitly request its first run:
+ * `bootstrap` alone does not guarantee an immediate start on every
+ * supported macOS. */
 export function bootstrapAndKickstartLaunchdAgent(
   label: string,
   plistPath: string,
@@ -1300,9 +1298,9 @@ function verifyRecordedLegacyState(
 }
 
 /**
- * Transfer port/runtime authority from a preserved legacy launch agent to the
- * exact echo-context artifact. The legacy plist is never deleted and is
- * restored to its recorded running or stopped state if installation or health
+ * Transfer authority from a preserved legacy launch agent to the
+ * echo-context artifact. The legacy plist is never deleted and is restored
+ * to its recorded running or stopped state if installation or health
  * acceptance fails.
  */
 async function cutoverLaunchdAgentUnlocked(

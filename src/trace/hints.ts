@@ -26,10 +26,8 @@ interface PendingHint {
   confidence: Confidence;
 }
 
-// `enrichHints` assumes atoms are sorted ascending by `time.occurred_at`.
-// Resolution scans only forward (atoms with later index) and terminates on
-// the first match. Per spec: per-rule scan is cluster-agnostic — resolution
-// depends only on the input atom list.
+// Assumes atoms are sorted ascending by `time.occurred_at`. Resolution scans
+// forward only and stops at the first match.
 export function enrichHints(
   atoms: NormalizedContextEvent[],
 ): OpenLoopHintEnriched[] {
@@ -92,12 +90,11 @@ function findResolver(
     case 'contains_todo':
       return findResolverTodo(hintAtom, atoms, hintIndex);
     case 'explicit_followup':
-      // R1.FU is conservative — never auto-resolves in V1.
       return undefined;
   }
 }
 
-// R1.Q: a later non-question turn in the same conversation.
+// A later non-question turn in the same conversation.
 function findResolverQ(
   hintAtom: NormalizedContextEvent,
   atoms: NormalizedContextEvent[],
@@ -117,7 +114,7 @@ function findResolverQ(
   return undefined;
 }
 
-// R1.AQ: a later user-role turn in the same conversation, non-empty after trim.
+// A later user-role turn in the same conversation, non-empty after trim.
 function findResolverAQ(
   hintAtom: NormalizedContextEvent,
   atoms: NormalizedContextEvent[],
@@ -135,8 +132,8 @@ function findResolverAQ(
   return undefined;
 }
 
-// R1.TODO: a later atom whose state.delta.artifact_id matches a file artifact
-// id on the hint atom.
+// A later atom whose state.delta.artifact_id matches a file artifact id on
+// the hint atom.
 function findResolverTodo(
   hintAtom: NormalizedContextEvent,
   atoms: NormalizedContextEvent[],
@@ -234,7 +231,6 @@ function surroundingPhrase(
   matchStart: number,
   matchLen: number,
 ): string {
-  // Take the line containing the match, trimmed
   const before = source.lastIndexOf('\n', matchStart - 1);
   const after = source.indexOf('\n', matchStart + matchLen);
   const start = before === -1 ? 0 : before + 1;

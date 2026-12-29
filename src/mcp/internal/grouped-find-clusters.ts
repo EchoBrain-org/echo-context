@@ -417,8 +417,7 @@ export async function findGroupedClusters(
     assertCursorOnly(params);
     cursor = decodeDiscoveryCursor(params.cursor);
   } else {
-    // Preserve the established validation error for an invalid view even
-    // though grouped headers intentionally have one fixed lean projection.
+    // Validated only; grouped headers have one fixed projection.
     validateView(params.view);
   }
 

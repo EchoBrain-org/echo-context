@@ -1,11 +1,6 @@
-// B2 (continuation-parameter trap) — runtime unknown-key rejection at the
-// REAL MCP boundary. The 0.1.0-beta.5 audit proved unknown top-level input
-// keys were silently accepted and stripped before the handler, so a caller
-// following the old description literally (`membership_cursor: ...` as an
-// input key) silently lost continuation and got a legacy-shaped listing.
-// These tests go through startMcpServer + a real SDK client so they verify
-// the rejection actually fires in the SDK validation path — not merely that
-// the published schema text says `additionalProperties: false`.
+// Unknown top-level input keys must be rejected at the real MCP boundary.
+// These tests go through startMcpServer and a real SDK client, so they
+// verify the SDK validation path and not only the published schema text.
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -42,11 +37,8 @@ async function withClient<T>(url: string, fn: (client: Client) => Promise<T>): P
   }
 }
 
-// The server rejects with JSON-RPC InvalidParams (-32602); the SDK client
-// re-presents that as a resolved `{ isError: true }` envelope whose text
-// carries the validation message. Either surface is a loud failure — this
-// helper accepts both so the assertion tracks the rejection, not the SDK
-// client's presentation choice.
+// The server rejects with InvalidParams (-32602); the SDK client may present
+// that as a resolved `{ isError: true }` envelope. Accept both.
 async function callExpectingValidationError(
   client: Client,
   name: string,
@@ -91,7 +83,7 @@ async function seedProjectTurn(
 }
 
 // Minimal schema-valid arguments per tool, so appending one bogus key is the
-// ONLY reason a call may be rejected.
+// only reason a call may be rejected.
 const MINIMAL_VALID_ARGS: Record<string, Record<string, unknown>> = {
   echo_ping: {},
   search_memories: {},

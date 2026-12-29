@@ -4,8 +4,7 @@ import { dirname, join } from 'node:path';
 import { Ajv } from 'ajv';
 import { describe, expect, it } from 'vitest';
 
-// AC6 — the exact 217/110/107 raw-object inventory and disposition allowlists.
-// Runs the operator audit + parity verifier against the pinned source, and
+// Runs the operator audit and parity verifier against the pinned source, and
 // validates every provenance document against its committed schema.
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 describe('AC6 — parity matrix + source inventory', () => {
@@ -41,9 +40,8 @@ describe('AC6 — parity matrix + source inventory', () => {
   });
 });
 
-// AC6 F5 — the rewrite-replay verifier is fail-closed: an authored whole-blob
-// substitution, an incomplete/mismatched replay, and an omitted descriptor must
-// all be REJECTED. These mutation fixtures exercise check-parity's real logic.
+// Mutation fixtures: a whole-blob substitution, an incomplete or mismatched
+// replay, and an omitted descriptor must all be rejected.
 type CheckParity = {
   applyUnifiedDiff: (source: string, patch: string) => string;
   sha256: (buf: Buffer) => string;
@@ -59,7 +57,6 @@ const importCheckParity = (): Promise<CheckParity> =>
 describe('AC6 — rewrite replay + anti-whole-blob + target-OID enforcement (mutation fixtures)', () => {
   const source = 'line1\nline2\nline3\nline4\nline5\n';
   const b = (s: string) => Buffer.from(s, 'utf8');
-  // a complete, valid rewritten row for `target`, given a reproducing patch.
   const validRow = (cp: CheckParity, patch: string, target: string) => ({
     path: 'x',
     replay_patch: patch,

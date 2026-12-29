@@ -1,17 +1,3 @@
-// Shared clipping helpers for the wire-shape projectors. Two operations:
-//
-//  - clipJsonString: head + elision-marker + tail under a serialized-JSON
-//    budget; returns the byte count that was dropped.
-//
-//  - clipMetadataValues: per-KEY and whole-object caps for metadata. It
-//    replaces an oversized value with `{__elided: true, original_size: N}`,
-//    then retains a deterministic bounded key set. Tracks bytes dropped and
-//    aggregate omitted-key count. Surfaced by
-//    Bug A2 (2026-05-08 16:14 PDT): the codex extractor's `tool_calls`
-//    array is the dominant byte source on heavy turns, but small
-//    structured neighbours (git_state, session_id) should pass through
-//    verbatim — per-key beats total-metadata for that reason.
-
 import { jsonByteLength, utf8ByteLength } from './bytes.js';
 
 const METADATA_PRIORITY = new Map(
@@ -39,9 +25,6 @@ function compareMetadataKeys(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-/** Standard elision marker. Recognisable to both human and programmatic
- *  readers; the `bytes_elided` field on the projected shape is the
- *  canonical machine reading. */
 function marker(elidedBytes: number): string {
   return `\n…[${elidedBytes} bytes elided]…\n`;
 }
@@ -78,9 +61,8 @@ function takeUtf8Suffix(value: string, byteBudget: number): string {
   return out;
 }
 
-/** Head + tail UTF-8 clip with an explicit elision marker. `cap` applies
- *  to retained source bytes; the small marker is additive. Code points are
- *  never split. Returns the original string verbatim when it fits. */
+/** Head + tail clip. `cap` applies to retained source bytes; the marker is additive.
+ *  Code points are never split. */
 function clipString(s: string, cap: number): ClipResult {
   const originalBytes = utf8ByteLength(s);
   if (originalBytes <= cap) return { value: s, bytes_elided: 0 };
@@ -90,10 +72,7 @@ function clipString(s: string, cap: number): ClipResult {
   return { value: head + marker(bytes_elided) + tail, bytes_elided };
 }
 
-/** Keep as much of a string as its serialized JSON budget holds. Escapes
- * (backslashes, control characters) and the marker cost wire bytes beyond the
- * retained source bytes, so the retained size shrinks by the measured
- * overshoot until the clipped value fits. */
+/** Clips to a serialized JSON budget; escapes and the marker count against it. */
 export function clipJsonString(value: string, jsonBudget: number): ClipResult {
   if (jsonByteLength(value) <= jsonBudget) return { value, bytes_elided: 0 };
   for (let retainedBytes = jsonBudget; ; ) {
@@ -108,17 +87,13 @@ export interface ClippedMetadata {
   metadata: Record<string, unknown>;
   /** Sum of per-key bytes dropped (after subtracting the placeholder size). */
   bytes_elided: number;
-  /** Names of keys whose values exceeded the cap and were replaced. */
   keys_elided: string[];
-  /** Number of keys omitted by the whole-object/key-count budget. Names are
-   *  deliberately not returned: an omitted-name list could recreate the
-   *  same unbounded response. */
+  /** Count only: names are not returned, so the signal stays bounded. */
   keys_omitted: number;
 }
 
-/** Per-key plus whole-object clip. Keys are considered lexicographically so
- *  the retained subset is deterministic even if adapter insertion order
- *  changes. Values that fail to serialize are counted as omitted. */
+/** Per-key plus whole-object clip. Keys are taken in lexicographic order so the retained
+ *  subset is deterministic. Values that fail to serialize count as omitted. */
 export function clipMetadataValues(
   metadata: Record<string, unknown> | undefined,
   valueCap: number,

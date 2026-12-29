@@ -50,11 +50,6 @@ function assertLoopbackHost(host: string): void {
   }
 }
 
-/**
- * Resolve the complete daemon configuration from explicit environment values.
- * The package intentionally has no dependency on Project_echo's configuration
- * or secrets: a copied database is the only state transferred during cutover.
- */
 export function resolveContextRuntimeConfig(
   env: NodeJS.ProcessEnv = process.env,
 ): ContextRuntimeConfig {

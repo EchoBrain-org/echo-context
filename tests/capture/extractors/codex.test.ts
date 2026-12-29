@@ -189,8 +189,6 @@ class RewriteAfterFirstTurnCheckpointStorage extends MemoryStorage {
   }
 }
 
-// ─── JSONL line builders matching Codex's wire format ───────────────────────
-
 interface CodexLine {
   timestamp: string;
   type: string;
@@ -456,8 +454,6 @@ function agentMessage(
   };
 }
 
-// ─── Pure parser tests ──────────────────────────────────────────────────────
-
 describe("extractCodexTurns (pure)", () => {
   let dir: string;
   let path: string;
@@ -495,7 +491,6 @@ describe("extractCodexTurns (pure)", () => {
     writeJsonl(path, [meta, userMsg("hi")]);
     const r = await extractCodexTurns(path, 0);
     expect(r.turns).toHaveLength(0);
-    // Metadata is durable, while the pending user remains unread for restart.
     expect(r.newOffset).toBe(Buffer.byteLength(`${JSON.stringify(meta)}\n`));
   });
 
@@ -548,7 +543,6 @@ describe("extractCodexTurns (pure)", () => {
     });
     expect(first.newOffset).toBe(first.turns[0]!.byte_offset);
     expect(first.newOffset).toBe(first.readSnapshot!.through_offset);
-    // The open turn carried between passes is identity only, never text.
     expect(first.open).toMatchObject({
       user_turn_id: turnId,
       assistant_turn_id: turnId,
@@ -591,14 +585,12 @@ describe("extractCodexTurns (pure)", () => {
       userMsg("hi", "2026-05-01T10:00:01.000Z", turnId),
     ]);
     utimesSync(path, quietSince, quietSince);
-    // A prompt with no reply yet is not a segment, however quiet the file.
     expect((await extractCodexTurns(path, 0)).turns).toEqual([]);
 
     appendJsonl(path, [
       assistantMsg("first part", "2026-05-01T10:00:02.000Z", turnId),
       functionCall("shell", "{}", "call_9"),
     ]);
-    // Fresh writes: the turn may still be growing, so nothing is stored.
     expect((await extractCodexTurns(path, 0)).turns).toEqual([]);
 
     utimesSync(path, quietSince, quietSince);
@@ -622,7 +614,6 @@ describe("extractCodexTurns (pure)", () => {
       lastKnownCodex: quiet.codex!,
     };
 
-    // Nothing new: the stored segment is not stored again.
     expect(
       await extractCodexTurns(path, quiet.newOffset, resume),
     ).toMatchObject({ turns: [], newOffset: quiet.newOffset });
@@ -639,7 +630,6 @@ describe("extractCodexTurns (pure)", () => {
       assistant_message: "second part",
       logical_turn_id: turnId,
       cwd: "/Users/x/proj",
-      // The output of the tool call the first segment stored.
       tool_calls: [{ name: "shell", call_id: "call_9", output: "done" }],
     });
     expect(rest.open).toBeUndefined();
@@ -670,7 +660,7 @@ describe("extractCodexTurns (pure)", () => {
       sessionMeta(),
       userMsg("q1", "2026-05-01T10:00:01Z"),
       assistantMsg("a1", "2026-05-01T10:00:02Z"),
-      userMsg("q2"), // closes the first cluster
+      userMsg("q2"),
     ]);
     const r = await extractCodexTurns(path, 0);
     expect(r.turns).toHaveLength(1);
@@ -681,8 +671,6 @@ describe("extractCodexTurns (pure)", () => {
       cwd: "/Users/x/proj",
       had_tool_use: false,
     });
-    // Offset advanced past the first assistant line. Exact value is asserted in
-    // the dedicated byte-offset progression test below.
     expect(r.newOffset).toBeGreaterThan(0);
   });
 
@@ -693,7 +681,7 @@ describe("extractCodexTurns (pure)", () => {
       assistantMsg("thinking…"),
       assistantMsg("I see the issue"),
       assistantMsg("here is the fix"),
-      userMsg("thanks"), // closes the cluster
+      userMsg("thanks"),
     ]);
     const r = await extractCodexTurns(path, 0);
     expect(r.turns).toHaveLength(1);
@@ -754,7 +742,7 @@ describe("extractCodexTurns (pure)", () => {
       assistantMsg("a1b"),
       userMsg("q2"),
       assistantMsg("a2"),
-      userMsg("q3"), // closes cluster 2
+      userMsg("q3"),
     ]);
     const r = await extractCodexTurns(path, 0);
     expect(r.turns).toHaveLength(2);
@@ -814,7 +802,7 @@ describe("extractCodexTurns (pure)", () => {
       sessionMeta(),
       userMsg("q1"),
       assistantMsg("a1"),
-      userMsg("q2"), // closes cluster 1
+      userMsg("q2"),
     ]);
     const pass1 = await extractCodexTurns(path, 0);
     expect(pass1.turns).toHaveLength(1);
@@ -823,7 +811,7 @@ describe("extractCodexTurns (pure)", () => {
     appendJsonl(path, [
       assistantMsg("a2a"),
       assistantMsg("a2b"),
-      userMsg("q3"), // closes cluster 2
+      userMsg("q3"),
     ]);
     const pass2 = await extractCodexTurns(path, offsetAfterPass1);
     expect(pass2.turns).toHaveLength(1);
@@ -881,8 +869,6 @@ describe("extractCodexTurns (pure)", () => {
     const r = await extractCodexTurns(path, 0);
     expect(r.turns[0]?.session_id).toBe("019de2b0-6551-7682-a51b-2affaa0a7bbf");
   });
-
-  // ─── Tier-1 metadata: session_meta + turn_context extras ──────────────────
 
   it("extracts git metadata from session_meta.payload.git", async () => {
     writeJsonl(path, [
@@ -2361,7 +2347,6 @@ describe("extractCodexTurns (pure)", () => {
   it("retains thread lineage even when session config fields are absent", async () => {
     const importedPath = join(dir, "session-without-config.jsonl");
     writeJsonl(importedPath, [
-      // session_meta with cwd only — no source/cli_version/git
       {
         timestamp: "2026-05-01T10:00:00.000Z",
         type: "session_meta",
@@ -2518,8 +2503,6 @@ describe("extractCodexTurns (pure)", () => {
     expect(pass2.turns[0]?.codex).toBeUndefined();
     expect(pass2.turns[0]?.observation_kind).toBe("unknown");
   });
-
-  // ─── Tier-3 metadata: tool_calls + thinking ────────────────────────────────
 
   it("extracts tool_calls with name + args + output, matching by call_id", async () => {
     writeJsonl(path, [
@@ -2681,7 +2664,6 @@ describe("extractCodexTurns (pure)", () => {
       turnContext({ model: "gpt-5.4", effort: "medium" }),
       userMsg("q1"),
       assistantMsg("a1"),
-      // model changed between turns (rare but legal)
       turnContext({ model: "gpt-5.5", effort: "xhigh" }),
       userMsg("q2"),
       assistantMsg("a2"),
@@ -2695,8 +2677,6 @@ describe("extractCodexTurns (pure)", () => {
     expect(r.turns[1]?.codex?.reasoning_effort).toBe("xhigh");
   });
 });
-
-// ─── Lifecycle / integration tests ──────────────────────────────────────────
 
 describe("startCodexExtractor (lifecycle + integration)", () => {
   let dir: string;
@@ -2752,10 +2732,8 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
   });
 
   it("processes pre-existing JSONL files at boot (catches sessions written before daemon start)", async () => {
-    // Pre-create a complete cluster (closed by a second user line) BEFORE
-    // the extractor starts. With ignoreInitial:true and offset-map only
-    // populated from prior storage, this file would otherwise be silently
-    // skipped — same shape as the Claude Code subagent gap.
+    // A complete cluster created before the extractor starts must be picked up
+    // by the boot scan.
     writeJsonl(path, [
       sessionMeta(),
       userMsg("q1"),
@@ -2765,8 +2743,6 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
 
     handle = await startCodexExtractor(storage, { sessionsPrefix });
 
-    // No further file changes — the file is frozen, like a finished
-    // codex session that ended before this daemon boot.
     await waitFor(async () => (await storage.count()) >= 1);
 
     const events = await storage.query({ order: "asc" });
@@ -2941,7 +2917,6 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     const activeCheckpoint = await checkpointOf();
     expect(activeCheckpoint?.position).toBe(firstSegmentEnd);
     expect(activeCheckpoint?.state).not.toHaveProperty("jsonl_raw_fallback");
-    // The open turn rides in the checkpoint as identity, never as text.
     expect(activeCheckpoint?.state["jsonl_open_turn"]).toMatchObject({
       assistant_turn_id: turnId,
     });
@@ -3084,7 +3059,6 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
       turnId,
       undefined,
     ]);
-    // Segments of one turn stay apart in grouped discovery.
     const projected = projectLogicalTurns(
       events.map((event) => normalizeEvent(event)!),
     );
@@ -3253,7 +3227,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
       sessionMeta(),
       userMsg("q1"),
       assistantMsg("a1"),
-      userMsg("q2"), // closes the cluster
+      userMsg("q2"),
     ]);
     await waitFor(async () => (await storage.count()) >= 1);
     const events = await storage.query({ order: "asc" });
@@ -3626,7 +3600,6 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     ).toHaveLength(1);
   });
 
-  // Regression: rapid in-place appends elude FSEvents; polling must catch them.
   it("captures every turn from rapid back-to-back appends within the polling interval", async () => {
     handle = await startCodexExtractor(storage, { sessionsPrefix });
     writeJsonl(path, [
@@ -3639,8 +3612,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     appendJsonl(path, [userMsg("q3"), assistantMsg("a3"), taskComplete()]);
     await waitFor(async () => (await storage.count()) >= 3, 4000);
     const events = await storage.query({ order: "asc" });
-    // Item 025: deterministic id-ASC tie-break on same-ms timestamps —
-    // rapid back-to-back appends can collide on timestamp. Compare as a set.
+    // Rapid appends can collide on timestamp, so compare as a set.
     expect(new Set(events.map((e) => e.content))).toEqual(
       new Set([
         "USER: q1\n\nASSISTANT: a1",
@@ -4261,9 +4233,8 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
 
     const events = await storage.query({ order: "asc" });
     expect(events).toHaveLength(2);
-    // Item 025: deterministic id-ASC tie-break on same-second timestamps
-    // means events[i] is no longer guaranteed to follow turn_index. Identify
-    // by metadata.turn_index.
+    // Same-second timestamps tie-break on id, so identify by
+    // metadata.turn_index.
     const byTurn = new Map(
       events.map((e) => [
         (e.metadata as Record<string, unknown>)["turn_index"] as number,
@@ -4314,9 +4285,6 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
   });
 
   it("does not re-append already-stored turns when a mid-batch append throws (per-turn offset checkpoint)", async () => {
-    // Bug A: turns are appended one-by-one but the offset map was only
-    // persisted after the loop. A throw on turn 2 left the offset at the
-    // pre-batch position, so the next change event re-appended turn 1.
     const flaky = new MidBatchFailingStorage("ASSISTANT: a2");
     handle = await startCodexExtractor(flaky, { sessionsPrefix });
 
@@ -4331,11 +4299,9 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
       userMsg("q3"),
     ]);
 
-    // Turn 1 lands; turn 2 throws mid-batch and surfaces as handler_error.
     await waitFor(async () => (await flaky.count()) >= 1);
     await waitFor(() => captured.writes.join("").includes("handler_error"));
 
-    // A later append triggers the next handler run; appends now succeed.
     appendJsonl(path, [assistantMsg("a3"), userMsg("q4")]);
     await waitFor(async () => (await flaky.count()) >= 3);
 

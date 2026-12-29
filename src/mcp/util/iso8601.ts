@@ -1,7 +1,5 @@
-// Timestamp inputs to the MCP retrieval tools must carry an explicit UTC
-// offset. An offset-less string parses as local time, which silently shifts
-// the window on a non-UTC machine and, in the `wait_for_new_turns`
-// `since = next_since` loop, becomes a future watermark that hides new turns.
+// Timestamp inputs must carry an explicit UTC offset; an offset-less string parses as
+// local time.
 
 import { z } from 'zod';
 

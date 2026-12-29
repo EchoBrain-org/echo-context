@@ -587,7 +587,7 @@ describe('SqliteStorage exclude_metadata_surface filter (item 022 Bug C)', () =>
       source: 'fs:/Users/zhen/.claude/projects/abc/s.jsonl',
       timestamp: '2026-05-08T10:00:00.000Z',
       content: 'turn-pair',
-      metadata: { session_id: 'abc' }, // no surface
+      metadata: { session_id: 'abc' },
     });
     await store.append({
       source: 'fs:/Users/zhen/file.txt',
@@ -660,12 +660,8 @@ describe('SqliteStorage composite-key ordering + cursor pagination (item 025)', 
   it('query({}) on same-ms-tied rows returns deterministic id-DESC order across 10 runs', async () => {
     const ts = '2026-05-08T12:00:00.000Z';
     await seedSameMs(ts, 5);
-    // Take a baseline ordering and assert it does not change across 10
-    // consecutive runs. Pre-fix the order was undefined (non-deterministic
-    // tie-break inside SQLite); post-fix it must be stable id-DESC.
     const baseline = (await store.query({})).map((e) => e.id);
     expect(baseline).toHaveLength(5);
-    // Confirm it's actually sorted id-DESC.
     expect(baseline).toEqual([...baseline].sort().reverse());
     for (let i = 0; i < 10; i++) {
       const next = (await store.query({})).map((e) => e.id);
@@ -691,14 +687,10 @@ describe('SqliteStorage composite-key ordering + cursor pagination (item 025)', 
         }),
       );
     }
-    // ids[3] is the 4th-appended (timestamp 12:03:00). Asking for rows
-    // strictly older than (12:03:00, ids[3]) should yield only the 3 earlier
-    // events under DESC ordering.
     const r = await store.query({
       before: { timestamp: '2026-05-08T12:03:00.000Z', id: ids[3]! },
     });
     expect(r).toHaveLength(3);
-    // DESC: 12:02 → 12:01 → 12:00
     expect(r.map((e) => e.content)).toEqual(['c-2', 'c-1', 'c-0']);
   });
 

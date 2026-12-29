@@ -11,14 +11,10 @@ import {
   resetRecentMcpCallLogForTests,
 } from '../../src/mcp/request-log.js';
 
-// 067 AC3 — Mechanism pin for the atomic tmp-then-rename write contract.
 // `node:fs` ESM namespace properties are non-configurable in Node 22, so
-// `vi.spyOn(fs, 'writeFileSync')` throws "Cannot redefine property". The
-// spec ("or equivalent module-level spy") permits this `vi.mock` factory
-// — it wraps `writeFileSync` / `renameSync` with vi.fn delegates that
-// pass through to the real fs while letting the assertion test observe
-// invocation order and arguments. All other fs functions (mkdtempSync,
-// readFileSync, rmSync, existsSync) are passed through verbatim.
+// `vi.spyOn(fs, 'writeFileSync')` throws. This `vi.mock` factory wraps
+// `writeFileSync` and `renameSync` with pass-through vi.fn delegates so a
+// test can observe call order and arguments.
 vi.mock('node:fs', async () => {
   const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
   return {
@@ -248,7 +244,6 @@ describe('flushRecentMcpCallLog', () => {
       expect(killed?.['tool']).toBe('find_clusters');
       expect(killed?.['duration_ms']).toBe(300);
 
-      // The in-memory ring is rewritten in place for the killed entry.
       const ring = readRecentMcpCalls();
       expect(ring[2]?.status).toBe('killed_during_shutdown');
       expect(ring[2]?.duration_ms).toBe(300);
@@ -277,12 +272,9 @@ describe('flushRecentMcpCallLog', () => {
       const lines = readJsonLines(path);
       expect(lines).toHaveLength(2);
       expect(lines.every((entry) => entry['status'] === 'killed_during_shutdown')).toBe(true);
-      // Second call's duration measured from its own ts (300) to flush (400).
       expect(lines[1]?.['duration_ms']).toBe(100);
-      // First call was already killed in the first flush; second flush
-      // re-measures from its original ts (100) to the new flush time (400)
-      // because the rewriter only acts on `pending` entries — once killed,
-      // duration_ms is preserved from the first flush.
+      // The rewriter only acts on `pending` entries: once killed, duration_ms is
+      // preserved from the first flush.
       expect(lines[0]?.['duration_ms']).toBe(100);
     });
   });
@@ -292,8 +284,6 @@ describe('flushRecentMcpCallLog', () => {
       const path = join(dir, 'mcp-shutdown.jsonl');
       beginRecentMcpCall('echo_ping', { message: 'pin' }, 100);
 
-      // Clear any prior invocations from this test's own setup (mkdtempSync
-      // doesn't call these, but other tests in this file do).
       const writeMock = vi.mocked(writeFileSync);
       const renameMock = vi.mocked(renameSync);
       writeMock.mockClear();
@@ -301,22 +291,16 @@ describe('flushRecentMcpCallLog', () => {
 
       flushRecentMcpCallLog(path, 200);
 
-      // (a) writeFileSync is called with a path ending in `.tmp`, never the
-      // final path directly.
       expect(writeMock).toHaveBeenCalled();
       const writeTarget = writeMock.mock.calls[0]?.[0];
       expect(typeof writeTarget === 'string' && writeTarget.endsWith('.tmp')).toBe(true);
       expect(writeTarget).not.toBe(path);
 
-      // (b) renameSync is called with (path + '.tmp', path) after the
-      // writeFileSync invocation order.
       expect(renameMock).toHaveBeenCalledWith(path + '.tmp', path);
       const writeOrder = writeMock.mock.invocationCallOrder[0] ?? 0;
       const renameOrder = renameMock.mock.invocationCallOrder[0] ?? 0;
       expect(renameOrder).toBeGreaterThan(writeOrder);
 
-      // (c) the final file at `path` contains the expected JSONL contents
-      // (proves the rename actually moved the file).
       const lines = readJsonLines(path);
       expect(lines).toHaveLength(1);
       expect(lines[0]?.['tool']).toBe('echo_ping');
