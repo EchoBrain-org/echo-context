@@ -452,20 +452,27 @@ arguments recorded by cutover (including a nondefault port, when used):
   --db "$FINAL_DB" \
   --label com.echo.context
 
-# Idempotently converge an interrupted cutover or rollback on legacy authority.
+# Settle an interrupted cutover or rollback on one accepted service.
 "$EXACT_CLI" recover \
   --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
   --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST" \
   --home "$FINAL_HOME"
 ```
 
-Both services share one port, and launchd starts every enabled agent at login.
-So the service that authority moves away from is disabled (`launchctl disable`)
-once the other is accepted: the legacy label after a cutover, the next label
-after a rollback or a recovery. Starting a service enables it again. `recover`
-gives the legacy service as long to become healthy as a cutover gives the next
-one; if that is not long enough it reports so and leaves the service running,
-and running it again finishes the recovery.
+Both services share one port, and launchd starts every enabled agent at login,
+so the two are never enabled together. Each command disables one agent
+(`launchctl disable`) before it enables the other, and a command that fails
+puts enablement back: a failed cutover leaves the legacy agent enabled or
+disabled as it found it and the next agent disabled; a failed rollback leaves
+the next agent enabled and the legacy agent disabled. If a command is killed
+part-way, at most one agent can start at the next login, and sometimes none;
+`recover` settles it. For an interrupted cutover it returns to the legacy
+service and gives it as long to become healthy as a cutover gives the next one;
+if that is not long enough it reports so and leaves the service running, and
+running it again finishes the recovery. For an interrupted rollback it finishes
+the rollback; if the legacy service does not become healthy in time it returns
+to the next service, as `rollback` itself does, and reports `next` as the
+accepted authority.
 
 Neither command deletes the legacy database or plist. `rollback` is retained as
 an explicit operator action after a successful cutover. It preserves the next

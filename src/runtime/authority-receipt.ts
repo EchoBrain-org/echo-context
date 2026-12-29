@@ -60,6 +60,9 @@ export interface AuthorityReceipt {
   legacyLabel: string;
   nextLabel: string;
   legacyInitiallyRunning: boolean;
+  /** Whether launchd could start the legacy agent before the cutover.
+   * Absent on receipts written before this was recorded. */
+  legacyInitiallyEnabled?: boolean;
   artifact: AuthorityArtifactBinding;
   runtime: AuthorityRuntimeBinding;
   legacyPlist: AuthorityPlistBinding;
@@ -115,6 +118,7 @@ export function createAuthorityReceipt(input: {
   legacyLabel: string;
   nextLabel: string;
   legacyInitiallyRunning: boolean;
+  legacyInitiallyEnabled: boolean;
   artifact: AuthorityArtifactBinding;
   runtime: AuthorityRuntimeBinding;
   legacyPlist: AuthorityPlistBinding;
@@ -161,6 +165,7 @@ export function createAuthorityReceipt(input: {
     legacyLabel: input.legacyLabel,
     nextLabel: input.nextLabel,
     legacyInitiallyRunning: input.legacyInitiallyRunning,
+    legacyInitiallyEnabled: input.legacyInitiallyEnabled,
     artifact: input.artifact,
     runtime: input.runtime,
     legacyPlist: input.legacyPlist,
@@ -291,6 +296,8 @@ function assertAuthorityReceipt(
     typeof value.nextLabel !== 'string' ||
     value.legacyLabel === value.nextLabel ||
     typeof value.legacyInitiallyRunning !== 'boolean' ||
+    (value.legacyInitiallyEnabled !== undefined &&
+      typeof value.legacyInitiallyEnabled !== 'boolean') ||
     !validArtifactBinding(value.artifact) ||
     !validRuntimeBinding(value.runtime) ||
     !validPlistBinding(value.legacyPlist) ||

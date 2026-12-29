@@ -7,7 +7,7 @@ describe('wherever a rollback or a recover stops', () => {
   const scratch = useScratchHome(1_500);
   const { killPointsOf, returnTo, expectOneAgentCanStart, expectRecoverSettles } = useKillPoints(scratch);
 
-  it.fails('a rollback leaves at most one agent able to start at every step, and recover settles each', async () => {
+  it('a rollback leaves at most one agent able to start at every step, and recover settles each', async () => {
     await scratch.installOld();
     await scratch.cutover();
     const points = await killPointsOf(scratch.rollback);
@@ -20,7 +20,7 @@ describe('wherever a rollback or a recover stops', () => {
     await expectRecoverSettles(points);
   }, 240_000);
 
-  it.fails('a rollback that fails leaves the new agent as the only one able to start, at every step', async () => {
+  it('a rollback that fails leaves the new agent as the only one able to start, at every step', async () => {
     await scratch.installOld();
     await scratch.cutover();
     fakeLaunchd.behaviour.set(OLD, { neverHealthy: true });
@@ -34,7 +34,7 @@ describe('wherever a rollback or a recover stops', () => {
     await expectRecoverSettles(points);
   }, 240_000);
 
-  it.fails('recover returns to the new service when an interrupted rollback finds the old one cannot start', async () => {
+  it('recover returns to the new service when an interrupted rollback finds the old one cannot start', async () => {
     await scratch.installOld();
     await scratch.cutover();
     const points = await killPointsOf(scratch.rollback);
@@ -42,7 +42,7 @@ describe('wherever a rollback or a recover stops', () => {
     await expectRecoverSettles(points.filter((point) => point.status === 'rollback_ambiguous'));
   }, 240_000);
 
-  it.fails('recover itself leaves at most one agent able to start at every step', async () => {
+  it('recover itself leaves at most one agent able to start at every step', async () => {
     await scratch.installOld();
     const cutoverPoints = await killPointsOf(scratch.cutover);
     const interruptedCutover = cutoverPoints.find(

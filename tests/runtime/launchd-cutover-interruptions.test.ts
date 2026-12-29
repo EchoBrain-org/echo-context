@@ -9,7 +9,7 @@ describe('wherever a cutover or an install stops', () => {
   const scratch = useScratchHome(1_500);
   const { agentsDir, enabledAgents, killPointsOf, expectOneAgentCanStart, expectRecoverSettles } = useKillPoints(scratch);
 
-  it.fails('a cutover leaves at most one agent able to start at every step, and recover settles each', async () => {
+  it('a cutover leaves at most one agent able to start at every step, and recover settles each', async () => {
     await scratch.installOld();
     const points = await killPointsOf(scratch.cutover);
     expect(points.at(-1)).toMatchObject({ after: 'returned', enabled: [NEW] });
@@ -18,7 +18,7 @@ describe('wherever a cutover or an install stops', () => {
     await expectRecoverSettles(points);
   }, 240_000);
 
-  it.fails('a cutover that fails leaves the old agent as the only one able to start, at every step', async () => {
+  it('a cutover that fails leaves the old agent as the only one able to start, at every step', async () => {
     await scratch.installOld();
     fakeLaunchd.behaviour.set(NEW, { neverHealthy: true });
     const points = await killPointsOf(scratch.cutover);
@@ -31,7 +31,7 @@ describe('wherever a cutover or an install stops', () => {
     await expectRecoverSettles(points);
   }, 240_000);
 
-  it.fails('a cutover that fails leaves an old agent the operator had stopped and disabled as it was', async () => {
+  it('a cutover that fails leaves an old agent the operator had stopped and disabled as it was', async () => {
     await scratch.installOld();
     fakeLaunchd.bootout(OLD);
     fakeLaunchd.disabled.add(OLD);
@@ -46,7 +46,7 @@ describe('wherever a cutover or an install stops', () => {
     await expectRecoverSettles(points, false);
   }, 240_000);
 
-  it.fails('a failed cutover over an existing new agent leaves that agent unable to start', async () => {
+  it('a failed cutover over an existing new agent leaves that agent unable to start', async () => {
     await scratch.installOld();
     writeFileSync(
       join(agentsDir(), `${NEW}.plist`),
@@ -64,7 +64,7 @@ describe('wherever a cutover or an install stops', () => {
     await expectRecoverSettles(points);
   }, 240_000);
 
-  it.fails('after a rollback whose old service no longer starts, the operator returns to the new one', async () => {
+  it('after a rollback whose old service no longer starts, the operator returns to the new one', async () => {
     await scratch.installOld();
     await scratch.cutover();
     await scratch.rollback();
@@ -97,7 +97,7 @@ describe('wherever a cutover or an install stops', () => {
     expect(enabledAgents()).toEqual([NEW]);
   }, 240_000);
 
-  it.fails('a failed reinstall over a disabled agent leaves it disabled', async () => {
+  it('a failed reinstall over a disabled agent leaves it disabled', async () => {
     await scratch.installOld();
     await scratch.cutover();
     await scratch.rollback();

@@ -52,6 +52,7 @@ describe('authority receipt', () => {
       legacyLabel: 'com.echo.daemon',
       nextLabel: 'com.echo.context',
       legacyInitiallyRunning: false,
+      legacyInitiallyEnabled: true,
       artifact: {
         expectedDigest: 'a'.repeat(64),
         verifiedDigest: 'a'.repeat(64),
