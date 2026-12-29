@@ -1,23 +1,38 @@
 #!/usr/bin/env node
 // Proves that each guarantee below is held by a test: applies one deliberate
-// violation at a time to a scratch copy of the tree and runs the tests named
-// for it. A violation that passes its tests fails the run.
+// violation at a time to a scratch copy of the tree, checks that the copy
+// still compiles, and runs the test named for it. A violation that its test
+// does not fail fails the run.
 //
 //   node tools/verify-guarantees.mjs                  every guarantee
 //   node tools/verify-guarantees.mjs --only <regex>   guarantees whose id matches
+//   node tools/verify-guarantees.mjs --whole-files    run every test of the named
+//                                                     files, not the named test alone
 //   node tools/verify-guarantees.mjs --tests <path>…  run these tests instead of
 //                                                     the named ones (to ask
 //                                                     "does anything catch it?")
 //   node tools/verify-guarantees.mjs --verbose        name every failing test
 //   node tools/verify-guarantees.mjs --list           print the table and exit
 //
-// To add a guarantee, add one entry. `find` must occur exactly once in `file`;
-// when the code moves, the run reports the entry as ANCHOR LOST and fails, so a
-// guarantee cannot silently drop out of the table.
+// To add a guarantee, add one entry: the rule, where it is written, a
+// violation, the test file, and `proof`, part of the name of the test that
+// must fail. A violation is one or more changes:
+//
+//   atStart(file, 'name' | 'Class.method', code)  code run first in a function
+//       or method. `$0`, `$1`… stand for its parameters, so the entry depends
+//       only on the function still existing under that name.
+//   text(file, find, replace)                     a patch of lines; `find`
+//       must occur exactly once.
+//
+// Prefer atStart on a function other code depends on. When the code a
+// violation names is gone the run reports ANCHOR LOST, and when the violation
+// no longer compiles DOES NOT COMPILE; both fail, so a guarantee cannot
+// silently drop out of the table.
 
 import { spawnSync } from 'node:child_process';
 import {
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -29,225 +44,695 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+
 const SHARED = 'src/capture/extractors/_shared.ts';
-const LOGS = 'tests/guarantees/no-content-in-logs.test.ts';
+const CODEX = 'src/capture/extractors/codex.ts';
+const CLAUDE = 'src/capture/extractors/claude-code.ts';
 const LAUNCHD = 'src/runtime/launchd.ts';
+const SERVER = 'src/mcp/server.ts';
+const SQLITE = 'src/storage/sqlite.ts';
+const CALLS = 'src/mcp/request-log.ts';
+
+const G = 'tests/guarantees/';
+const LOOPBACK = `${G}loopback-only.test.ts`;
+const LOGS = `${G}no-content-in-logs.test.ts`;
+const CONFIG = `${G}configuration-surface.test.ts`;
+const PLIST = `${G}plist-environment.test.ts`;
+const COPY = `${G}legacy-copy-read-only.test.ts`;
+const MEMORY = `${G}bounded-capture-memory.test.ts`;
+const LEDGER = `${G}ledger-append-only.test.ts`;
+const BUDGETS = 'tests/storage/sqlite-budgets.test.ts';
+const REREAD = 'tests/capture/extractors/reread.test.ts';
+const COMMANDS = 'tests/runtime/launchd-commands.test.ts';
+const FAILURES = 'tests/runtime/launchd-failures.test.ts';
 
 const AGENTS_LOOPBACK = 'AGENTS.md: "The runtime binds loopback only"';
 const AGENTS_LOGS = 'AGENTS.md: "Never put product credentials in this package, its plist, logs, or evidence"';
 const AGENTS_CONFIG = 'AGENTS.md: "reads only `ECHO_CONTEXT_*` configuration"';
-const AGENTS_COPY = 'AGENTS.md: "Copy legacy SQLite state read-only … preserve the old database"';
+const AGENTS_COPY = 'AGENTS.md: "Copy legacy SQLite state read-only … preserve the old database and LaunchAgent"';
 const AGENTS_MEMORY = 'AGENTS.md: "Keep query/startup memory bounded regardless of database or source-history size"';
 const AGENTS_CHECKPOINT = 'AGENTS.md: "New capture adapters need durable checkpoints and capped/coalesced work"';
-const OWNER_REPLAY = 'Owner decision 4: "Genuinely new or changed content stays discoverable"';
 const AGENTS_FAILBACK = 'AGENTS.md: "fail back automatically before claiming health"';
+const OWNER_REPLAY = 'Owner decision 4: "A bare file touch must never duplicate history … genuinely new or changed content stays discoverable"';
+const OWNER_UPGRADE = 'Owner decision 6: "one installation, one active daemon, one database … verified backup and recovery"';
+const OWNER_HOST = 'Owner decision 1: "Fix Host validation"';
+const OWNER_SENSITIVE = 'Owner principle: "Protect credentials, payment card numbers, SSNs and similar"';
+const README_LEDGER = 'README: "The event ledger remains append-only"';
+
+const atStart = (file, target, code) => ({ file, target, code });
+const text = (file, find, replace) => ({ file, find, replace });
+const ALWAYS = 'if (Date.now() > 0)';
+
+// Two things keep a re-read from storing history again: a file is known by
+// its inode alone, and a turn already stored for its position is left alone.
+// Either one holds the rule by itself, so the violation removes both.
+const REREAD_STORES_AGAIN = [
+  atStart(SHARED, 'sameJsonlFile', `${ALWAYS} return $0 === $1;`),
+  atStart(
+    SHARED,
+    'storeJsonlTurn',
+    'if ($0.generation > 0) { $0 = { ...$0, position: [...$0.position, `generation:${$0.generation}`], generation: 0 }; }',
+  ),
+];
 
 export const GUARANTEES = [
+  // Loopback.
   {
-    id: 'loopback-config',
-    rule: 'Configuration refuses a host that is not loopback.',
+    id: 'loopback-host-refused',
+    rule: 'Neither configuration nor the server accepts a host that is not loopback.',
     where: AGENTS_LOOPBACK,
-    file: 'src/runtime/config.ts',
-    find: "if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') {",
-    replace: 'if (host.length === 0) {',
-    tests: ['tests/runtime/config.test.ts'],
+    violation: [atStart('src/runtime/config.ts', 'assertLoopbackHost', `${ALWAYS} return;`)],
+    tests: [LOOPBACK],
+    proof: 'a server asked to listen on "0.0.0.0" refuses',
   },
   {
     id: 'loopback-server-default',
-    rule: 'A server started without a host listens on loopback.',
+    rule: 'A server started without a host listens on 127.0.0.1.',
     where: AGENTS_LOOPBACK,
-    file: 'src/mcp/server.ts',
-    find: "options.host ?? '127.0.0.1'",
-    replace: "options.host ?? '0.0.0.0'",
+    violation: [text(SERVER, "options.host ?? '127.0.0.1'", "options.host ?? '0.0.0.0'")],
     tests: ['tests/mcp/server.test.ts'],
+    proof: 'boots on an ephemeral port',
+  },
+  {
+    id: 'loopback-socket',
+    rule: 'The socket the daemon listens on is bound to the loopback address, not to every interface.',
+    where: AGENTS_LOOPBACK,
+    violation: [text(SERVER, 'httpServer.listen(requestedPort, host);', 'httpServer.listen(requestedPort);')],
+    tests: [LOOPBACK],
+    proof: 'opens no listening socket on any other address',
+  },
+  {
+    id: 'host-header',
+    rule: 'Every route refuses a request whose Host is not this loopback endpoint.',
+    where: OWNER_HOST,
+    violation: [
+      text(
+        SERVER,
+        'const requestHost = req.headers.host;',
+        'const requestHost = `127.0.0.1:${boundPort}`;',
+      ),
+    ],
+    tests: ['tests/mcp/host-header.test.ts'],
+    proof: 'under a Host that is not this loopback endpoint',
+  },
+
+  // Logs and the record of recent calls.
+  {
+    id: 'logs-session-line',
+    rule: 'A session line never reaches the log, at debug level either.',
+    where: AGENTS_LOGS,
+    violation: [
+      atStart(CODEX, 'parseLine', "log.debug('line', { line: $0 });"),
+      atStart(CLAUDE, 'parseLine', "log.debug('line', { line: $0 });"),
+    ],
+    tests: [LOGS],
+    proof: 'captures both providers',
+  },
+  {
+    id: 'logs-codex-parse-error',
+    rule: 'A malformed Codex line is not logged through the parser\'s error message.',
+    where: AGENTS_LOGS,
+    violation: [
+      text(
+        CODEX,
+        '    raw = JSON.parse(line);\n  } catch {\n    return null;',
+        "    raw = JSON.parse(line);\n  } catch (err) {\n    log.warn('parse_failed', { message: (err as Error).message });\n    return null;",
+      ),
+    ],
+    tests: [LOGS],
+    proof: 'captures both providers',
   },
   {
     id: 'logs-claude-malformed-line',
     rule: 'A malformed Claude Code session line never reaches the log.',
     where: AGENTS_LOGS,
-    file: 'src/capture/extractors/claude-code.ts',
-    find: 'classification: "malformed_json",',
-    replace: 'classification: "malformed_json", line,',
+    violation: [text(CLAUDE, 'classification: "malformed_json",', 'classification: "malformed_json", line,')],
     tests: [LOGS],
+    proof: 'captures both providers',
   },
   {
-    id: 'logs-codex-malformed-line',
-    rule: 'A malformed Codex session line never reaches the log.',
+    id: 'logs-captured-turn',
+    rule: 'Storing a captured turn never logs it, for either provider.',
     where: AGENTS_LOGS,
-    file: 'src/capture/extractors/codex.ts',
-    find: '    if (parsed === null) {\n      // A malformed record is an opaque',
-    replace:
-      '    if (parsed === null) {\n      log.warn("parse_failed", { line });\n      // A malformed record is an opaque',
+    violation: [
+      atStart(
+        'src/capture/pipeline-core.ts',
+        'processCandidateWithPolicy',
+        "log.info('candidate', { candidate: $0 });",
+      ),
+    ],
     tests: [LOGS],
+    proof: 'captures both providers',
   },
   {
-    id: 'logs-codex-prompt',
-    rule: 'Capturing a Codex turn never logs the prompt.',
+    id: 'logs-capture-route',
+    rule: 'The capture route never logs an event it is sent.',
     where: AGENTS_LOGS,
-    file: 'src/capture/extractors/codex.ts',
-    find: 'log.info("candidate", {',
-    replace: 'log.info("candidate", { prompt: turn.user_message,',
+    violation: [atStart('src/capture/gate.ts', 'gate', "log.info('seen', { event: $0 });")],
     tests: [LOGS],
+    proof: 'accepts an event on the capture route',
   },
   {
-    id: 'logs-gate-content',
-    rule: 'The capture gate never logs the content of an event.',
+    id: 'logs-refused-source',
+    rule: 'A refused capture event is logged by the kind of its source, not by its source.',
     where: AGENTS_LOGS,
-    file: 'src/capture/gate.ts',
-    find: "log.info('accepted', { source, timestamp });",
-    replace:
-      "log.info('accepted', { source, timestamp, content: (event as { content?: unknown }).content });",
+    violation: [
+      text(
+        'src/capture/gate.ts',
+        "log.warn('rejected', { reason, kind: parsed.kind });",
+        "log.warn('rejected', { reason, source });",
+      ),
+    ],
     tests: [LOGS],
+    proof: 'refuses an event on the capture route',
+  },
+  {
+    id: 'logs-service-route-body',
+    rule: 'The service routes never log a request body.',
+    where: AGENTS_LOGS,
+    violation: [
+      atStart(
+        'src/mcp/service-api.ts',
+        'readServiceBody',
+        `${ALWAYS} { const chunks: Buffer[] = []; for await (const chunk of $0) chunks.push(chunk as Buffer); const body = Buffer.concat(chunks).toString('utf8'); process.stdout.write(body + '\\n'); return JSON.parse(body) as unknown; }`,
+      ),
+    ],
+    tests: [LOGS],
+    proof: 'serves the other service routes',
   },
   {
     id: 'logs-tool-arguments',
     rule: 'The record of recent tool calls never holds the text of an argument.',
     where: AGENTS_LOGS,
-    file: 'src/mcp/request-log.ts',
-    find: "query_length: stringLength(obj['query']),",
-    replace: "query: stringValue(obj['query']),",
+    violation: [text(CALLS, "source_present: isPresent(obj['source']),", "source: stringValue(obj['source']),")],
     tests: [LOGS],
+    proof: 'records no argument text for any argument of any tool',
   },
   {
-    id: 'plist-credential',
-    rule: 'The launchd plist carries no credential from the installing shell.',
+    id: 'logs-tool-error',
+    rule: 'The record of recent tool calls never holds the message of an error.',
     where: AGENTS_LOGS,
-    file: LAUNCHD,
-    find: '  if (config.identity.instanceNonce !== null) {\n    entries.push',
-    replace:
-      "  if (process.env['ANTHROPIC_API_KEY']) entries.push(['ANTHROPIC_API_KEY', process.env['ANTHROPIC_API_KEY']]);\n  if (config.identity.instanceNonce !== null) {\n    entries.push",
-    tests: ['tests/guarantees/plist-environment.test.ts'],
+    violation: [
+      text(CALLS, 'content_text_length: message.length,', 'content_text_length: message.length, message,'),
+    ],
+    tests: [LOGS],
+    proof: 'records no text of an error or a result of search_memories',
+  },
+
+  // The plist, configuration and stored credentials.
+  {
+    id: 'plist-credential',
+    rule: 'The launchd plist carries no variable from the installing shell.',
+    where: AGENTS_LOGS,
+    violation: [
+      text(
+        LAUNCHD,
+        '  if (config.identity.instanceNonce !== null) {\n    entries.push',
+        "  if (process.env['ANTHROPIC_AUTH_TOKEN']) entries.push(['ANTHROPIC_AUTH_TOKEN', process.env['ANTHROPIC_AUTH_TOKEN']]);\n  if (config.identity.instanceNonce !== null) {\n    entries.push",
+      ),
+    ],
+    tests: [PLIST],
+    proof: 'is exactly the document below',
+  },
+  {
+    id: 'plist-log-file',
+    rule: 'The service logs to no file that nothing rotates.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text(
+        LAUNCHD,
+        '    <key>StandardOutPath</key>\n    <string>/dev/null</string>',
+        '    <key>StandardOutPath</key>\n    <string>/tmp/echo-context.log</string>',
+      ),
+    ],
+    tests: [PLIST],
+    proof: 'is exactly the document below',
+  },
+  {
+    id: 'receipt-credential',
+    rule: 'A cutover receipt records the failure, not the shell environment.',
+    where: AGENTS_LOGS,
+    violation: [
+      text(
+        LAUNCHD,
+        "      status: acceptance === 'legacy' ? 'cutover_failed' : 'cutover_ambiguous',\n      updatedAt: new Date().toISOString(),\n      lastError: errorMessage(err),",
+        "      status: acceptance === 'legacy' ? 'cutover_failed' : 'cutover_ambiguous',\n      updatedAt: new Date().toISOString(),\n      lastError: `${errorMessage(err)} env=${JSON.stringify(process.env)}`,",
+      ),
+    ],
+    tests: [FAILURES],
+    proof: 'stops a new service that never becomes healthy',
+  },
+  {
+    id: 'codex-remote-token',
+    rule: 'A token embedded in a Codex session\'s git remote is not stored.',
+    where: OWNER_SENSITIVE,
+    violation: [
+      atStart('src/capture/git-state.ts', 'scrubOriginUrlCredentials', `${ALWAYS} return $0?.trim() || undefined;`),
+    ],
+    tests: [`${G}sensitive-data.test.ts`],
+    proof: 'stores and returns the git remote of a Codex session without the token',
   },
   {
     id: 'config-echo-home',
     rule: 'Configuration is read only from ECHO_CONTEXT_* variables.',
     where: AGENTS_CONFIG,
-    file: 'src/runtime/config.ts',
-    find: "env['ECHO_CONTEXT_HOME'] ??",
-    replace: "env['ECHO_CONTEXT_HOME'] ?? env['ECHO_HOME'] ??",
-    tests: ['tests/guarantees/configuration-surface.test.ts'],
+    violation: [text('src/runtime/config.ts', "env['ECHO_CONTEXT_HOME'] ??", "env['ECHO_CONTEXT_HOME'] ?? env['ECHO_HOME'] ??")],
+    tests: [CONFIG],
+    proof: 'ignores look-alike variables',
   },
+  {
+    id: 'config-direct-read',
+    rule: 'No code outside the resolvers reads another variable of the process environment.',
+    where: AGENTS_CONFIG,
+    violation: [
+      atStart('src/runtime/context-runtime.ts', 'startContextRuntime', "void process.env['CODEX_HOME'];"),
+    ],
+    tests: [CONFIG],
+    proof: 'reads the process environment nowhere else',
+  },
+  {
+    id: 'config-log-level',
+    rule: 'The log level is an ECHO_CONTEXT_* variable.',
+    where: AGENTS_CONFIG,
+    violation: [text('src/logging/index.ts', 'process.env.ECHO_CONTEXT_LOG_LEVEL', 'process.env.ECHO_LOG_LEVEL')],
+    tests: [CONFIG],
+    proof: 'reads the process environment nowhere else',
+  },
+
+  // The old database and the ledger.
   {
     id: 'copy-source-opened-read-write',
     rule: 'Copying a legacy database leaves its files byte-identical, even after a crash left a write-ahead log.',
     where: AGENTS_COPY,
-    file: 'src/migration/copy-database.ts',
-    find: 'new Database(source, { readonly: true, fileMustExist: true })',
-    replace: 'new Database(source, { fileMustExist: true })',
-    tests: ['tests/guarantees/legacy-copy-read-only.test.ts'],
+    violation: [
+      text(
+        'src/migration/copy-database.ts',
+        'new Database(source, { readonly: true, fileMustExist: true })',
+        'new Database(source, { fileMustExist: true })',
+      ),
+    ],
+    tests: [COPY],
+    proof: 'unmerged write-ahead log',
   },
   {
     id: 'copy-writes-to-source',
     rule: 'Copying a legacy database never changes its schema or rows.',
     where: AGENTS_COPY,
-    file: 'src/migration/copy-database.ts',
-    find: 'sourceDb = new Database(source, { readonly: true, fileMustExist: true });',
-    replace:
-      "sourceDb = new Database(source, { fileMustExist: true });\n    sourceDb.exec('CREATE TABLE IF NOT EXISTS touched_by_copy (x)');",
-    tests: ['tests/guarantees/legacy-copy-read-only.test.ts'],
+    violation: [
+      text(
+        'src/migration/copy-database.ts',
+        'sourceDb = new Database(source, { readonly: true, fileMustExist: true });',
+        "sourceDb = new Database(source, { fileMustExist: true });\n    sourceDb.exec('CREATE TABLE IF NOT EXISTS touched_by_copy (x)');",
+      ),
+    ],
+    tests: [COPY],
+    proof: 'cleanly closed source',
   },
+  {
+    id: 'cutover-old-database',
+    rule: 'A cutover never writes to the old database, its write-ahead log included.',
+    where: AGENTS_COPY,
+    violation: [
+      atStart(
+        'src/runtime/authority-receipt.ts',
+        'readDatabaseWatermark',
+        "{ const writer = new Database($0, { fileMustExist: true }); writer.pragma('wal_checkpoint(TRUNCATE)'); writer.close(); }",
+      ),
+    ],
+    tests: [FAILURES],
+    proof: 'does not write to the old database during a cutover',
+  },
+  {
+    id: 'ledger-replay-overwrites',
+    rule: 'A replayed event never replaces its stored row: the first write wins.',
+    where: README_LEDGER,
+    violation: [
+      atStart(
+        SQLITE,
+        'SqliteStorage.append',
+        "if ($1?.dedupeKey !== undefined) { this.db.prepare('DELETE FROM events WHERE id = ?').run(eventIdForDedupeKey($1.dedupeKey)); }",
+      ),
+    ],
+    tests: [LEDGER],
+    proof: 'SQLite storage keeps the first write when an event is replayed',
+  },
+  {
+    id: 'ledger-conflict-updates',
+    rule: 'An insert that meets a stored id changes nothing.',
+    where: README_LEDGER,
+    violation: [
+      text(SQLITE, 'ON CONFLICT(id) DO NOTHING', 'ON CONFLICT(id) DO UPDATE SET content = excluded.content, metadata = excluded.metadata'),
+      text(
+        SQLITE,
+        'if (dedupe && this.eventIdExistsStmt.get(id) !== undefined) return id;',
+        'if (dedupe && this.eventIdExistsStmt.get(id) === null) return id;',
+      ),
+    ],
+    tests: [LEDGER],
+    proof: 'keeps every stored row unchanged through restarts',
+  },
+  {
+    id: 'ledger-memory-storage',
+    rule: 'The in-memory storage the tests use keeps the first write too.',
+    where: README_LEDGER,
+    violation: [
+      atStart(
+        'src/storage/memory.ts',
+        'MemoryStorage.append',
+        '{ const key = $1?.dedupeKey; const at = key === undefined ? -1 : this.events.findIndex((event) => event.id === eventIdForDedupeKey(key)); if (at >= 0) this.events.splice(at, 1); }',
+      ),
+    ],
+    tests: [LEDGER],
+    proof: 'in-memory storage keeps the first write when an event is replayed',
+  },
+
+  // Bounded memory.
   {
     id: 'memory-tail-read',
     rule: 'One read of a session file is capped.',
     where: AGENTS_MEMORY,
-    file: SHARED,
-    find: '      unreadLength,\n      MAX_JSONL_READ_BYTES,',
-    replace: '      unreadLength,',
+    violation: [text(SHARED, '      unreadLength,\n      MAX_JSONL_READ_BYTES,', '      unreadLength,')],
     tests: ['tests/capture/extractors/_shared.test.ts'],
   },
   {
     id: 'memory-file-cache',
     rule: 'The per-file cache of a capture adapter is capped however many session files exist.',
     where: AGENTS_MEMORY,
-    file: SHARED,
-    find: 'new BoundedLruMap<string, V>(MAX_EXTRACTOR_RESOURCE_CACHE_ENTRIES)',
-    replace: 'new BoundedLruMap<string, V>(Number.MAX_SAFE_INTEGER)',
-    tests: ['tests/guarantees/bounded-capture-memory.test.ts'],
+    violation: [atStart(SHARED, 'createBoundedResourceCache', `${ALWAYS} return new Map();`)],
+    tests: [MEMORY],
+    proof: 'keeps at most the capped number of session files in memory',
   },
   {
     id: 'memory-boot-scan',
     rule: 'Startup handles each session file as it is found; it does not list the tree first.',
     where: AGENTS_MEMORY,
-    file: SHARED,
-    find: '    for await (const path of discoverJsonlPaths(prefix)) {\n      if ((await visit(path)) === false) break;',
-    replace:
-      '    const all: string[] = [];\n    for await (const path of discoverJsonlPaths(prefix)) all.push(path);\n    for (const path of all) {\n      if ((await visit(path)) === false) break;',
-    tests: ['tests/guarantees/bounded-capture-memory.test.ts'],
+    violation: [
+      atStart(
+        SHARED,
+        'bootScanJsonl',
+        `${ALWAYS} { const all: string[] = []; for await (const path of discoverJsonlPaths($0)) all.push(path); for (const path of all) { if ((await $1(path)) === false) break; } return true; }`,
+      ),
+    ],
+    tests: [MEMORY],
+    proof: 'handles the first session file before it has listed the rest of the tree',
+  },
+  {
+    id: 'memory-directory-read',
+    rule: 'A directory of session files is read a few entries at a time.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text(
+        SHARED,
+        '  for await (const entry of dir) {\n    const path = join(prefix, entry.name);',
+        '  const entries = [];\n  for await (const entry of dir) entries.push(entry);\n  for (const entry of entries) {\n    const path = join(prefix, entry.name);',
+      ),
+    ],
+    tests: [MEMORY],
+    proof: 'reads a directory of many session files a few entries at a time',
+  },
+  {
+    id: 'memory-branch-cache',
+    rule: 'The working-directory caches are capped however many directories sessions run in.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text('src/capture/git-state.ts', 'const CACHE_MAX_ENTRIES = 256;', 'const CACHE_MAX_ENTRIES = Number.MAX_SAFE_INTEGER;'),
+    ],
+    tests: [MEMORY],
+    proof: 'forgets the branch of the oldest directory',
   },
   {
     id: 'memory-payload-page',
     rule: 'Stored payloads are fetched a bounded page at a time.',
     where: AGENTS_MEMORY,
-    file: 'src/storage/sqlite.ts',
-    find: 'page.length >= STORAGE_PAYLOAD_PAGE_ROWS ||',
-    replace: 'page.length >= Number.MAX_SAFE_INTEGER ||',
-    tests: ['tests/storage/sqlite-budgets.test.ts'],
+    violation: [
+      text(SQLITE, 'page.length >= STORAGE_PAYLOAD_PAGE_ROWS ||', 'page.length >= STORAGE_PAYLOAD_PAGE_ROWS * 1_000_000 ||'),
+    ],
+    tests: [BUDGETS],
+    proof: 'bounds every query/getByIds/append-order payload page',
   },
   {
     id: 'memory-query-bytes',
     rule: 'One query reads a bounded number of stored bytes.',
     where: AGENTS_MEMORY,
-    file: 'src/storage/budgets.ts',
-    find: /export const STORAGE_QUERY_STORED_BYTES = [^;]+;/,
-    replace: 'export const STORAGE_QUERY_STORED_BYTES = Number.MAX_SAFE_INTEGER;',
-    tests: ['tests/storage/sqlite-budgets.test.ts'],
+    violation: [
+      text(
+        SQLITE,
+        /\n\s+STORAGE_QUERY_STORED_BYTES\n\s+\) \{\n\s+throw new StorageBudgetExceededError\(\{\n\s+code: "request_too_large",\n\s+operation: "query"/,
+        '\n          Number.MAX_SAFE_INTEGER\n        ) {\n          throw new StorageBudgetExceededError({\n            code: "request_too_large",\n            operation: "query"',
+      ),
+    ],
+    tests: [BUDGETS],
+    proof: 'fails explicitly on aggregate stored-byte overflow before any payload SELECT',
   },
   {
-    id: 'checkpoint-codex',
-    rule: 'Codex capture saves a durable checkpoint.',
+    id: 'memory-id-fetch-bytes',
+    rule: 'One fetch by id reads a bounded number of stored bytes.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text(SQLITE, 'if (requestedBytes > STORAGE_QUERY_STORED_BYTES) {', 'if (requestedBytes > Number.MAX_SAFE_INTEGER) {'),
+    ],
+    tests: [BUDGETS],
+    proof: 'fails a fetch by id on aggregate stored-byte overflow',
+  },
+  {
+    id: 'memory-request-body',
+    rule: 'A request body over the limit is refused, not read.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text(SERVER, 'const MAX_BODY_BYTES = 4 * 1024 * 1024;', 'const MAX_BODY_BYTES = Number.MAX_SAFE_INTEGER;'),
+    ],
+    tests: [`${G}request-body-limit.test.ts`],
+    proof: 'is refused on the MCP route',
+  },
+
+  // Capture: checkpoints and re-reads.
+  {
+    id: 'checkpoint-durable',
+    rule: 'Capture saves a durable checkpoint, for either provider.',
     where: AGENTS_CHECKPOINT,
-    file: 'src/capture/extractors/codex.ts',
-    find: '    await storage.upsertCaptureCheckpoint({',
-    replace: '    if (Date.now() < 0) await storage.upsertCaptureCheckpoint({',
+    violation: [
+      atStart(
+        SQLITE,
+        'SqliteStorage.upsertCaptureCheckpoint',
+        `${ALWAYS} return { ...$0, partition: $0.partition ?? '', state: $0.state ?? {} };`,
+      ),
+      atStart(
+        'src/storage/memory.ts',
+        'MemoryStorage.upsertCaptureCheckpoint',
+        `${ALWAYS} return { ...$0, partition: $0.partition ?? '', state: $0.state ?? {} };`,
+      ),
+    ],
     tests: ['tests/capture/segment-design.test.ts'],
   },
   {
-    id: 'checkpoint-claude',
-    rule: 'Claude Code capture saves a durable checkpoint.',
-    where: AGENTS_CHECKPOINT,
-    file: 'src/capture/extractors/claude-code.ts',
-    find: '    await storage.upsertCaptureCheckpoint({',
-    replace: '    if (Date.now() < 0) await storage.upsertCaptureCheckpoint({',
-    tests: ['tests/capture/segment-design.test.ts'],
+    id: 'rewrite-stored',
+    rule: 'A turn rewritten in place is stored again, not dropped as a duplicate.',
+    where: OWNER_REPLAY,
+    violation: [
+      atStart(
+        'src/capture/pipeline.ts',
+        'captureDedupeKey',
+        "$1 = $1.filter((part) => !String(part).startsWith('text:'));",
+      ),
+    ],
+    tests: [REREAD],
+    proof: 'stores only the changed turn',
   },
   {
-    id: 'rewrite-stored-codex',
-    rule: 'A Codex turn rewritten in place is stored again, not dropped as a duplicate.',
+    id: 'touch-stores-nothing',
+    rule: 'A file that was only touched is the same file: nothing is stored again.',
     where: OWNER_REPLAY,
-    file: 'src/capture/extractors/codex.ts',
-    find: 'dedupeParts.push(`source-generation:${cur.source!.generation}`);',
-    replace: '',
-    tests: ['tests/capture/extractors/codex.test.ts'],
+    violation: REREAD_STORES_AGAIN,
+    tests: [REREAD],
+    proof: 'when the file is only touched',
   },
   {
-    id: 'rewrite-stored-claude',
-    rule: 'A Claude Code turn rewritten in place is stored again, not dropped as a duplicate.',
+    id: 'device-number-file',
+    rule: 'A session file is the same file after the device number changes: nothing is read again.',
     where: OWNER_REPLAY,
-    file: 'src/capture/extractors/claude-code.ts',
-    find: 'dedupeParts.push(`source-generation:${cur.source!.generation}`);',
-    replace: '',
-    tests: ['tests/capture/extractors/claude-code.test.ts'],
+    violation: REREAD_STORES_AGAIN,
+    tests: [REREAD],
+    proof: 'when the device number has changed since the checkpoint',
   },
+
+  // One daemon, one database.
+  {
+    id: 'device-number-database',
+    rule: 'A database is accepted as the daemon\'s own after the device number changes.',
+    where: OWNER_UPGRADE,
+    violation: [
+      atStart(
+        'src/runtime/artifact-identity.ts',
+        'databaseIdentityMatches',
+        `${ALWAYS} return $1 === databaseIdentityDigest($0);`,
+      ),
+    ],
+    tests: ['tests/runtime/database-identity.test.ts'],
+    proof: 'starts on its database after the device number has changed',
+  },
+  {
+    id: 'second-daemon-untouched',
+    rule: 'A second daemon is refused before it has touched the database the first is serving.',
+    where: OWNER_UPGRADE,
+    violation: [
+      text(
+        'src/runtime/context-runtime.ts',
+        '    databaseAuthority = acquireDatabaseAuthority(config.dbPath) ?? undefined;\n',
+        '',
+      ),
+    ],
+    tests: ['tests/runtime/database-authority.test.ts'],
+    proof: 'refuses a second daemon without touching the database',
+  },
+  {
+    id: 'one-agent-enabled',
+    rule: 'After authority moves, only the agent that holds it starts at login.',
+    where: OWNER_UPGRADE,
+    violation: [atStart(LAUNCHD, 'disableLaunchdAgent', `${ALWAYS} return;`)],
+    tests: [COMMANDS],
+    proof: 'leaves one agent able to start after a cutover',
+  },
+  {
+    id: 'recover-converges',
+    rule: 'Recover finishes when the old service already holds the port.',
+    where: OWNER_UPGRADE,
+    violation: [
+      atStart(
+        LAUNCHD,
+        'recoveryStopAccepted',
+        `${ALWAYS} return !$0.nextLoaded && !$0.nextRunning && $0.nextPid === null && $0.listenerOwnerPids.size === 0 && !$0.endpointReachable;`,
+      ),
+    ],
+    tests: [COMMANDS],
+    proof: 'recovers onto an old service that was slow to come back',
+  },
+  {
+    id: 'service-restarts',
+    rule: 'An installed service starts at login and again after a crash.',
+    where: OWNER_UPGRADE,
+    violation: [text(LAUNCHD, '    <key>RunAtLoad</key>\n    <true/>\n', '')],
+    tests: [FAILURES],
+    proof: 'starts an installed agent again at login and after a crash',
+  },
+
+  // Cutover, install, rollback: failing back.
   {
     id: 'cutover-fail-back',
     rule: 'A cutover whose new service fails restores the old one.',
     where: AGENTS_FAILBACK,
-    file: LAUNCHD,
-    find: "        'stop_rejected_next',\n        `${errorMessage(primary)}; candidate stop failed, so legacy state was not restored: ` +\n          errorMessage(stopErr),\n      );\n    }\n    try {\n      await ops.restoreLegacy();",
-    replace:
-      "        'stop_rejected_next',\n        `${errorMessage(primary)}; candidate stop failed, so legacy state was not restored: ` +\n          errorMessage(stopErr),\n      );\n    }\n    try {",
-    tests: ['tests/runtime/launchd.test.ts'],
+    violation: [
+      atStart(LAUNCHD, 'executeAuthorityTransfer', `${ALWAYS} { await $0.stopLegacy(); await $0.startNext(); return; }`),
+    ],
+    tests: [FAILURES],
+    proof: 'stops a new service that never becomes healthy',
+  },
+  {
+    id: 'cutover-stops-new-service',
+    rule: 'A cutover that fails after the new service is healthy stops it.',
+    where: AGENTS_FAILBACK,
+    violation: [
+      text(
+        LAUNCHD,
+        '      stopNext: () =>\n        stopLaunchdAgentAndWait(nextLabel, options.config, authorityStopTimeoutMs),',
+        '      stopNext: () => undefined,',
+      ),
+    ],
+    tests: [FAILURES],
+    proof: 'stops a new service that was healthy when a later step of the cutover failed',
+  },
+  {
+    id: 'health-exact-identity',
+    rule: 'A service is accepted as healthy only when it is the one that was installed.',
+    where: AGENTS_FAILBACK,
+    violation: [text(LAUNCHD, '        details.instance_nonce === expected.instanceNonce &&\n', '')],
+    tests: [FAILURES],
+    proof: 'refuses to install a healthy service whose instance_nonce',
+  },
+  {
+    id: 'port-released',
+    rule: 'A service is started only once the one before it has let go of the port.',
+    where: AGENTS_FAILBACK,
+    violation: [atStart(LAUNCHD, 'waitForStoppedEndpoint', `${ALWAYS} return;`)],
+    tests: [FAILURES],
+    proof: 'starts the new service only once the old one has let go of the port',
+  },
+  {
+    id: 'replace-restores-plist',
+    rule: 'A replacement install that fails puts the old plist back.',
+    where: AGENTS_FAILBACK,
+    violation: [
+      text(
+        LAUNCHD,
+        '        if (previousPlist !== null) {\n          atomicWrite({ filePath: plistPath, content: previousPlist, secretSensitive: true });',
+        '        if (previousPlist !== null) {',
+      ),
+    ],
+    tests: [FAILURES],
+    proof: 'puts the old plist back and restarts it',
+  },
+  {
+    id: 'rollback-recorded',
+    rule: 'A rollback that was interrupted is finished and recorded as a rollback.',
+    where: AGENTS_FAILBACK,
+    violation: [
+      text(LAUNCHD, "    status: recoveringRollback ? 'rolled_back' : 'cutover_failed',", "    status: 'cutover_failed',"),
+    ],
+    tests: [FAILURES],
+    proof: 'finishes a rollback that died after its first write as rolled back',
   },
 ];
 
-function occurrences(text, find) {
+function occurrences(source, find) {
   if (find instanceof RegExp) {
-    return [...text.matchAll(new RegExp(find.source, 'g'))].length;
+    return [...source.matchAll(new RegExp(find.source, 'g'))].length;
   }
-  return text.split(find).length - 1;
+  return source.split(find).length - 1;
 }
+
+/** The body of a top-level function, or of a method of a top-level class. */
+function findBody(file, source, target) {
+  const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
+  const [first, method] = target.split('.');
+  for (const statement of tree.statements) {
+    if (method === undefined) {
+      if (ts.isFunctionDeclaration(statement) && statement.name?.text === first && statement.body) {
+        return statement;
+      }
+    } else if (ts.isClassDeclaration(statement) && statement.name?.text === first) {
+      for (const member of statement.members) {
+        if (ts.isMethodDeclaration(member) && member.name.getText(tree) === method && member.body) {
+          return member;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+/** The source with one change applied, or undefined when what it names is gone. */
+function applyChange(change, source) {
+  if (change.target === undefined) {
+    if (occurrences(source, change.find) !== 1) return undefined;
+    return source.replace(change.find, () => change.replace);
+  }
+  const declaration = findBody(change.file, source, change.target);
+  if (declaration === undefined) return undefined;
+  let code = change.code;
+  for (const [index, parameter] of declaration.parameters.entries()) {
+    if (!code.includes(`$${index}`)) continue;
+    if (!ts.isIdentifier(parameter.name)) return undefined;
+    code = code.replaceAll(`$${index}`, parameter.name.text);
+  }
+  if (/\$\d/.test(code)) return undefined;
+  const at = declaration.body.getStart() + 1;
+  return `${source.slice(0, at)}\n${code}\n${source.slice(at)}`;
+}
+
+const describeChange = (change) =>
+  change.target === undefined ? change.file : `${change.target} in ${change.file}`;
 
 function copyTree(destination) {
   const listed = spawnSync(
@@ -257,14 +742,33 @@ function copyTree(destination) {
   );
   if (listed.status !== 0) throw new Error(listed.stderr);
   for (const file of listed.stdout.split('\0')) {
-    if (file.length === 0 || file === 'node_modules') continue;
+    if (file.length === 0 || file === 'node_modules' || !existsSync(join(ROOT, file))) continue;
     mkdirSync(dirname(join(destination, file)), { recursive: true });
     cpSync(join(ROOT, file), join(destination, file));
   }
   symlinkSync(join(ROOT, 'node_modules'), join(destination, 'node_modules'));
 }
 
-function runTests(copy, tests) {
+/** The first type error of the copy, or undefined. A violation that does not
+ * compile would fail its test for a reason that proves nothing. */
+function typeError(copy) {
+  const checked = spawnSync(
+    process.execPath,
+    [
+      join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc'),
+      '--noEmit',
+      '--incremental',
+      '--tsBuildInfoFile',
+      join(copy, '.verify-guarantees.tsbuildinfo'),
+    ],
+    { cwd: copy, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+  );
+  return checked.status === 0 ? undefined : (checked.stdout || checked.stderr).trim().split('\n')[0];
+}
+
+const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function runTests(copy, tests, proof) {
   const report = join(copy, '.verify-guarantees-report.json');
   rmSync(report, { force: true });
   const run = spawnSync(
@@ -275,6 +779,7 @@ function runTests(copy, tests) {
       '--config',
       'vitest.ci.config.ts',
       ...tests,
+      ...(proof === undefined ? [] : ['-t', escapeRegExp(proof)]),
       '--reporter=json',
       `--outputFile=${report}`,
     ],
@@ -288,16 +793,60 @@ function runTests(copy, tests) {
   }
   const failed = [];
   let broken;
+  let ran = 0;
   for (const file of parsed.testResults) {
     const name = file.name.slice(copy.length + 1);
+    ran += file.assertionResults.filter((test) => test.status !== 'pending' && test.status !== 'skipped').length;
     const failures = file.assertionResults.filter((test) => test.status === 'failed');
     for (const test of failures) failed.push(`${name} > ${test.title}`);
     if (failures.length === 0 && file.status === 'failed') {
       broken = `${name} did not load: ${(file.message ?? '').slice(0, 300)}`;
     }
   }
-  if (parsed.numTotalTests === 0 && broken === undefined) broken = 'no test ran';
-  return { ran: parsed.numTotalTests, failed, broken };
+  if (ran === 0 && broken === undefined) broken = 'no test ran';
+  return { ran, failed, broken };
+}
+
+function judge(copy, entry, options) {
+  const originals = new Map();
+  const restore = () => {
+    for (const [path, source] of originals) writeFileSync(path, source);
+  };
+  for (const change of entry.violation) {
+    const path = join(copy, change.file);
+    if (!originals.has(path)) originals.set(path, readFileSync(path, 'utf8'));
+    const changed = applyChange(change, readFileSync(path, 'utf8'));
+    if (changed === undefined) {
+      restore();
+      return { verdict: 'ANCHOR LOST', detail: `${describeChange(change)} is no longer there`, failed: [] };
+    }
+    writeFileSync(path, changed);
+  }
+  try {
+    const error = typeError(copy);
+    if (error !== undefined) return { verdict: 'DOES NOT COMPILE', detail: error, failed: [] };
+    const proof = options.testsOverride === undefined && !options.wholeFiles ? entry.proof : undefined;
+    const result = runTests(copy, options.testsOverride ?? entry.tests, proof);
+    if (result.broken !== undefined) return { verdict: 'BROKEN', detail: result.broken, failed: result.failed };
+    if (result.failed.length === 0) {
+      return { verdict: 'NOT CAUGHT', detail: `${result.ran} tests passed with the violation in place`, failed: [] };
+    }
+    const named =
+      options.testsOverride !== undefined || entry.proof === undefined
+        ? result.failed[0]
+        : result.failed.find((name) => name.includes(entry.proof));
+    if (named === undefined) {
+      return {
+        verdict: 'WRONG TEST',
+        detail: `"${entry.proof}" passed; failed instead: ${result.failed[0]}`,
+        failed: result.failed,
+      };
+    }
+    const others = result.failed.length - 1;
+    return { verdict: 'caught', detail: named + (others > 0 ? ` (+${others} more)` : ''), failed: result.failed };
+  } finally {
+    restore();
+  }
 }
 
 function main() {
@@ -309,10 +858,14 @@ function main() {
     testsAt >= 0
       ? args.slice(testsAt + 1).filter((arg) => !arg.startsWith('--'))
       : undefined;
+  const options = { testsOverride, wholeFiles: args.includes('--whole-files') };
   const selected = GUARANTEES.filter((entry) => only === undefined || only.test(entry.id));
   if (args.includes('--list')) {
     for (const entry of selected) {
-      process.stdout.write(`${entry.id}\n  ${entry.rule}\n  ${entry.where}\n  ${entry.tests.join(', ')}\n`);
+      process.stdout.write(
+        `${entry.id}\n  ${entry.rule}\n  ${entry.where}\n  ${entry.violation.map(describeChange).join(', ')}\n` +
+          `  ${entry.tests.join(', ')}${entry.proof === undefined ? '' : ` > ${entry.proof}`}\n`,
+      );
     }
     return;
   }
@@ -323,6 +876,12 @@ function main() {
   const rows = [];
   try {
     copyTree(copy);
+    const error = typeError(copy);
+    if (error !== undefined) {
+      process.stdout.write(`The tree does not compile before any violation is applied:\n${error}\n`);
+      process.exitCode = 2;
+      return;
+    }
     const allTests = testsOverride ?? [...new Set(selected.flatMap((entry) => entry.tests))];
     const baseline = runTests(copy, allTests);
     if (baseline.broken !== undefined || baseline.failed.length > 0) {
@@ -336,32 +895,11 @@ function main() {
     process.stdout.write(`baseline: ${baseline.ran} tests pass unmodified\n`);
 
     for (const entry of selected) {
-      const path = join(copy, entry.file);
-      const original = readFileSync(path, 'utf8');
-      if (occurrences(original, entry.find) !== 1) {
-        rows.push({ entry, verdict: 'ANCHOR LOST', detail: `\`find\` no longer occurs exactly once in ${entry.file}` });
-        continue;
-      }
-      writeFileSync(path, original.replace(entry.find, () => entry.replace));
-      const result = runTests(copy, testsOverride ?? entry.tests);
-      writeFileSync(path, original);
-      if (result.broken !== undefined) {
-        rows.push({ entry, verdict: 'BROKEN', detail: result.broken });
-      } else if (result.failed.length === 0) {
-        rows.push({ entry, verdict: 'NOT CAUGHT', detail: `${result.ran} tests passed with the violation in place` });
-      } else {
-        rows.push({
-          entry,
-          verdict: 'caught',
-          detail:
-            result.failed[0] +
-            (result.failed.length > 1 ? ` (+${result.failed.length - 1} more)` : ''),
-        });
-      }
-      const row = rows.at(-1);
-      process.stdout.write(`${row.verdict.padEnd(11)} ${entry.id}\n`);
+      const row = { entry, ...judge(copy, entry, options) };
+      rows.push(row);
+      process.stdout.write(`${row.verdict.padEnd(16)} ${entry.id}\n`);
       if (args.includes('--verbose')) {
-        for (const name of result.failed) process.stdout.write(`            ${name}\n`);
+        for (const name of row.failed) process.stdout.write(`                 ${name}\n`);
       }
     }
   } finally {
@@ -370,7 +908,9 @@ function main() {
 
   process.stdout.write('\n| Guarantee | Violation in | Result | Failing test or reason |\n|---|---|---|---|\n');
   for (const { entry, verdict, detail } of rows) {
-    process.stdout.write(`| ${entry.rule} | ${entry.file} | ${verdict} | ${detail} |\n`);
+    process.stdout.write(
+      `| ${entry.rule} | ${entry.violation.map(describeChange).join('; ')} | ${verdict} | ${detail} |\n`,
+    );
   }
   const lost = rows.filter((row) => row.verdict !== 'caught');
   process.stdout.write(
