@@ -163,8 +163,8 @@
       "path": "tools/verify-context-tools.mjs"
     },
     {
-      "blob_oid": "e52c957c8b059911124dc150361da09745f4f244",
-      "content_sha256": "78941889af6ddc962048c1175df0affe9032ac59a4b7f9a71027a9bd1ece0b78",
+      "blob_oid": "2e55cae07869bc861d84c15cecaef9a931968850",
+      "content_sha256": "4eb74108d2b2a0fe93b9e97a1ec7d0d5c1112cc01362c2f447e5774d0e639a1e",
       "mode": "100644",
       "path": "tools/verify-guarantees.mjs"
     },
