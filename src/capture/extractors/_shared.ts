@@ -14,14 +14,14 @@ import type {
   FreshnessProbe,
 } from "../contracts.js";
 import type { Logger } from "../../logging/index.js";
-import { eventIdForDedupeKey } from "../../storage/dedupe.js";
+import {
+  STORAGE_PAYLOAD_PAGE_BYTES,
+  STORAGE_QUERY_STORED_BYTES,
+  StorageBudgetExceededError,
+} from "../../storage/budgets.js";
 import type { Storage } from "../../storage/interface.js";
 import { BoundedLruMap } from "../../util/bounded-lru-map.js";
-import {
-  captureDedupeKey,
-  processExtractorCandidate,
-  type PipelineResult,
-} from "../pipeline.js";
+import { captureDedupeKey, processExtractorCandidate } from "../pipeline.js";
 import type { CaptureSourcePolicy } from "../pipeline-core.js";
 import { _isAllowedPathIn } from "../sources.js";
 
@@ -118,12 +118,86 @@ export function nextEventTimestamp(
     : timestamp;
 }
 
+/** What makes a stored event the same turn when its file is read again: the
+ *  provider's turn id, or the stored time of a turn that has none; which part
+ *  of a long turn it is; and the words, tool calls and thinking stored for
+ *  it. Where the turn sits in the file is not part of it. */
+function storedTurnKey(event: {
+  timestamp: string;
+  content: string;
+  metadata?: Record<string, unknown>;
+}): string {
+  const metadata = event.metadata ?? {};
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        metadata["logical_turn_id"] ?? event.timestamp,
+        metadata["parts_after"] ?? null,
+        event.content,
+        metadata["tool_calls"] ?? null,
+        metadata["thinking"] ?? null,
+      ]),
+    )
+    .digest("base64");
+}
+
+/** One query may return this many events of the largest storable size. */
+const STORED_TURN_PAGE_ROWS = Math.floor(
+  STORAGE_QUERY_STORED_BYTES / STORAGE_PAYLOAD_PAGE_BYTES,
+);
+/** Keys kept for one file. Turns beyond it are stored again, never dropped. */
+const MAX_STORED_TURN_KEYS = 200_000;
+const MAX_STORED_TURN_FILES = 4;
+
+const storedTurnKeys = new WeakMap<Storage, Map<string, Set<string>>>();
+
+/** The keys of every turn stored for one session file, read once in bounded
+ *  pages and then kept while the file is among the last few re-read. */
+async function storedTurnKeysOf(
+  storage: Storage,
+  source: string,
+): Promise<Set<string>> {
+  let files = storedTurnKeys.get(storage);
+  if (files === undefined) {
+    files = new BoundedLruMap(MAX_STORED_TURN_FILES);
+    storedTurnKeys.set(storage, files);
+  }
+  const known = files.get(source);
+  if (known !== undefined) return known;
+  const keys = new Set<string>();
+  let after: { timestamp: string; id: string } | undefined;
+  try {
+    for (;;) {
+      const page = await storage.query({
+        source,
+        order: "asc",
+        limit: STORED_TURN_PAGE_ROWS,
+        exclude_capture_fragments: true,
+        ...(after !== undefined ? { after } : {}),
+      });
+      for (const event of page) {
+        if (keys.size < MAX_STORED_TURN_KEYS) keys.add(storedTurnKey(event));
+      }
+      const last = page.at(-1);
+      if (last === undefined || page.length < STORED_TURN_PAGE_ROWS) break;
+      after = { timestamp: last.timestamp, id: last.id };
+    }
+  } catch (err) {
+    // An event too large to read back cannot be compared. The file's turns
+    // are then stored again rather than the file never being read.
+    if (!(err instanceof StorageBudgetExceededError)) throw err;
+    keys.clear();
+  }
+  files.set(source, keys);
+  return keys;
+}
+
 /** Store one turn of a session file. A first read keys an event by where it
- *  ends, so a replayed page stores nothing twice. A re-read (generation above
- *  zero) meets what earlier reads stored: a turn whose text is already stored
- *  for its position is not stored again, and a turn whose position holds
- *  other text is keyed by position and text. Returns the timestamp the
- *  file's next event must follow. */
+ *  ends, so a replayed page stores nothing twice. Once a file has been found
+ *  changed and read again (generation above zero), positions mean nothing: a
+ *  turn already stored for the file is not stored again wherever it now
+ *  sits, and any other turn is keyed by the turn itself. Returns the
+ *  timestamp the file's next event must follow. */
 export async function storeJsonlTurn(opts: {
   extractor: Parameters<typeof captureDedupeKey>[0];
   /** Path, session, end offset and, for one record in parts, which part. */
@@ -138,37 +212,38 @@ export async function storeJsonlTurn(opts: {
   previousTimestamp: string | undefined;
   storage: Storage;
   policy: CaptureSourcePolicy<"unknown_path">;
-}): Promise<{ result: PipelineResult; timestamp: string | undefined }> {
-  const { candidate, previousTimestamp } = opts;
-  let dedupeKey = captureDedupeKey(opts.extractor, opts.position);
-  if (opts.generation > 0) {
-    const textKey = captureDedupeKey(opts.extractor, [
-      ...opts.position,
-      `text:${createHash("sha256").update(candidate.content).digest("hex")}`,
-    ]);
-    const stored = await opts.storage.getByIds([
-      eventIdForDedupeKey(dedupeKey),
-      eventIdForDedupeKey(textKey),
-    ]);
-    const same = stored.find((event) => event.content === candidate.content);
-    if (same !== undefined) {
-      return {
-        result: { accepted: true, id: same.id },
-        timestamp:
-          previousTimestamp === undefined ||
-          Date.parse(same.timestamp) > Date.parse(previousTimestamp)
-            ? same.timestamp
-            : previousTimestamp,
-      };
-    }
-    if (stored.length > 0) dedupeKey = textKey;
-  }
-  const timestamp = nextEventTimestamp(candidate.timestamp, previousTimestamp);
-  const result = await processExtractorCandidate(
-    { ...candidate, timestamp, dedupe_key: dedupeKey },
-    opts.storage,
-    opts.policy,
+}): Promise<{
+  result: { accepted: true } | { accepted: false; reason: string };
+  timestamp: string | undefined;
+}> {
+  const { candidate, storage } = opts;
+  const timestamp = nextEventTimestamp(
+    candidate.timestamp,
+    opts.previousTimestamp,
   );
+  const store = (dedupeKey: string) =>
+    processExtractorCandidate(
+      { ...candidate, timestamp, dedupe_key: dedupeKey },
+      storage,
+      opts.policy,
+    );
+  const storedAt = Date.parse(timestamp);
+  if (opts.generation === 0 || Number.isNaN(storedAt)) {
+    return {
+      result: await store(captureDedupeKey(opts.extractor, opts.position)),
+      timestamp,
+    };
+  }
+  const turnKey = storedTurnKey({
+    ...candidate,
+    timestamp: new Date(storedAt).toISOString(),
+  });
+  const known = await storedTurnKeysOf(storage, candidate.source);
+  if (known.has(turnKey)) return { result: { accepted: true }, timestamp };
+  const result = await store(
+    captureDedupeKey(opts.extractor, [candidate.source, "turn", turnKey]),
+  );
+  if (result.accepted) known.add(turnKey);
   return { result, timestamp };
 }
 

@@ -348,7 +348,7 @@ describe.each([claudeCode, codex])(
       expect(await handedToWaiter(since)).toEqual([]);
     });
 
-    it.fails("stores only the changed turn, and wakes no waiter, when a rewrite changes an earlier turn's length", async () => {
+    it("stores only the changed turn, and wakes no waiter, when a rewrite changes an earlier turn's length", async () => {
       const since = await firstRead();
       const longer = { question: "Q2", answer: "a longer B2" };
 
@@ -363,7 +363,7 @@ describe.each([claudeCode, codex])(
 
     // What Codex did to its old session files: the header changed, the file
     // lost its early turns, and the inode and modification time were kept.
-    it.fails("stores nothing and wakes no waiter when the file is rewritten in place without its early turns", async () => {
+    it("stores nothing and wakes no waiter when the file is rewritten in place without its early turns", async () => {
       writeJsonl(path, records(THREE, "legacy"));
       await pass();
       const before = await storage.query({ order: "asc" });
@@ -392,7 +392,7 @@ describe.each([claudeCode, codex])(
       expect(await handedToWaiter(since)).toEqual([]);
     });
 
-    it.fails("stores a turn again when only its tool output changed, at the same length", async () => {
+    it("stores a turn again when only its tool output changed, at the same length", async () => {
       const withTools = THREE.map((exchange, index) => ({
         ...exchange,
         tool: { command: `ls ${index}`, output: `out${index}` },
@@ -450,7 +450,7 @@ describe.each([claudeCode, codex])(
     // after a replacement, and then saw grow, so its last turn is stored
     // under a re-read key only. tests/fixtures/beta11-reread-state.json is
     // that database's rows and checkpoint with the file's path taken out.
-    it.fails("stores nothing when a file that beta.11 re-read and then extended is replaced by an identical copy", async () => {
+    it("stores nothing when a file that beta.11 re-read and then extended is replaced by an identical copy", async () => {
       const fixture = (
         JSON.parse(
           readFileSync(
