@@ -517,7 +517,7 @@ describe('AC8 — committed service contract and fail-closed child ceremony', ()
         reject(new Error('slow-body deadline was fail-open'));
       }, 6_000);
       socket.on('connect', () => {
-        socket.write('POST /v1/capture HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{');
+        socket.write(`POST /v1/capture HTTP/1.1\r\nHost: 127.0.0.1:${running!.ready.port}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{`);
       });
       socket.on('data', (chunk) => { bytes += chunk.toString('utf8'); });
       socket.on('close', () => {

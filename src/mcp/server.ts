@@ -208,12 +208,6 @@ export async function startMcpServer(
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
-      enableDnsRebindingProtection: true,
-      allowedHosts: [
-        `127.0.0.1:${boundPort}`,
-        `localhost:${boundPort}`,
-        `[::1]:${boundPort}`,
-      ],
     });
 
     try {
@@ -227,6 +221,29 @@ export async function startMcpServer(
 
   const httpServer: HttpServer = createServer((req, res) => {
     void (async () => {
+      // Every route reads or writes stored conversations. A browser page
+      // whose hostname has been rebound to this address still sends its own
+      // name as Host, so only the loopback names of this port are served.
+      const requestHost = req.headers.host;
+      if (
+        requestHost !== `127.0.0.1:${boundPort}` &&
+        requestHost !== `localhost:${boundPort}` &&
+        requestHost !== `[::1]:${boundPort}`
+      ) {
+        res.statusCode = 403;
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            error: {
+              code: -32000,
+              message: `Invalid Host header: ${requestHost ?? ''}`,
+            },
+            id: null,
+          }),
+        );
+        return;
+      }
       if (await handleServiceApi(req, res, storage, host)) return;
       if (await handleHealthz(req, res, host, boundPort, healthSnapshotProvider)) {
         return;

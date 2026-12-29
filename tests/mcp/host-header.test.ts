@@ -95,15 +95,7 @@ describe('Host header validation', () => {
     });
   }
 
-  it.each(ROUTES.filter((route) => route.path === '/mcp'))(
-    'refuses $method $path under a Host that is not this loopback endpoint',
-    async (route) => {
-      const response = await send(route, `evil.example:${handle.port}`);
-      expect(response.status).toBe(403);
-    },
-  );
-
-  it.fails.each(ROUTES.filter((route) => route.path !== '/mcp'))(
+  it.each(ROUTES)(
     'refuses $method $path under a Host that is not this loopback endpoint',
     async (route) => {
       for (const host of [
