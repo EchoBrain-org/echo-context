@@ -46,36 +46,31 @@ export function advanceAuthorityAcceptanceWindow(
   return accepted ? Math.min(previousConsecutive + 1, REQUIRED_AUTHORITY_SAMPLES) : 0;
 }
 
-export interface PreparingRecoveryAuthoritySample {
+export interface RecoveryStopSample {
   nextLoaded: boolean;
   nextRunning: boolean;
   nextPid: number | null;
   legacyRunning: boolean;
   legacyPid: number | null;
   listenerOwnerPids: ReadonlySet<number>;
-  endpointHealthy: boolean;
   endpointReachable: boolean;
 }
 
-/** A `preparing` receipt predates candidate startup. Its next-stop proof may
- * coexist with the preserved legacy process on the shared port. Accept only
- * an absent next label plus either a genuinely unowned endpoint or the
- * positively identified, healthy legacy PID as the sole listener. */
-export function preparingRecoveryAuthorityAccepted(
-  sample: PreparingRecoveryAuthoritySample,
-): boolean {
+/** Recovery converges on the legacy service, which may already hold the
+ * shared port, healthy or still starting. The next service is proven stopped
+ * by an absent next label plus an endpoint that is either unowned or owned
+ * by the positively identified legacy PID alone. */
+export function recoveryStopAccepted(sample: RecoveryStopSample): boolean {
   const nextAbsent =
     !sample.nextLoaded && !sample.nextRunning && sample.nextPid === null;
   const endpointUnowned =
     sample.listenerOwnerPids.size === 0 && !sample.endpointReachable;
-  const legacyIsSoleHealthyOwner =
+  const legacyIsSoleOwner =
     sample.legacyRunning &&
     sample.legacyPid !== null &&
     sample.listenerOwnerPids.size === 1 &&
-    sample.listenerOwnerPids.has(sample.legacyPid) &&
-    sample.endpointHealthy &&
-    sample.endpointReachable;
-  return nextAbsent && (endpointUnowned || legacyIsSoleHealthyOwner);
+    sample.listenerOwnerPids.has(sample.legacyPid);
+  return nextAbsent && (endpointUnowned || legacyIsSoleOwner);
 }
 
 /** One per-user lock serializes every launchd authority mutation, even when
@@ -163,7 +158,6 @@ export interface AuthorityRecoveryOps {
   stopNext: () => void | Promise<void>;
   restoreLegacy: () => void | Promise<void>;
   verifyLegacy: () => void | Promise<void>;
-  stopLegacy: () => void | Promise<void>;
 }
 
 export interface ConfirmedStopOps<T> {
@@ -350,7 +344,9 @@ export async function executeAuthorityRollback(
   }
 }
 
-/** Converge an interrupted transaction on the preserved legacy authority. */
+/** Converge an interrupted transaction on the preserved legacy authority. A
+ * legacy service that is not accepted in time is left as it is: stopping it
+ * would only move further from the state a later run converges on. */
 export async function executeAuthorityRecovery(
   ops: AuthorityRecoveryOps,
 ): Promise<void> {
@@ -368,22 +364,11 @@ export async function executeAuthorityRecovery(
     await ops.restoreLegacy();
     await ops.verifyLegacy();
   } catch (primary) {
-    try {
-      await ops.stopLegacy();
-    } catch (stopErr) {
-      throw transactionError(
-        'recover',
-        'ambiguous',
-        'stop_rejected_legacy',
-        `${errorMessage(primary)}; rejected legacy stop was also ambiguous: ` +
-          errorMessage(stopErr),
-      );
-    }
     throw transactionError(
       'recover',
       'ambiguous',
       'accept_legacy',
-      `${errorMessage(primary)}; legacy could not be accepted and was stopped`,
+      `${errorMessage(primary)}; legacy was left as it is, so run recover again once it has settled`,
     );
   }
 }
@@ -570,7 +555,8 @@ function runLaunchctl(args: string[], allowMissing = false): void {
 
 /** Load a launchd definition and explicitly request its first run. RunAtLoad
  * is retained as declarative policy, but `bootstrap` alone is not an
- * immediate-start contract on every supported macOS launchd. */
+ * immediate-start contract on every supported macOS launchd. The label is
+ * enabled first: one disabled when authority moved away cannot be loaded. */
 export function bootstrapAndKickstartLaunchdAgent(
   label: string,
   plistPath: string,
@@ -578,10 +564,17 @@ export function bootstrapAndKickstartLaunchdAgent(
 ): void {
   assertLabel(label);
   const domain = launchDomain();
+  execute(['enable', `${domain}/${label}`]);
   execute(['bootstrap', domain, plistPath]);
   // Bare kickstart starts a dormant job without killing one that raced to
   // start from RunAtLoad while bootstrap returned.
   execute(['kickstart', `${domain}/${label}`]);
+}
+
+/** launchd loads every enabled agent at login. Two agents on one port must
+ * not both be enabled, so the one authority moved away from is disabled. */
+function disableLaunchdAgent(label: string): void {
+  runLaunchctl(['disable', `${launchDomain()}/${label}`]);
 }
 
 async function ensureLaunchdAgentStarted(
@@ -776,7 +769,7 @@ async function waitForLegacyAuthority(
   );
 }
 
-async function waitForPreparingNextStopped(
+async function waitForNextStoppedForRecovery(
   nextLabel: string,
   legacyLabel: string,
   expectedLegacyPlist: AuthorityPlistBinding,
@@ -790,16 +783,14 @@ async function waitForPreparingNextStopped(
     const next = launchdProcess(nextLabel);
     const legacy = launchdProcess(legacyLabel);
     const listenerOwnerPids = listeningSocketOwnerPids(config.port);
-    const endpointHealthy = await endpointReportsHealthy(config);
     const endpointReachable = await canConnect(config.host, config.port);
-    const accepted = preparingRecoveryAuthorityAccepted({
+    const accepted = recoveryStopAccepted({
       nextLoaded: next.loaded,
       nextRunning: next.running,
       nextPid: next.pid,
       legacyRunning: legacy.running,
       legacyPid: legacy.pid,
       listenerOwnerPids,
-      endpointHealthy,
       endpointReachable,
     });
     consecutive = advanceAuthorityAcceptanceWindow(consecutive, accepted);
@@ -808,7 +799,7 @@ async function waitForPreparingNextStopped(
   }
   throw new Error(
     `launch agent ${nextLabel} was not proven absent while either the endpoint was unowned ` +
-      `or recorded legacy ${legacyLabel} was its sole healthy owner at ` +
+      `or recorded legacy ${legacyLabel} was its sole owner at ` +
       `${config.host}:${config.port}`,
   );
 }
@@ -1226,6 +1217,18 @@ function assertReceiptBindings(input: {
   }
 }
 
+/** A stop is proven within 30 s. Becoming healthy may take a catch-up over
+ * the whole history, and the legacy service gets as long for it as the next. */
+function authorityTimeouts(healthTimeoutMs: number | undefined): {
+  healthMs: number;
+  stopMs: number;
+} {
+  return {
+    healthMs: healthTimeoutMs ?? 300_000,
+    stopMs: Math.min(healthTimeoutMs ?? 30_000, 30_000),
+  };
+}
+
 function requestLaunchdStop(label: string): void {
   // Target the loaded service identifier, not mutable plist contents.
   runLaunchctl(['bootout', `${launchDomain()}/${label}`], true);
@@ -1252,7 +1255,7 @@ function stopLaunchdAgentAndWait(
   return stopLaunchdAgentAndThen(label, config, timeoutMs, () => undefined);
 }
 
-function stopPreparingNextAndThen<T>(
+function stopNextForRecoveryAndThen<T>(
   nextLabel: string,
   legacyLabel: string,
   legacyPlist: AuthorityPlistBinding,
@@ -1263,7 +1266,7 @@ function stopPreparingNextAndThen<T>(
   return executeConfirmedStop({
     requestStop: () => requestLaunchdStop(nextLabel),
     verifyStopped: () =>
-      waitForPreparingNextStopped(
+      waitForNextStoppedForRecovery(
         nextLabel,
         legacyLabel,
         legacyPlist,
@@ -1284,20 +1287,23 @@ async function restoreRecordedLegacyState(
   if (initiallyRunning) {
     await ensureLaunchdAgentStarted(label, plistPath, config, timeoutMs);
   } else {
+    runLaunchctl(['enable', `${launchDomain()}/${label}`]);
     await stopLaunchdAgentAndWait(label, config, timeoutMs);
   }
 }
 
+/** A legacy service gets as long to become healthy as a next one does; a
+ * stop is proven within the shorter stop deadline. */
 function verifyRecordedLegacyState(
   initiallyRunning: boolean,
   label: string,
   plist: AuthorityPlistBinding,
   config: ContextRuntimeConfig,
-  timeoutMs: number,
+  timeouts: { healthMs: number; stopMs: number },
 ): Promise<void> {
   return initiallyRunning
-    ? waitForLegacyAuthority(label, plist, config, timeoutMs)
-    : waitForLegacyStoppedState(label, plist, config, timeoutMs);
+    ? waitForLegacyAuthority(label, plist, config, timeouts.healthMs)
+    : waitForLegacyStoppedState(label, plist, config, timeouts.stopMs);
 }
 
 /**
@@ -1329,14 +1335,15 @@ async function cutoverLaunchdAgentUnlocked(
     options.expectedPromotionReceiptDigest,
   );
   const legacyPlist = plistBinding(legacyPlistPath);
-  const authorityStopTimeoutMs = Math.min(options.healthTimeoutMs ?? 30_000, 30_000);
+  const timeouts = authorityTimeouts(options.healthTimeoutMs);
+  const authorityStopTimeoutMs = timeouts.stopMs;
   const legacyInitiallyRunning = serviceIsRunning(options.legacyLabel);
   await verifyRecordedLegacyState(
     legacyInitiallyRunning,
     options.legacyLabel,
     legacyPlist,
     options.config,
-    authorityStopTimeoutMs,
+    timeouts,
   );
   let receipt: AuthorityReceipt = createAuthorityReceipt({
     home: options.config.home,
@@ -1403,6 +1410,7 @@ async function cutoverLaunchdAgentUnlocked(
           options.config,
           installed,
         );
+        disableLaunchdAgent(options.legacyLabel);
         receipt = {
           ...receipt,
           status: 'active_next',
@@ -1428,7 +1436,7 @@ async function cutoverLaunchdAgentUnlocked(
           options.legacyLabel,
           legacyPlist,
           options.config,
-          authorityStopTimeoutMs,
+          timeouts,
         ),
     });
   } catch (err) {
@@ -1521,7 +1529,8 @@ async function rollbackLaunchdCutoverUnlocked(
     throw new Error('active_next receipt has no accepted next plist binding');
   }
   const nextConfig = withLaunchIdentity(options.config, readLaunchIdentity(nextPlistPath));
-  const authorityStopTimeoutMs = Math.min(options.healthTimeoutMs ?? 30_000, 30_000);
+  const timeouts = authorityTimeouts(options.healthTimeoutMs);
+  const authorityStopTimeoutMs = timeouts.stopMs;
   let nextAtRollback: ReturnType<typeof readDatabaseWatermark> | undefined;
   receipt = {
     ...receipt,
@@ -1548,13 +1557,15 @@ async function rollbackLaunchdCutoverUnlocked(
           options.config,
           authorityStopTimeoutMs,
         ),
-      verifyLegacy: () =>
-        waitForLegacyAuthority(
+      verifyLegacy: async () => {
+        await waitForLegacyAuthority(
           options.legacyLabel,
           receipt.legacyPlist,
           options.config,
-          authorityStopTimeoutMs,
-        ),
+          timeouts.healthMs,
+        );
+        disableLaunchdAgent(nextLabel);
+      },
       stopLegacy: () =>
         stopLaunchdAgentAndWait(
           options.legacyLabel,
@@ -1569,7 +1580,7 @@ async function rollbackLaunchdCutoverUnlocked(
           authorityStopTimeoutMs,
         ),
       verifyNext: () =>
-        waitForExactHealth(nextLabel, nextConfig, options.healthTimeoutMs ?? 300_000),
+        waitForExactHealth(nextLabel, nextConfig, timeouts.healthMs),
     });
   } catch (err) {
     const acceptance =
@@ -1670,7 +1681,7 @@ async function recoverLaunchdAuthorityUnlocked(
     await waitForExactHealth(
       receipt.nextLabel,
       nextConfig,
-      options.healthTimeoutMs ?? 300_000,
+      authorityTimeouts(options.healthTimeoutMs).healthMs,
     );
     return {
       status: receipt.status,
@@ -1681,24 +1692,15 @@ async function recoverLaunchdAuthorityUnlocked(
     };
   }
 
+  const timeouts = authorityTimeouts(options.healthTimeoutMs);
   if (receipt.status === 'cutover_failed' || receipt.status === 'rolled_back') {
-    const timeoutMs = Math.min(options.healthTimeoutMs ?? 30_000, 30_000);
-    if (receipt.status === 'rolled_back') {
-      await waitForLegacyAuthority(
-        receipt.legacyLabel,
-        receipt.legacyPlist,
-        runtimeConfig,
-        timeoutMs,
-      );
-    } else {
-      await verifyRecordedLegacyState(
-        receipt.legacyInitiallyRunning,
-        receipt.legacyLabel,
-        receipt.legacyPlist,
-        runtimeConfig,
-        timeoutMs,
-      );
-    }
+    await verifyRecordedLegacyState(
+      receipt.status === 'rolled_back' || receipt.legacyInitiallyRunning,
+      receipt.legacyLabel,
+      receipt.legacyPlist,
+      runtimeConfig,
+      timeouts,
+    );
     return {
       status: receipt.status,
       acceptedAuthority: 'legacy',
@@ -1711,12 +1713,11 @@ async function recoverLaunchdAuthorityUnlocked(
   const recoveringPreparing = receipt.status === 'preparing';
   const recoveringRollback = receipt.status === 'rollback_ambiguous';
   const recoverLegacyRunning = recoveringRollback || receipt.legacyInitiallyRunning;
-  const authorityStopTimeoutMs = Math.min(options.healthTimeoutMs ?? 30_000, 30_000);
+  const authorityStopTimeoutMs = timeouts.stopMs;
   let recoveredNextAtRollback: ReturnType<typeof readDatabaseWatermark> | undefined;
   receipt = {
     ...receipt,
-    // Preserve the pre-stop phase until authority is terminally accepted. A
-    // retry must retain the rule that healthy legacy can own the shared port.
+    // Keep the phase until authority is terminally accepted.
     status: recoveringPreparing
       ? 'preparing'
       : recoveringRollback
@@ -1734,21 +1735,14 @@ async function recoverLaunchdAuthorityUnlocked(
           recoveringRollback
             ? readDatabaseWatermark(runtimeConfig.dbPath)
             : undefined;
-        recoveredNextAtRollback = recoveringPreparing
-          ? await stopPreparingNextAndThen(
-              receipt.nextLabel,
-              receipt.legacyLabel,
-              receipt.legacyPlist,
-              runtimeConfig,
-              authorityStopTimeoutMs,
-              afterStopped,
-            )
-          : await stopLaunchdAgentAndThen(
-              receipt.nextLabel,
-              runtimeConfig,
-              authorityStopTimeoutMs,
-              afterStopped,
-            );
+        recoveredNextAtRollback = await stopNextForRecoveryAndThen(
+          receipt.nextLabel,
+          receipt.legacyLabel,
+          receipt.legacyPlist,
+          runtimeConfig,
+          authorityStopTimeoutMs,
+          afterStopped,
+        );
       },
       restoreLegacy: () =>
         restoreRecordedLegacyState(
@@ -1758,20 +1752,16 @@ async function recoverLaunchdAuthorityUnlocked(
           runtimeConfig,
           authorityStopTimeoutMs,
         ),
-      verifyLegacy: () =>
-        verifyRecordedLegacyState(
+      verifyLegacy: async () => {
+        await verifyRecordedLegacyState(
           recoverLegacyRunning,
           receipt.legacyLabel,
           receipt.legacyPlist,
           runtimeConfig,
-          authorityStopTimeoutMs,
-        ),
-      stopLegacy: () =>
-        stopLaunchdAgentAndWait(
-          receipt.legacyLabel,
-          runtimeConfig,
-          authorityStopTimeoutMs,
-        ),
+          timeouts,
+        );
+        disableLaunchdAgent(receipt.nextLabel);
+      },
     });
   } catch (err) {
     receipt = {

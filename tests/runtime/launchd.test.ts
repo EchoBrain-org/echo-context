@@ -14,7 +14,7 @@ import {
   executeAuthorityTransfer,
   executeConfirmedStop,
   acquireAuthorityOperationLock,
-  preparingRecoveryAuthorityAccepted,
+  recoveryStopAccepted,
   renderLaunchdPlist,
 } from '../../src/runtime/launchd.js';
 
@@ -40,6 +40,7 @@ describe('launchd package boundary', () => {
     );
     const domain = `gui/${process.getuid?.()}`;
     expect(calls).toEqual([
+      ['enable', `${domain}/com.echo.context.candidate`],
       ['bootstrap', domain, '/tmp/context.plist'],
       ['kickstart', `${domain}/com.echo.context.candidate`],
     ]);
@@ -54,11 +55,11 @@ describe('launchd package boundary', () => {
         '/tmp/context.plist',
         (args) => {
           bootstrapCalls.push(args);
-          throw new Error('bootstrap rejected');
+          if (args[0] === 'bootstrap') throw new Error('bootstrap rejected');
         },
       ),
     ).toThrow('bootstrap rejected');
-    expect(bootstrapCalls).toHaveLength(1);
+    expect(bootstrapCalls.map((args) => args[0])).toEqual(['enable', 'bootstrap']);
 
     const kickstartCalls: string[][] = [];
     expect(() =>
@@ -72,6 +73,7 @@ describe('launchd package boundary', () => {
       ),
     ).toThrow('kickstart rejected');
     expect(kickstartCalls.map((args) => args[0])).toEqual([
+      'enable',
       'bootstrap',
       'kickstart',
     ]);
@@ -123,22 +125,33 @@ describe('launchd package boundary', () => {
 });
 
 describe('launchd authority transactions', () => {
-  it('accepts an absent preparing candidate while healthy legacy solely owns the port', () => {
+  it('accepts an absent candidate while legacy solely owns the port or nobody does', () => {
+    const legacyOwnsPort = {
+      nextLoaded: false,
+      nextRunning: false,
+      nextPid: null,
+      legacyRunning: true,
+      legacyPid: 410,
+      listenerOwnerPids: new Set([410]),
+      endpointReachable: true,
+    };
+    expect(recoveryStopAccepted(legacyOwnsPort)).toBe(true);
+    // Legacy has bound the port but is not serving yet.
     expect(
-      preparingRecoveryAuthorityAccepted({
-        nextLoaded: false,
-        nextRunning: false,
-        nextPid: null,
-        legacyRunning: true,
-        legacyPid: 410,
-        listenerOwnerPids: new Set([410]),
-        endpointHealthy: true,
-        endpointReachable: true,
+      recoveryStopAccepted({ ...legacyOwnsPort, endpointReachable: false }),
+    ).toBe(true);
+    expect(
+      recoveryStopAccepted({
+        ...legacyOwnsPort,
+        legacyRunning: false,
+        legacyPid: null,
+        listenerOwnerPids: new Set(),
+        endpointReachable: false,
       }),
     ).toBe(true);
   });
 
-  it('rejects preparing recovery when next exists or the port owner is not legacy', () => {
+  it('rejects a recovery stop when next exists or the port owner is not legacy', () => {
     const acceptedLegacy = {
       nextLoaded: false,
       nextRunning: false,
@@ -146,11 +159,10 @@ describe('launchd authority transactions', () => {
       legacyRunning: true,
       legacyPid: 410,
       listenerOwnerPids: new Set([410]),
-      endpointHealthy: true,
       endpointReachable: true,
     };
     expect(
-      preparingRecoveryAuthorityAccepted({
+      recoveryStopAccepted({
         ...acceptedLegacy,
         nextLoaded: true,
         nextRunning: true,
@@ -158,31 +170,30 @@ describe('launchd authority transactions', () => {
       }),
     ).toBe(false);
     expect(
-      preparingRecoveryAuthorityAccepted({
+      recoveryStopAccepted({
         ...acceptedLegacy,
         listenerOwnerPids: new Set([999]),
       }),
     ).toBe(false);
   });
 
-  it('recovers a preparing receipt without stopping an already accepted legacy owner', async () => {
+  it('recovers without stopping a legacy service that already owns the port', async () => {
     const calls: string[] = [];
     await executeAuthorityRecovery({
       stopNext: () => {
         calls.push('prove-next-absent-with-legacy-owner');
         if (
-          !preparingRecoveryAuthorityAccepted({
+          !recoveryStopAccepted({
             nextLoaded: false,
             nextRunning: false,
             nextPid: null,
             legacyRunning: true,
             legacyPid: 410,
             listenerOwnerPids: new Set([410]),
-            endpointHealthy: true,
             endpointReachable: true,
           })
         ) {
-          throw new Error('preparing authority was not accepted');
+          throw new Error('recovery stop was not accepted');
         }
       },
       restoreLegacy: () => {
@@ -190,9 +201,6 @@ describe('launchd authority transactions', () => {
       },
       verifyLegacy: () => {
         calls.push('verify-legacy');
-      },
-      stopLegacy: () => {
-        calls.push('stop-legacy');
       },
     });
     expect(calls).toEqual([
@@ -447,9 +455,29 @@ describe('launchd authority transactions', () => {
       verifyLegacy: () => {
         calls.push('verify-legacy');
       },
-      stopLegacy: () => {
-        calls.push('stop-legacy');
+    });
+    expect(calls).toEqual(['stop-next', 'start-legacy', 'verify-legacy']);
+  });
+
+  it('recovery leaves a legacy service it could not accept in time as it is', async () => {
+    const calls: string[] = [];
+    const operation = executeAuthorityRecovery({
+      stopNext: () => {
+        calls.push('stop-next');
       },
+      restoreLegacy: () => {
+        calls.push('start-legacy');
+      },
+      verifyLegacy: () => {
+        calls.push('verify-legacy');
+        throw new Error('legacy is still starting');
+      },
+    });
+    await expect(operation).rejects.toMatchObject({
+      acceptedAuthority: 'ambiguous',
+      operation: 'recover',
+      failedPhase: 'accept_legacy',
+      message: expect.stringMatching(/legacy is still starting; legacy was left as it is/),
     });
     expect(calls).toEqual(['stop-next', 'start-legacy', 'verify-legacy']);
   });
@@ -466,9 +494,6 @@ describe('launchd authority transactions', () => {
       },
       verifyLegacy: () => {
         calls.push('verify-legacy');
-      },
-      stopLegacy: () => {
-        calls.push('stop-legacy');
       },
     });
     await expect(operation).rejects.toMatchObject({
@@ -522,9 +547,6 @@ describe('launchd authority transactions', () => {
       verifyLegacy: () => {
         calls.push('verify-stopped-unowned');
       },
-      stopLegacy: () => {
-        calls.push('stop-legacy');
-      },
     });
     expect(calls).toEqual([
       'stop-next',
@@ -555,9 +577,6 @@ describe('launchd authority transactions', () => {
       },
       verifyLegacy: () => {
         calls.push('verify-legacy');
-      },
-      stopLegacy: () => {
-        calls.push('stop-legacy');
       },
     });
     expect(calls).toEqual([

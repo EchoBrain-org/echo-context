@@ -195,7 +195,7 @@ describe('install, cutover, rollback and recover against a scratch home', () => 
     expect(fakeLaunchd.isHealthy(OLD)).toBe(true);
   });
 
-  it.fails('leaves one agent able to start after a cutover, and the other one after a rollback', async () => {
+  it('leaves one agent able to start after a cutover, and the other one after a rollback', async () => {
     await installOld();
     await cutover();
     expect(readAuthorityReceipt(newConfig.home).status).toBe('active_next');
@@ -224,7 +224,30 @@ describe('install, cutover, rollback and recover against a scratch home', () => 
     expect(fakeLaunchd.isHealthy(OLD)).toBe(true);
   }, 60_000);
 
-  it.fails('recovers onto an old service that was slow to come back, however often recover is run', async () => {
+  it('recovers a cutover that died after the new service had started', async () => {
+    await installOld();
+    await cutover();
+    // What a cutover killed before its last write leaves: the old service
+    // stopped and disabled, the new one running, the receipt one step behind.
+    const path = authorityReceiptPath(newConfig.home);
+    writeFileSync(
+      path,
+      JSON.stringify({ ...readAuthorityReceipt(newConfig.home), status: 'legacy_stopped' }),
+    );
+    expect(fakeLaunchd.running()).toEqual([NEW]);
+
+    expect(await recover()).toMatchObject({
+      status: 'cutover_failed',
+      acceptedAuthority: 'legacy',
+    });
+    expect(fakeLaunchd.running()).toEqual([OLD]);
+    expect(fakeLaunchd.isHealthy(OLD)).toBe(true);
+
+    await fakeLaunchd.rebootAndLogin();
+    expect(fakeLaunchd.loaded()).toEqual([OLD]);
+  }, 60_000);
+
+  it('recovers onto an old service that was slow to come back, however often recover is run', async () => {
     await installOld();
     // The new version never becomes healthy, and the old one, restarted by
     // the fail-back, needs longer than the deadline.
@@ -253,7 +276,7 @@ describe('install, cutover, rollback and recover against a scratch home', () => 
     expect(fakeLaunchd.loaded()).toEqual([OLD]);
   }, 90_000);
 
-  it.fails('recovers after the operator stopped the old service by hand', async () => {
+  it('recovers after the operator stopped the old service by hand', async () => {
     await installOld();
     fakeLaunchd.behaviour.set(NEW, { neverHealthy: true });
     fakeLaunchd.behaviour.set(OLD, { restartHealthyAfterMs: 3 * DEADLINE_MS });

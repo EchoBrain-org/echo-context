@@ -459,6 +459,14 @@ arguments recorded by cutover (including a nondefault port, when used):
   --home "$FINAL_HOME"
 ```
 
+Both services share one port, and launchd starts every enabled agent at login.
+So the service that authority moves away from is disabled (`launchctl disable`)
+once the other is accepted: the legacy label after a cutover, the next label
+after a rollback or a recovery. Starting a service enables it again. `recover`
+gives the legacy service as long to become healthy as a cutover gives the next
+one; if that is not long enough it reports so and leaves the service running,
+and running it again finishes the recovery.
+
 Neither command deletes the legacy database or plist. `rollback` is retained as
 an explicit operator action after a successful cutover. It preserves the next
 database and reports whether state diverged, but does **not** reverse-merge
