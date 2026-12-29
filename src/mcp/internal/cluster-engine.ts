@@ -32,6 +32,9 @@ import { WIRE_SHAPE_CAPS } from '../wire-shape/caps.js';
 
 export const STORAGE_OVERFETCH = 10;
 const CLUSTER_STORAGE_PAGE_ROWS = 500;
+/** The delayed lane reads everything captured after `until`; without a bound its cost
+ *  grows with the whole ledger on every historical call. */
+const CLUSTER_DELAYED_LANE_MAX_PAGES = 4;
 export const CLUSTER_MAX_RAW_OBSERVATIONS = 4_000;
 export const CLUSTER_MAX_RAW_STORED_BYTES = 32 * 1024 * 1024;
 
@@ -204,7 +207,7 @@ async function queryClusterPage(
   }
 }
 
-type ClusterInputTruncationReason = 'raw_observations' | 'raw_bytes';
+type ClusterInputTruncationReason = 'raw_observations' | 'raw_bytes' | 'storage_pages';
 type ClusterRowConsumer = (
   rows: readonly CaptureEvent[],
 ) => ClusterInputTruncationReason | undefined;
@@ -260,6 +263,7 @@ function captureEventStoredBytes(event: CaptureEvent): number {
 interface ClusterLaneScan {
   filter: QueryFilter;
   order: 'asc' | 'desc';
+  maxPages?: number;
 }
 
 /** Reads cluster input through two lanes: first the indexed `[since, until)` observation
@@ -321,7 +325,8 @@ async function queryClusterEvents(
     let byteSafePageRows = CLUSTER_STORAGE_PAGE_ROWS;
     const consume: ClusterRowConsumer = appendUnique;
 
-    for (;;) {
+    for (let pages = 0; ; pages += 1) {
+      if (lane.maxPages !== undefined && pages >= lane.maxPages) return 'storage_pages';
       const remaining = requested - logicalCandidates.size;
       if (remaining <= 0) return undefined;
       const pageLimit = Math.min(
@@ -399,6 +404,7 @@ async function queryClusterEvents(
     delayedTruncationReason = await scanLane({
       filter: delayedFilter,
       order: 'asc',
+      maxPages: CLUSTER_DELAYED_LANE_MAX_PAGES,
     });
   }
 
@@ -492,7 +498,9 @@ async function runRecentWorkContextPass(
     const budget =
       storagePage.delayedTruncationReason === 'raw_bytes'
         ? `${CLUSTER_MAX_RAW_STORED_BYTES} retained bytes`
-        : `${CLUSTER_MAX_RAW_OBSERVATIONS} raw observations`;
+        : storagePage.delayedTruncationReason === 'storage_pages'
+          ? `${CLUSTER_DELAYED_LANE_MAX_PAGES} storage pages`
+          : `${CLUSTER_MAX_RAW_OBSERVATIONS} raw observations`;
     response.warnings.push(
       `[DELAYED_OBSERVATION_INPUT_BUDGET] delayed-observation recovery reached the shared bounded ${budget}. Indexed on-time results are preserved, but later-captured observations whose occurrence belongs to this window may be omitted. Use repo_path where available or inspect later capture ranges for complete delayed coverage.`,
     );

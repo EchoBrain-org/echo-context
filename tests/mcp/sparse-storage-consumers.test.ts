@@ -551,7 +551,7 @@ describe('bounded sparse-scan MCP consumers', () => {
     }
   });
 
-  it('reads past 4,001 newer observations without retaining them or truncating', async () => {
+  it('does not let 4,001 newer observations starve a historical on-time target', async () => {
     const storage = new MemoryStorage();
     const targetId = await storage.append(
       codexTurn({
@@ -577,8 +577,10 @@ describe('bounded sparse-scan MCP consumers', () => {
 
     expect(returnedIds.filter((id) => id === targetId)).toHaveLength(1);
     expect(result.result_caps.atoms_total_in_window).toBe(1);
-    expect(result.result_caps.truncated).toBe(false);
-    expect(result.warnings).toEqual([]);
+    expect(result.result_caps.truncated).toBe(true);
+    expect(result.warnings).toEqual([
+      expect.stringMatching(/DELAYED_OBSERVATION_INPUT_BUDGET.*4 storage pages/),
+    ]);
   });
 
   it('rebases admitted legacy descendant roots onto the queried project partition', async () => {
