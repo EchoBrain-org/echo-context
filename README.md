@@ -242,9 +242,8 @@ npm run ci
 That command verifies the exact toolchain and lockfile/shrinkwrap parity,
 installs and verifies the pinned secret scanner, snapshots and scans complete
 remote Git history plus the candidate commit, runs a clean dependency install,
-type-checks, lints, runs the ordinary test suite, verifies inventory and source
-authority, checks Git object integrity, and builds and verifies a temporary
-deterministic source artifact. Temporary scanner and artifact files are removed
+type-checks, lints, runs the ordinary test suite, checks Git object integrity,
+and builds and verifies a temporary deterministic source artifact. Temporary scanner and artifact files are removed
 before it returns.
 
 The separate onboarding workflow proves the portable, manual-daemon path on

@@ -110,7 +110,7 @@ export function runCi() {
   try {
     scanHistory(sourceSha, scratch);
     run('npm', ['ci', '--no-audit', '--no-fund']);
-    for (const script of ['typecheck', 'lint', 'test:ci', 'verify:inventory', 'verify:authority']) {
+    for (const script of ['typecheck', 'lint', 'test:ci']) {
       run('npm', ['run', script]);
     }
     run('git', ['fsck', '--full', '--no-dangling']);

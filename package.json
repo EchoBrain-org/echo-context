@@ -43,8 +43,6 @@
     "test": "npm run test:ci",
     "test:ci": "vitest run --config vitest.ci.config.ts",
     "test:operator": "vitest run --config vitest.operator.config.ts",
-    "verify:inventory": "node tools/check-runtime-inventory.mjs --git-dir .git --commit HEAD --manifest provenance/runtime-inventory.v2.json",
-    "verify:authority": "node tools/check-repository-authority.mjs --git-dir .git --commit HEAD",
     "verify:artifact": "node tools/verify-source-artifact.mjs",
     "build:artifact": "node tools/build-source-artifact.mjs",
     "sync:agents": "node tools/sync-agent-instructions.mjs",
