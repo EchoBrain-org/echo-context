@@ -212,9 +212,9 @@ describe('get_atoms', () => {
       expect(atom.metadata).toEqual({
         session_id: 'abc',
         repo_root: '/repo',
-        tool_calls: { __elided: true, original_size: expect.any(Number) },
+        tool_calls: [{ name: 'Bash', args: 'npm run build', output: '…[300002 bytes elided]…' }],
       });
-      expect(atom.metadata_bytes_elided).toBeGreaterThan(300_000);
+      expect(atom.metadata_bytes_elided).toBeGreaterThan(299_000);
       expect(atom.truncations).toContain('metadata');
       expect(r.next_cursor).toBeNull();
     }
@@ -234,7 +234,9 @@ describe('get_atoms', () => {
 
     const r = await getAtoms(store, { atom_ids: [id1] });
     expect(r.atoms[0]!.metadata!['session_id']).toBe('abc');
-    expect(r.atoms[0]!.metadata!['tool_calls']).toMatchObject({ __elided: true });
+    expect(r.atoms[0]!.metadata!['tool_calls']).toEqual([
+      { name: 'Bash', output: '…[120002 bytes elided]…' },
+    ]);
     expect(r.atoms[0]!.metadata_bytes_elided).toBeGreaterThan(100_000);
     expect(r.atoms[0]!.truncations).toEqual(['metadata']);
     expect(r.atoms[0]!.content).toBe(body);

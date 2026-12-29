@@ -88,7 +88,7 @@ describe('projectMatch — fitting one atom to a room', () => {
     expect(m.content).toMatch(/bytes elided/);
   });
 
-  it('replaces the largest metadata values first and keeps small neighbours', () => {
+  it('elides the largest metadata strings first and keeps structure and small neighbours', () => {
     const m = projectMatch(
       ev({
         metadata: {
@@ -102,7 +102,7 @@ describe('projectMatch — fitting one atom to a room', () => {
     );
     expect(m.metadata).toEqual({
       session_id: 'abc',
-      huge: { __elided: true, original_size: 20_002 },
+      huge: '…[20002 bytes elided]…',
       large: { nested: 'y'.repeat(6_000) },
       git_state: { branch: 'main' },
     });

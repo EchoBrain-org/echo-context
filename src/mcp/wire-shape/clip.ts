@@ -64,18 +64,42 @@ export interface FittedMetadata {
   bytes_elided: number;
 }
 
-/** Fits metadata to a serialized JSON budget by replacing its largest values with
- *  `{__elided: true, original_size: N}`. Empty when even the placeholders do not fit. */
+/** Fits metadata to a serialized JSON budget. The largest strings anywhere inside it are
+ *  replaced by an elision marker first, so structure and small values survive; whole
+ *  top-level values become `{__elided: true, original_size: N}` only if that is not
+ *  enough. Empty when even the placeholders do not fit. */
 export function fitMetadata(
   metadata: Record<string, unknown>,
   jsonBudget: number,
 ): FittedMetadata {
   const originalBytes = jsonByteLength(metadata);
   if (originalBytes <= jsonBudget) return { metadata, bytes_elided: 0 };
-  const out: Record<string, unknown> = { ...metadata };
+  const out = structuredClone(metadata);
   let bytes = originalBytes;
-  const bySize = Object.keys(metadata)
-    .map((key) => ({ key, size: utf8ByteLength(JSON.stringify(metadata[key]) ?? '') }))
+
+  const strings: { holder: Record<string, unknown> | unknown[]; key: string | number; size: number }[] = [];
+  const collect = (holder: Record<string, unknown> | unknown[]): void => {
+    for (const [key, value] of Object.entries(holder)) {
+      if (typeof value === 'string') {
+        strings.push({ holder, key, size: jsonByteLength(value) });
+      } else if (typeof value === 'object' && value !== null) {
+        collect(value as Record<string, unknown> | unknown[]);
+      }
+    }
+  };
+  collect(out);
+  strings.sort((a, b) => b.size - a.size);
+  for (const { holder, key, size } of strings) {
+    const replacement = marker(size).trim();
+    const saved = size - jsonByteLength(replacement);
+    if (saved <= 0) break;
+    (holder as Record<string | number, unknown>)[key] = replacement;
+    bytes -= saved;
+    if (bytes <= jsonBudget) return { metadata: out, bytes_elided: originalBytes - bytes };
+  }
+
+  const bySize = Object.keys(out)
+    .map((key) => ({ key, size: utf8ByteLength(JSON.stringify(out[key]) ?? '') }))
     .sort((a, b) => b.size - a.size || (a.key < b.key ? -1 : 1));
   for (const { key, size } of bySize) {
     const placeholder = { __elided: true, original_size: size };
