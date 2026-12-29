@@ -1,0 +1,231 @@
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import { basename, join } from 'node:path';
+import { ECHO_CONTEXT_VERSION } from '../../src/version.js';
+
+interface SpawnResult {
+  status: number;
+  stdout: string;
+  stderr: string;
+}
+
+interface Job {
+  pid: number | null;
+  startedAt: number;
+  healthyAfterMs: number;
+  env: Record<string, string>;
+  server: Server | null;
+  listening: boolean;
+}
+
+/** How one label's daemon behaves once launchd starts it. */
+export interface DaemonBehaviour {
+  /** Time until /healthz reports healthy, for every start after the first:
+   * a daemon that has history to catch up on when it is started again. */
+  restartHealthyAfterMs?: number;
+  neverHealthy?: boolean;
+}
+
+const ok = (stdout = ''): SpawnResult => ({ status: 0, stdout, stderr: '' });
+const failed = (status: number, stderr: string): SpawnResult => ({
+  status,
+  stdout: '',
+  stderr,
+});
+
+function plistEnvironment(plistPath: string): Record<string, string> {
+  const raw = readFileSync(plistPath, 'utf8');
+  const env: Record<string, string> = {};
+  for (const match of raw.matchAll(
+    /<key>(ECHO_CONTEXT_[A-Z_]+)<\/key>\s*<string>([^<]*)<\/string>/g,
+  )) {
+    env[match[1]!] = match[2]!;
+  }
+  return env;
+}
+
+/**
+ * A stand-in for the per-user launchd domain and the daemons it runs: loaded
+ * jobs, the disabled list, and one real loopback HTTP listener per running
+ * job that answers /healthz from the identity in its plist. It answers the
+ * launchctl, lsof, plutil and sleep invocations the launchd commands make.
+ */
+class FakeLaunchd {
+  home = '';
+  readonly disabled = new Set<string>();
+  readonly behaviour = new Map<string, DaemonBehaviour>();
+  private readonly jobs = new Map<string, Job>();
+  private readonly starts = new Map<string, number>();
+  private nextPid = 40_000;
+
+  async reset(home: string): Promise<void> {
+    await this.powerOff();
+    this.home = home;
+    this.disabled.clear();
+    this.behaviour.clear();
+    this.starts.clear();
+  }
+
+  loaded(): string[] {
+    return [...this.jobs.keys()].sort();
+  }
+
+  /** Labels whose process is alive, whether or not it is healthy yet. */
+  running(): string[] {
+    return [...this.jobs]
+      .filter(([, job]) => job.pid !== null)
+      .map(([label]) => label)
+      .sort();
+  }
+
+  isHealthy(label: string): boolean {
+    const job = this.jobs.get(label);
+    if (job === undefined || job.pid === null || !job.listening) return false;
+    return (
+      this.behaviour.get(label)?.neverHealthy !== true &&
+      Date.now() - job.startedAt >= job.healthyAfterMs
+    );
+  }
+
+  private startProcess(label: string, job: Job): void {
+    if (job.pid !== null) return;
+    job.pid = this.nextPid;
+    this.nextPid += 1;
+    job.startedAt = Date.now();
+    const starts = (this.starts.get(label) ?? 0) + 1;
+    this.starts.set(label, starts);
+    job.healthyAfterMs =
+      starts > 1 ? (this.behaviour.get(label)?.restartHealthyAfterMs ?? 0) : 0;
+    const server = createServer((request, response) => {
+      const healthy = this.isHealthy(label);
+      response.statusCode = request.url === '/healthz' ? (healthy ? 200 : 503) : 404;
+      response.setHeader('content-type', 'application/json');
+      response.end(
+        JSON.stringify({
+          status: healthy ? 'healthy' : 'starting',
+          components: {
+            runtime: {
+              details: {
+                version: ECHO_CONTEXT_VERSION,
+                instance_nonce: job.env['ECHO_CONTEXT_INSTANCE_NONCE'],
+                artifact_digest: job.env['ECHO_CONTEXT_ARTIFACT_DIGEST'],
+                promotion_receipt_digest:
+                  job.env['ECHO_CONTEXT_PROMOTION_RECEIPT_DIGEST'],
+                database_digest: job.env['ECHO_CONTEXT_DATABASE_DIGEST'],
+              },
+            },
+          },
+        }),
+      );
+    });
+    job.server = server;
+    server.once('listening', () => {
+      job.listening = job.server === server;
+    });
+    // A daemon that cannot bind its port exits, as the real one does.
+    server.once('error', () => {
+      if (job.server === server) this.stopProcess(job);
+    });
+    server.listen(Number(job.env['ECHO_CONTEXT_PORT']), '127.0.0.1');
+  }
+
+  private stopProcess(job: Job): void {
+    job.pid = null;
+    job.listening = false;
+    job.server?.close();
+    job.server?.closeAllConnections();
+    job.server = null;
+  }
+
+  private bootstrap(plistPath: string): SpawnResult {
+    const label = basename(plistPath, '.plist');
+    if (!existsSync(plistPath)) return failed(5, 'Bootstrap failed: 5: Input/output error');
+    if (this.disabled.has(label) || this.jobs.has(label)) {
+      return failed(5, 'Bootstrap failed: 5: Input/output error');
+    }
+    const job: Job = {
+      pid: null,
+      startedAt: 0,
+      healthyAfterMs: 0,
+      env: plistEnvironment(plistPath),
+      server: null,
+      listening: false,
+    };
+    this.jobs.set(label, job);
+    this.startProcess(label, job);
+    return ok();
+  }
+
+  private launchctl(args: readonly string[]): SpawnResult {
+    const [verb, target, plistPath] = args;
+    const label = target?.split('/').at(-1) ?? '';
+    const job = this.jobs.get(label);
+    switch (verb) {
+      case 'bootstrap':
+        return this.bootstrap(plistPath ?? '');
+      case 'kickstart':
+        if (job === undefined) return failed(113, 'Could not find service');
+        this.startProcess(label, job);
+        return ok();
+      case 'bootout':
+        if (job === undefined) return failed(3, 'Boot-out failed: 3: No such process');
+        this.stopProcess(job);
+        this.jobs.delete(label);
+        return ok();
+      case 'print':
+        if (job === undefined) return failed(113, 'Could not find service');
+        return ok(
+          job.pid === null
+            ? '\tstate = not running\n'
+            : `\tstate = running\n\tpid = ${job.pid}\n`,
+        );
+      case 'enable':
+        this.disabled.delete(label);
+        return ok();
+      case 'disable':
+        this.disabled.add(label);
+        return ok();
+      default:
+        return failed(64, `unsupported launchctl verb: ${String(verb)}`);
+    }
+  }
+
+  private lsof(args: readonly string[]): SpawnResult {
+    const port = /^-iTCP:(\d+)$/.exec(args.find((arg) => arg.startsWith('-iTCP:')) ?? '')?.[1];
+    const pids = [...this.jobs.values()]
+      .filter((job) => job.listening && job.env['ECHO_CONTEXT_PORT'] === port)
+      .map((job) => `p${job.pid}\n`);
+    return pids.length > 0 ? ok(pids.join('')) : { status: 1, stdout: '', stderr: '' };
+  }
+
+  spawnSync = (command: string, args: readonly string[] = []): SpawnResult => {
+    if (command === '/bin/launchctl') return this.launchctl(args);
+    if (command === '/usr/sbin/lsof') return this.lsof(args);
+    if (command === '/usr/bin/plutil' || command === '/bin/sleep') return ok();
+    return failed(127, `unexpected command: ${command}`);
+  };
+
+  /** Stop every process and forget every loaded job, as a shutdown does. */
+  async powerOff(): Promise<void> {
+    for (const job of this.jobs.values()) this.stopProcess(job);
+    this.jobs.clear();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+
+  /** A reboot and login: launchd loads every enabled agent in the folder. */
+  async rebootAndLogin(): Promise<void> {
+    await this.powerOff();
+    const folder = join(this.home, 'Library', 'LaunchAgents');
+    for (const file of readdirSync(folder).sort()) {
+      if (file.endsWith('.plist')) this.bootstrap(join(folder, file));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+
+  /** The operator runs `launchctl bootout` by hand. */
+  bootout(label: string): void {
+    this.launchctl(['bootout', `gui/0/${label}`]);
+  }
+}
+
+export const fakeLaunchd = new FakeLaunchd();
