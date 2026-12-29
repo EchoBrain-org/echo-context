@@ -79,8 +79,11 @@ describe('daemon configuration', () => {
       readFileSync(path, 'utf8')
         .split('\n')
         .forEach((text, index) => {
-          const line = text.trim();
-          if (line.startsWith('//') || line.startsWith('*') || line.startsWith('/*')) return;
+          // Code only: a comment may name a variable, and may share a line with code.
+          const line = text
+            .replace(/\/\*.*?\*\//g, '')
+            .replace(/^\s*(\/\/|\/\*|\*).*$/, '')
+            .trim();
           const reads = (text: string): boolean =>
             // `process.env`, `process['env']`, or `env` taken out of `process`.
             /\bprocess\s*(\??\.|\[\s*['"`])\s*env\b/.test(text) ||
