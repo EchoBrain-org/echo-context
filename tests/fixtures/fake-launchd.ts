@@ -13,17 +13,28 @@ interface Job {
   pid: number | null;
   startedAt: number;
   healthyAfterMs: number;
+  /** Which start of this label the running process is, counted from 1. */
+  start: number;
   env: Record<string, string>;
+  runAtLoad: boolean;
+  keepAlive: boolean;
   server: Server | null;
   listening: boolean;
 }
 
-/** How one label's daemon behaves once launchd starts it. */
+/** How one label's daemon and launchd job behave. */
 export interface DaemonBehaviour {
   /** Time until /healthz reports healthy, for every start after the first:
    * a daemon that has history to catch up on when it is started again. */
   restartHealthyAfterMs?: number;
   neverHealthy?: boolean;
+  /** The one start, counted from 1, that never becomes healthy. */
+  neverHealthyOnStart?: number;
+  /** Identity fields /healthz reports in place of the plist's: a healthy
+   * daemon that is not the one that was installed. */
+  reports?: Record<string, string>;
+  /** launchctl verbs that fail for this label. */
+  failingVerbs?: string[];
 }
 
 const ok = (stdout = ''): SpawnResult => ({ status: 0, stdout, stderr: '' });
@@ -33,7 +44,7 @@ const failed = (status: number, stderr: string): SpawnResult => ({
   stderr,
 });
 
-function plistEnvironment(plistPath: string): Record<string, string> {
+function readPlist(plistPath: string): Pick<Job, 'env' | 'runAtLoad' | 'keepAlive'> {
   const raw = readFileSync(plistPath, 'utf8');
   const env: Record<string, string> = {};
   for (const match of raw.matchAll(
@@ -41,7 +52,11 @@ function plistEnvironment(plistPath: string): Record<string, string> {
   )) {
     env[match[1]!] = match[2]!;
   }
-  return env;
+  return {
+    env,
+    runAtLoad: /<key>RunAtLoad<\/key>\s*<true\/>/.test(raw),
+    keepAlive: /<key>KeepAlive<\/key>\s*(<true\/>|<dict>)/.test(raw),
+  };
 }
 
 /**
@@ -81,8 +96,10 @@ class FakeLaunchd {
   isHealthy(label: string): boolean {
     const job = this.jobs.get(label);
     if (job === undefined || job.pid === null || !job.listening) return false;
+    const behaviour = this.behaviour.get(label);
     return (
-      this.behaviour.get(label)?.neverHealthy !== true &&
+      behaviour?.neverHealthy !== true &&
+      behaviour?.neverHealthyOnStart !== job.start &&
       Date.now() - job.startedAt >= job.healthyAfterMs
     );
   }
@@ -94,6 +111,7 @@ class FakeLaunchd {
     job.startedAt = Date.now();
     const starts = (this.starts.get(label) ?? 0) + 1;
     this.starts.set(label, starts);
+    job.start = starts;
     job.healthyAfterMs =
       starts > 1 ? (this.behaviour.get(label)?.restartHealthyAfterMs ?? 0) : 0;
     const server = createServer((request, response) => {
@@ -112,6 +130,7 @@ class FakeLaunchd {
                 promotion_receipt_digest:
                   job.env['ECHO_CONTEXT_PROMOTION_RECEIPT_DIGEST'],
                 database_digest: job.env['ECHO_CONTEXT_DATABASE_DIGEST'],
+                ...this.behaviour.get(label)?.reports,
               },
             },
           },
@@ -147,12 +166,14 @@ class FakeLaunchd {
       pid: null,
       startedAt: 0,
       healthyAfterMs: 0,
-      env: plistEnvironment(plistPath),
+      start: 0,
+      ...readPlist(plistPath),
       server: null,
       listening: false,
     };
     this.jobs.set(label, job);
-    this.startProcess(label, job);
+    // A loaded job without RunAtLoad waits to be started.
+    if (job.runAtLoad) this.startProcess(label, job);
     return ok();
   }
 
@@ -160,6 +181,9 @@ class FakeLaunchd {
     const [verb, target, plistPath] = args;
     const label = target?.split('/').at(-1) ?? '';
     const job = this.jobs.get(label);
+    if (verb !== undefined && this.behaviour.get(label)?.failingVerbs?.includes(verb) === true) {
+      return failed(5, `${verb} failed: 5: Input/output error`);
+    }
     switch (verb) {
       case 'bootstrap':
         return this.bootstrap(plistPath ?? '');
@@ -219,6 +243,16 @@ class FakeLaunchd {
     for (const file of readdirSync(folder).sort()) {
       if (file.endsWith('.plist')) this.bootstrap(join(folder, file));
     }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+
+  /** The daemon dies. launchd starts it again only under KeepAlive. */
+  async crash(label: string): Promise<void> {
+    const job = this.jobs.get(label);
+    if (job === undefined) return;
+    this.stopProcess(job);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    if (job.keepAlive) this.startProcess(label, job);
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
 
