@@ -288,9 +288,11 @@ are available only while this repository is public; re-check the account plan
 before making it private.
 
 First update the package, shrinkwrap, and `src/version.ts` to one new
-beta version. Merge its feature branch only after GitHub's `verify` check and an
-independent approval pass on the exact branch-head commit. Once that commit is
-reachable from `origin/main`, check out that reviewed commit and stage it:
+beta version, and add its notes as `release-notes/<version>.md`; `beta:stage`
+refuses a version without that file. Merge its feature branch only after
+GitHub's `verify` check and an independent approval pass on the exact
+branch-head commit. Once that commit is reachable from `origin/main`, check out
+that reviewed commit and stage it:
 
 ```sh
 npm run beta:stage
