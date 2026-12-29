@@ -196,11 +196,13 @@ async function storedTurnKeysOf(
         source,
         order: "asc",
         limit: STORED_TURN_PAGE_ROWS,
-        exclude_capture_fragments: true,
         ...(after !== undefined ? { after } : {}),
       });
       for (const event of page) {
-        if (keys.size < MAX_STORED_TURN_KEYS) {
+        if (
+          keys.size < MAX_STORED_TURN_KEYS &&
+          event.metadata?.["capture_fragment"] === undefined
+        ) {
           keys.add(turnKey(turnId(event.metadata) ?? event.timestamp, event));
         }
       }
