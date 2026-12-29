@@ -39,7 +39,7 @@ describe('gate', () => {
       expect(entry['level']).toBe('warn');
       expect(entry['source']).toBe('capture.gate');
       expect((entry['payload'] as Record<string, unknown>)['reason']).toBe('unknown_app');
-      expect((entry['payload'] as Record<string, unknown>)['source']).toBe('app:com.example.foo');
+      expect(entry['payload']).toEqual({ reason: 'unknown_app', kind: 'app' });
     });
 
     it('domain source → unknown_domain', () => {
@@ -145,8 +145,7 @@ describe('gate', () => {
       expect(entry['source']).toBe('capture.gate');
       expect(entry['message']).toBe('accepted');
       const payload = entry['payload'] as Record<string, unknown>;
-      expect(payload['source']).toBe('app:com.example.fixture');
-      expect(payload['timestamp']).toBe('2026-04-30T12:00:00.000Z');
+      expect(payload).toEqual({ kind: 'app' });
     });
 
     it('domain: matching host → accepted', () => {

@@ -71,6 +71,8 @@ function parseSource(source: string): { kind: SourceKind; id: string } | null {
   return null;
 }
 
+/** The log names the kind of source only: the rest of a source, like every
+ * other field of an event, is whatever the caller sent. */
 export function gate(event: unknown): GateResult {
   if (!isPlainObject(event)) {
     log.warn('rejected', { reason: 'malformed_event' });
@@ -78,32 +80,24 @@ export function gate(event: unknown): GateResult {
   }
 
   const { source, timestamp, content, metadata } = event;
+  const parsed = isNonEmptyString(source) ? parseSource(source) : null;
 
-  if (!isNonEmptyString(source) || !isNonEmptyString(timestamp) || typeof content !== 'string') {
-    log.warn('rejected', {
-      reason: 'malformed_event',
-      source: typeof source === 'string' ? source : undefined,
-    });
-    return { accepted: false, reason: 'malformed_event' };
-  }
-
-  if (metadata !== undefined && !isPlainObject(metadata)) {
-    log.warn('rejected', { reason: 'malformed_event', source });
-    return { accepted: false, reason: 'malformed_event' };
-  }
-
-  const parsed = parseSource(source);
-  if (parsed === null) {
-    log.warn('rejected', { reason: 'malformed_event', source });
+  if (
+    parsed === null ||
+    !isNonEmptyString(timestamp) ||
+    typeof content !== 'string' ||
+    (metadata !== undefined && !isPlainObject(metadata))
+  ) {
+    log.warn('rejected', { reason: 'malformed_event', kind: parsed?.kind });
     return { accepted: false, reason: 'malformed_event' };
   }
 
   if (SOURCE_KIND_TO_PREDICATE[parsed.kind](parsed.id)) {
-    log.info('accepted', { source, timestamp });
+    log.info('accepted', { kind: parsed.kind });
     return { accepted: true, reason: 'allowlisted' };
   }
 
   const reason = SOURCE_KIND_TO_REJECTION[parsed.kind];
-  log.warn('rejected', { reason, source });
+  log.warn('rejected', { reason, kind: parsed.kind });
   return { accepted: false, reason };
 }

@@ -2,9 +2,10 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 /** One conversational turn, with an optional tool call inside it. A turn
- * with no `assistant` reply is still open and is not stored yet. */
+ * with no `assistant` reply is still open and is not stored yet; one with no
+ * `user` prompt is a reply that answers nothing. */
 export interface SeedTurn {
-  user: string;
+  user?: string;
   assistant?: string;
   tool?: { name: string; args: Record<string, unknown>; output: string };
 }
@@ -74,11 +75,13 @@ export function seedCodexSession(
         payload,
       });
     };
-    item({
-      type: "message",
-      role: "user",
-      content: [{ type: "input_text", text: turn.user }],
-    });
+    if (turn.user !== undefined) {
+      item({
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: turn.user }],
+      });
+    }
     if (turn.tool !== undefined) {
       const callId = `call-${index}`;
       item({
@@ -146,7 +149,9 @@ export function seedClaudeSession(
       lines.push(turn.raw);
       return;
     }
-    record("user", { role: "user", content: turn.user });
+    if (turn.user !== undefined) {
+      record("user", { role: "user", content: turn.user });
+    }
     if (turn.tool !== undefined) {
       const toolId = `tool-${index}`;
       record("assistant", {
