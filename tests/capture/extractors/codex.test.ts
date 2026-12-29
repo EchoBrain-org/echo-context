@@ -2524,8 +2524,6 @@ describe("extractCodexTurns (pure)", () => {
       call_id: "call_xy",
     });
     expect(tc?.[0]?.is_error).toBeUndefined();
-    expect(r.turns[0]?.tool_call_total).toBe(1);
-    expect(r.turns[0]?.tool_calls_truncated).toBeUndefined();
   });
 
   it("extracts files_referenced from structured args and apply_patch payloads", async () => {
@@ -2643,7 +2641,7 @@ describe("extractCodexTurns (pure)", () => {
     expect(r.turns[0]?.thinking).toBeUndefined();
   });
 
-  it("caps tool_calls per turn (truncates beyond MAX_TOOL_CALLS_PER_TURN)", async () => {
+  it("keeps every tool call of a turn", async () => {
     const lines: CodexLine[] = [sessionMeta(), userMsg("q")];
     for (let i = 0; i < 60; i++) {
       lines.push(functionCall("exec", "{}", `c${i}`));
@@ -2653,9 +2651,9 @@ describe("extractCodexTurns (pure)", () => {
     lines.push(userMsg("next"));
     writeJsonl(path, lines);
     const r = await extractCodexTurns(path, 0);
-    expect(r.turns[0]?.tool_calls?.length).toBe(50);
-    expect(r.turns[0]?.tool_call_total).toBe(60);
-    expect(r.turns[0]?.tool_calls_truncated).toBe(true);
+    expect(r.turns[0]?.tool_calls?.map((call) => call.call_id)).toEqual(
+      Array.from({ length: 60 }, (_, i) => `c${i}`),
+    );
   });
 
   it("a later turn_context updates codex (per-turn config drift)", async () => {
@@ -3688,10 +3686,19 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     });
   });
 
-  it("lands Codex tool overflow and files_referenced metadata through the pipeline", async () => {
+  it("stores every tool call, a long output, long thinking and every file whole", async () => {
     handle = await startCodexExtractor(storage, { sessionsPrefix });
-    const lines: CodexLine[] = [sessionMeta(), userMsg("run many tools")];
-    for (let i = 0; i < 60; i++) {
+    const output = "o".repeat(100_000);
+    const thought = "t".repeat(50_000);
+    const longPath = `src/${"d/".repeat(1_000)}deep.ts`;
+    const lines: CodexLine[] = [
+      sessionMeta(),
+      userMsg("run many tools"),
+      reasoning(thought),
+      functionCall("exec_command", JSON.stringify({ path: longPath }), "big"),
+      functionCallOutput("big", output),
+    ];
+    for (let i = 0; i < 160; i++) {
       lines.push(
         functionCall(
           "exec_command",
@@ -3711,12 +3718,17 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     await waitFor(async () => (await storage.count()) >= 1);
     const evt = (await storage.query({ order: "asc" }))[0]!;
     const md = evt.metadata as Record<string, unknown>;
-    expect(md["tool_call_total"]).toBe(60);
-    expect(md["tool_calls_truncated"]).toBe(true);
-    expect((md["tool_calls"] as unknown[]).length).toBe(50);
-    expect(md["files_referenced"]).toEqual(
-      Array.from({ length: 60 }, (_, i) => `src/file-${i}.ts`),
-    );
+    const calls = md["tool_calls"] as { call_id: string; output: string }[];
+    expect(calls.map((call) => call.call_id)).toEqual([
+      "big",
+      ...Array.from({ length: 160 }, (_, i) => `c${i}`),
+    ]);
+    expect(calls[0]?.output).toBe(output);
+    expect(md["thinking"]).toBe(thought);
+    expect(md["files_referenced"]).toEqual([
+      longPath,
+      ...Array.from({ length: 160 }, (_, i) => `src/file-${i}.ts`),
+    ]);
   });
 
   it("restores git + codex from a durable checkpoint on daemon restart", async () => {

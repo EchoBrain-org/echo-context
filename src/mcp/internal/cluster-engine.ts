@@ -9,8 +9,11 @@ import {
   StorageScanBudgetExceededError,
 } from '../../storage/budgets.js';
 import type { CaptureEvent, QueryFilter, Storage } from '../../storage/interface.js';
-import { noUsefulCluster } from '../../trace/auto-expand.js';
-import { buildRecentWorkContext, rankClusters, rankReasonsFor, type ClusterMode } from '../../trace/index.js';
+import {
+  buildRecentWorkContext,
+  DEFAULT_WINDOW_HOURS,
+  type ClusterMode,
+} from '../../trace/index.js';
 import type {
   ArtifactHint,
   Query,
@@ -26,17 +29,12 @@ import {
 } from '../util/repo-path.js';
 import { WIRE_SHAPE_CAPS } from '../wire-shape/caps.js';
 
-export const DEFAULT_LIMIT = 20;
-export const MAX_LIMIT = 500;
-export const DEFAULT_WINDOW_HOURS = 4;
 export const STORAGE_OVERFETCH = 10;
 export const CLUSTER_MAX_STORAGE_SCAN_WINDOWS = 16;
 export const CLUSTER_MAX_DELAYED_STORAGE_SCAN_WINDOWS = 4;
 export const CLUSTER_STORAGE_PAGE_ROWS = 500;
 export const CLUSTER_MAX_RAW_OBSERVATIONS = 4_000;
 export const CLUSTER_MAX_RAW_STORED_BYTES = 32 * 1024 * 1024;
-
-export const NO_ARGS_AUTO_EXPAND_WINDOW_HOURS = 24;
 
 export const MINIMAL_CONTENT_CAP = WIRE_SHAPE_CAPS.minimal_action;
 
@@ -73,12 +71,6 @@ function applyMinimal(atom: NormalizedContextEvent): NormalizedContextEvent {
   if (output === undefined) delete nextAction.output;
   else nextAction.output = output;
   return { ...atom, action: nextAction };
-}
-
-function clampLimit(input: number | undefined): number {
-  if (input === undefined) return DEFAULT_LIMIT;
-  const floored = Math.floor(input);
-  return Math.min(Math.max(1, floored), MAX_LIMIT);
 }
 
 interface ClusterStoragePage {
@@ -433,28 +425,18 @@ function compareCaptureEventsNewestFirst(left: CaptureEvent, right: CaptureEvent
   return 0;
 }
 
-// Thread continuity is independent of retrieval lookback.
-export function inferWindowHours(
-  _sinceMs: number,
-  _untilMs: number,
-  explicit: number | undefined,
-): number {
-  if (explicit !== undefined) return explicit;
-  return DEFAULT_WINDOW_HOURS;
-}
-
 async function runRecentWorkContextPass(
   storage: Storage,
   since: string,
   until: string,
-  limit: number,
+  limit: number | undefined,
   windowHours: number,
   format: ResponseFormat,
   artifactHint: ArtifactHint | undefined,
   repoPath: ResolvedRepoPath | null,
   mode: ClusterMode,
 ): Promise<RecentWorkContextResponse> {
-  const storageCap = limit * STORAGE_OVERFETCH;
+  const storageCap = limit === undefined ? Infinity : limit * STORAGE_OVERFETCH;
   const storagePage = await queryClusterEvents(
     storage,
     withFsExclusion({
@@ -474,10 +456,12 @@ async function runRecentWorkContextPass(
   const query: Query = {
     since,
     until,
-    limit,
     window_hours: windowHours,
     format,
   };
+  if (limit !== undefined) {
+    query.limit = limit;
+  }
   if (artifactHint !== undefined) {
     query.artifact_hint = artifactHint;
   }
@@ -540,7 +524,6 @@ export async function getRecentWorkContext(
 ): Promise<RecentWorkContextResponse> {
   assertIsoWithOffset('find_clusters', 'since', params.since);
   assertIsoWithOffset('find_clusters', 'until', params.until);
-  const limit = clampLimit(params.limit);
   const windowMs = DEFAULT_WINDOW_HOURS * 60 * 60 * 1000;
   const until = params.until ?? now.toISOString();
   const since = params.since ?? new Date(Date.parse(until) - windowMs).toISOString();
@@ -552,88 +535,17 @@ export async function getRecentWorkContext(
     repoPath = await resolveRepoPath(params.repo_path);
   }
 
-  const sinceMs = Date.parse(since);
-  const untilMs = Date.parse(until);
-  const windowHours = inferWindowHours(sinceMs, untilMs, params.window_hours);
-
-  let response = await runRecentWorkContextPass(
+  const response = await runRecentWorkContextPass(
     storage,
     since,
     until,
-    limit,
-    windowHours,
+    params.limit,
+    params.window_hours ?? DEFAULT_WINDOW_HOURS,
     format,
     params.artifact_hint,
     repoPath,
     mode,
   );
-
-  const isNoArgsShape = params.since === undefined && params.until === undefined;
-  if (isNoArgsShape && NO_ARGS_AUTO_EXPAND_WINDOW_HOURS > DEFAULT_WINDOW_HOURS) {
-    const nowMs = now.getTime();
-    const atomsByIdFor = (r: RecentWorkContextResponse): Map<string, NormalizedContextEvent> =>
-      new Map(Object.entries(r.atoms));
-    const fourHourClustersAreUseless = noUsefulCluster(
-      response.clusters,
-      atomsByIdFor(response),
-      nowMs,
-    );
-    if (fourHourClustersAreUseless) {
-      const trigger: 'empty' | 'single-source-recent' =
-        response.clusters.length === 0 ? 'empty' : 'single-source-recent';
-
-      const expandedWindowMs = NO_ARGS_AUTO_EXPAND_WINDOW_HOURS * 60 * 60 * 1000;
-      const expandedSince = new Date(Date.parse(until) - expandedWindowMs).toISOString();
-      const expandedSinceMs = Date.parse(expandedSince);
-      const expandedWindowHours = inferWindowHours(expandedSinceMs, untilMs, params.window_hours);
-      response = await runRecentWorkContextPass(
-        storage,
-        expandedSince,
-        until,
-        limit,
-        expandedWindowHours,
-        format,
-        params.artifact_hint,
-        repoPath,
-        mode,
-      );
-
-      if (mode === 'ranked' && trigger === 'single-source-recent') {
-        const atomsById24h = atomsByIdFor(response);
-        const queryEcho: Query = {
-          since: response.query.since,
-          until: response.query.until,
-          limit,
-          window_hours: response.query.window_hours,
-          format,
-        };
-        if (params.artifact_hint !== undefined) {
-          queryEcho.artifact_hint = params.artifact_hint;
-        }
-        if (repoPath !== null) {
-          queryEcho.repo_path = repoPath.normalized_path;
-        }
-        const reranked = rankClusters(response.clusters, atomsById24h, queryEcho, {
-          demoteSingleSourceRecent: true,
-          nowMs,
-        });
-        reranked.forEach((c, i) => {
-          c.rank = i + 1;
-          c.rank_reason = rankReasonsFor(c, atomsById24h, queryEcho);
-        });
-        response.clusters = reranked;
-      }
-
-      response.warnings.push(
-        `[AUTO_EXPAND] ${trigger} no-args call: 4h default ${
-          trigger === 'empty'
-            ? 'returned 0 clusters'
-            : "returned only single-source-recent clusters (likely the calling session's own activity)"
-        }; auto-expanded to ${NO_ARGS_AUTO_EXPAND_WINDOW_HOURS}h. ` +
-          'Pass explicit `since`/`until` to suppress this fallback.',
-      );
-    }
-  }
 
   if (format === 'minimal') {
     const minimalAtoms: Record<string, NormalizedContextEvent> = {};

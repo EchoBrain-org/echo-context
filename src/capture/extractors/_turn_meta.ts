@@ -1,9 +1,14 @@
+import {
+  eventStoredBytes,
+  STORAGE_DESCRIPTOR_ID_BYTES,
+  STORAGE_DESCRIPTOR_TIMESTAMP_BYTES,
+  STORAGE_PAYLOAD_PAGE_BYTES,
+} from "../../storage/budgets.js";
+
 export interface ToolCall {
   name: string;
   args?: string;
-  args_truncated?: boolean;
   output?: string;
-  output_truncated?: boolean;
   /** True iff the tool reported failure (CC `is_error`, Codex non-zero exit). */
   is_error?: boolean;
   /** Tool-call linkage id from the JSONL (CC `tool_use.id`, Codex
@@ -25,43 +30,67 @@ export interface GitState {
   fresh: boolean;
 }
 
-const ARGS_LIMIT = 2_000;
-const OUTPUT_LIMIT = 4_000;
-const THINKING_LIMIT = 8_000;
+/** Unanswered tool calls a checkpoint carries from one segment of a turn to
+ * the next; checkpoint state has its own byte budget. */
+export const MAX_CARRIED_TOOL_CALLS = 50;
 
-export function truncate(s: string, limit: number): { value: string; truncated: boolean } {
-  if (s.length <= limit) return { value: s, truncated: false };
-  const dropped = s.length - limit;
-  return {
-    value: s.slice(0, limit) + `\n[…truncated; ${dropped} chars dropped]`,
-    truncated: true,
-  };
-}
+/** Room for the note that marks a shortened value. */
+const FIT_SLACK = 64;
 
-export function truncateArgs(s: string): { value: string; truncated: boolean } {
-  return truncate(s, ARGS_LIMIT);
-}
-
-export function truncateOutput(s: string): { value: string; truncated: boolean } {
-  return truncate(s, OUTPUT_LIMIT);
-}
-
-export function truncateThinking(s: string): { value: string; truncated: boolean } {
-  return truncate(s, THINKING_LIMIT);
-}
-
-export const MAX_TOOL_CALLS_PER_TURN = 50;
-
-// Bounded so a segment's whole metadata fits in what storage has left once
-// the text budget is spent.
-const NAME_LIMIT = 200;
-const FILE_PATH_LIMIT = 1_024;
-export const MAX_FILES_PER_TURN = 100;
-
-export function boundFiles(files: string[]): string[] {
-  return [...new Set(files)]
-    .filter((file) => file.length <= FILE_PATH_LIMIT)
-    .slice(0, MAX_FILES_PER_TURN);
+/** Storage rejects an event over its byte budget, and the extractor would
+ * then re-read the same turn forever. Only then is the longest of the
+ * event's tool args, tool outputs and thinking shortened until it fits. */
+export function fitEventBudget(event: {
+  source: string;
+  content: string;
+  metadata: Record<string, unknown>;
+}): void {
+  const { metadata } = event;
+  const calls = (metadata["tool_calls"] as ToolCall[] | undefined) ?? [];
+  for (;;) {
+    const over =
+      eventStoredBytes({
+        id: "",
+        source: event.source,
+        timestamp: "",
+        content: event.content,
+        metadataJson: JSON.stringify(metadata),
+        embeddingBytes: 0,
+      }) +
+      STORAGE_DESCRIPTOR_ID_BYTES +
+      STORAGE_DESCRIPTOR_TIMESTAMP_BYTES -
+      STORAGE_PAYLOAD_PAGE_BYTES;
+    if (over <= 0) return;
+    let longest =
+      typeof metadata["thinking"] === "string" ? metadata["thinking"] : "";
+    let shorten = (value: string): void => {
+      metadata["thinking"] = value;
+    };
+    for (const call of calls) {
+      for (const key of ["args", "output"] as const) {
+        const value = call[key];
+        if (value === undefined || value.length <= longest.length) continue;
+        longest = value;
+        shorten = (next) => {
+          call[key] = next;
+        };
+      }
+    }
+    if (longest.length <= FIT_SLACK) return;
+    const stored = (chars: number): number =>
+      Buffer.byteLength(JSON.stringify(longest.slice(0, chars)));
+    const room = stored(longest.length) - over - FIT_SLACK;
+    let kept = 0;
+    let most = longest.length;
+    while (kept < most) {
+      const mid = Math.ceil((kept + most) / 2);
+      if (stored(mid) <= room) kept = mid;
+      else most = mid - 1;
+    }
+    shorten(
+      `${longest.slice(0, kept)}\n[…truncated; ${longest.length - kept} chars dropped]`,
+    );
+  }
 }
 
 /** Tool-input keys whose values are file paths. */
@@ -79,19 +108,10 @@ export function buildToolCall(opts: {
   outputRaw?: string;
   is_error?: boolean;
 }): ToolCall {
-  const tc: ToolCall = { name: truncate(opts.name, NAME_LIMIT).value };
-  if (opts.call_id !== undefined)
-    tc.call_id = truncate(opts.call_id, NAME_LIMIT).value;
-  if (opts.argsRaw !== undefined) {
-    const t = truncateArgs(opts.argsRaw);
-    tc.args = t.value;
-    if (t.truncated) tc.args_truncated = true;
-  }
-  if (opts.outputRaw !== undefined) {
-    const t = truncateOutput(opts.outputRaw);
-    tc.output = t.value;
-    if (t.truncated) tc.output_truncated = true;
-  }
+  const tc: ToolCall = { name: opts.name };
+  if (opts.call_id !== undefined) tc.call_id = opts.call_id;
+  if (opts.argsRaw !== undefined) tc.args = opts.argsRaw;
+  if (opts.outputRaw !== undefined) tc.output = opts.outputRaw;
   if (opts.is_error === true) tc.is_error = true;
   return tc;
 }

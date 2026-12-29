@@ -132,7 +132,6 @@ describe('startMcpServer', () => {
         arguments: {
           since: '2026-05-20T09:00:00.000Z',
           until: '2026-05-20T11:00:00.000Z',
-          view: 'compact',
         },
       }),
     )) as CallToolResultLike & { structuredContent?: Record<string, unknown>; isError?: boolean };
@@ -211,7 +210,7 @@ describe('startMcpServer', () => {
     const result = (await withClient(handle.url, async (client) =>
       client.callTool({
         name: 'get_atoms',
-        arguments: { atom_ids: [id], view: 'compact' },
+        arguments: { atom_ids: [id] },
       }),
     )) as CallToolResultLike & { structuredContent?: Record<string, unknown>; isError?: boolean };
 

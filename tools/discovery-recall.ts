@@ -71,7 +71,7 @@ async function reachableIds(
   let first = true;
   while (first || headerCursor !== null) {
     const page: FindClustersResult = first
-      ? await findClusters(store, { ...params, group_by: 'thread', page_size: 20 })
+      ? await findClusters(store, { ...params, group_by: 'thread' })
       : await findClusters(store, { cursor: headerCursor! });
     first = false;
     for (const warning of page.warnings ?? []) warnings.add(warning.slice(0, 60));
@@ -101,7 +101,7 @@ async function readCost(
   let clipped = 0;
   let returned = 0;
   for (let offset = 0; offset < ids.length; offset += GET_ATOMS_MAX_IDS) {
-    const request = { atom_ids: ids.slice(offset, offset + GET_ATOMS_MAX_IDS), view: 'compact' as const };
+    const request = { atom_ids: ids.slice(offset, offset + GET_ATOMS_MAX_IDS) };
     let cursor: string | null | undefined;
     do {
       const page = await getAtoms(store, cursor ? { ...request, cursor } : request);

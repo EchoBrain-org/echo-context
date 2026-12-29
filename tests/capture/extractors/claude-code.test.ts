@@ -1434,17 +1434,17 @@ describe("extractClaudeCodeTurns (pure)", () => {
     expect(r.turns[0]?.model).toBeUndefined();
   });
 
-  it("emits tool_call_total + tool_calls_truncated when uses exceed MAX_TOOL_CALLS_PER_TURN", async () => {
+  it("keeps every tool call of a turn with its args and output whole", async () => {
     const path = join(dir, "sess.jsonl");
     const ts = "2026-04-30T10:00:00Z";
     const sessionId = "s1";
     const cwd = "/Users/x/proj";
-    // 60 tool_use blocks in one assistant message — over the 50 cap.
+    const output = "o".repeat(100_000);
     const toolUses = Array.from({ length: 60 }, (_, i) => ({
       type: "tool_use" as const,
       id: `tu_${i}`,
       name: "Bash",
-      input: { command: `echo ${i}` },
+      input: { command: `echo ${i} ${"a".repeat(10_000)}` },
     }));
     const lines = [
       {
@@ -1461,6 +1461,19 @@ describe("extractClaudeCodeTurns (pure)", () => {
         cwd,
         message: { role: "assistant", content: toolUses },
         uuid: "a1",
+        timestamp: ts,
+      },
+      {
+        type: "user",
+        sessionId,
+        cwd,
+        message: {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "tu_59", content: output },
+          ],
+        },
+        uuid: "r1",
         timestamp: ts,
       },
       {
@@ -1486,63 +1499,13 @@ describe("extractClaudeCodeTurns (pure)", () => {
     writeFileSync(path, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
     const r = await extractClaudeCodeTurns(path, 0);
     expect(r.turns).toHaveLength(1);
-    expect(r.turns[0]?.tool_calls).toHaveLength(50);
-    expect(r.turns[0]?.tool_call_total).toBe(60);
-    expect(r.turns[0]?.tool_calls_truncated).toBe(true);
-  });
-
-  it("emits tool_call_total without truncated flag when at or under the cap", async () => {
-    const path = join(dir, "sess.jsonl");
-    const ts = "2026-04-30T10:00:00Z";
-    const sessionId = "s1";
-    const cwd = "/Users/x/proj";
-    const toolUses = Array.from({ length: 3 }, (_, i) => ({
-      type: "tool_use" as const,
-      id: `tu_${i}`,
+    expect(r.turns[0]?.tool_calls).toHaveLength(60);
+    expect(r.turns[0]?.tool_calls?.[59]).toEqual({
       name: "Bash",
-      input: { command: `echo ${i}` },
-    }));
-    const lines = [
-      {
-        type: "user",
-        sessionId,
-        cwd,
-        message: { role: "user", content: "go" },
-        uuid: "u1",
-        timestamp: ts,
-      },
-      {
-        type: "assistant",
-        sessionId,
-        cwd,
-        message: { role: "assistant", content: toolUses },
-        uuid: "a1",
-        timestamp: ts,
-      },
-      {
-        type: "assistant",
-        sessionId,
-        cwd,
-        message: {
-          role: "assistant",
-          content: [{ type: "text", text: "done" }],
-        },
-        uuid: "a2",
-        timestamp: ts,
-      },
-      {
-        type: "user",
-        sessionId,
-        cwd,
-        message: { role: "user", content: "next" },
-        uuid: "u2",
-        timestamp: ts,
-      },
-    ];
-    writeFileSync(path, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
-    const r = await extractClaudeCodeTurns(path, 0);
-    expect(r.turns[0]?.tool_call_total).toBe(3);
-    expect(r.turns[0]?.tool_calls_truncated).toBeUndefined();
+      call_id: "tu_59",
+      args: JSON.stringify({ command: `echo 59 ${"a".repeat(10_000)}` }),
+      output,
+    });
   });
 });
 
@@ -1594,6 +1557,66 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     const events = await storage.query({ order: "asc" });
     expect(events).toHaveLength(1);
     expect(events[0]!.source).toBe(`fs:${path}`);
+  });
+
+  it("shortens only the longest tool args of a turn that storage's event budget would reject, and reads on", async () => {
+    const path = join(projDir, "heavy-args.jsonl");
+    // A quote takes two bytes in the session file and four in a stored
+    // event, so this record fits the read window and its event would not
+    // fit storage.
+    const heavy = '"'.repeat(1_500_000);
+    const output = "o".repeat(100_000);
+    writeJsonlFresh(path, [
+      userText("s1", "u1", "Q1", "2026-04-30T10:00:00Z"),
+      {
+        type: "assistant",
+        sessionId: "s1",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "t1", name: "Write", input: { content: heavy } },
+            { type: "tool_use", id: "t2", name: "Bash", input: { command: "ls" } },
+          ],
+        },
+        uuid: "a1",
+        timestamp: "2026-04-30T10:00:01Z",
+      },
+      {
+        type: "user",
+        sessionId: "s1",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "t2", content: output }],
+        },
+        uuid: "r1",
+        timestamp: "2026-04-30T10:00:02Z",
+      },
+      assistantEndTurn("s1", "a2", "A1", "2026-04-30T10:00:03Z"),
+      userText("s1", "u2", "Q2", "2026-04-30T10:00:04Z"),
+      assistantEndTurn("s1", "a3", "A2", "2026-04-30T10:00:05Z"),
+    ]);
+
+    handle = await startClaudeCodeExtractor(storage, { projectsPrefix });
+    await handle.initialCatchUp;
+
+    const events = await storage.query({ order: "asc" });
+    expect(events.map((event) => event.content)).toEqual([
+      "USER: Q1\n\nASSISTANT: A1",
+      "USER: Q2\n\nASSISTANT: A2",
+    ]);
+    const calls = events[0]!.metadata!["tool_calls"] as {
+      args: string;
+      output?: string;
+    }[];
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.args).toMatch(
+      /^\{"content":"(\\")+\\?\n\[…truncated; \d+ chars dropped\]$/,
+    );
+    expect(calls[0]!.args.length).toBeGreaterThan(2_000_000);
+    expect(calls[1]).toMatchObject({
+      args: JSON.stringify({ command: "ls" }),
+      output,
+    });
   });
 
   it("stores a turn whose text nearly fills the read window as events storage accepts, exactly once across a crash between them", async () => {

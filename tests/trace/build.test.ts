@@ -295,6 +295,23 @@ describe('buildRecentWorkContext', () => {
     ).toBe(false);
   });
 
+  it('returns every atom in the window when no limit is given', () => {
+    const specs: AtomSpec[] = [];
+    for (let i = 0; i < 150; i++) {
+      specs.push({
+        id: `evt_${String(i).padStart(3, '0')}`,
+        app: 'cursor',
+        occurred_at: new Date(Date.parse('2026-05-06T06:00:00.000Z') + i * 60_000).toISOString(),
+        artifacts: [{ provider: 'local_fs', type: 'file', id: 'r::shared.ts' }],
+      });
+    }
+    const { events, normalize } = asCapture(specs);
+    const r = buildRecentWorkContext(events, QUERY, normalize);
+    expect(r.truncation.truncated).toBe(false);
+    expect(r.truncation.atoms_returned).toBe(150);
+    expect(r.clusters).toHaveLength(1);
+  });
+
   it('rebuilds every cluster summary from the atoms retained by the limit', () => {
     const shared = (label: string) => ({
       provider: 'local_fs',

@@ -82,7 +82,6 @@ describe('recent MCP request log', () => {
       'find_clusters',
       {
         group_by: 'project',
-        page_size: 4,
         representative_limit: 3,
         cursor: 'opaque-secret-cursor',
       },
@@ -123,7 +122,6 @@ describe('recent MCP request log', () => {
     const [findCall, getCall] = readRecentMcpCalls();
     expect(findCall?.args_shape).toMatchObject({
       group_by: 'project',
-      page_size: 4,
       representative_limit: 3,
       cursor_present: true,
     });

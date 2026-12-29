@@ -155,33 +155,33 @@ describe('MCP boundary — unknown-key rejection (B2)', () => {
   it('valid cursor-only continuation still works through the strict boundary', async () => {
     const storage = new MemoryStorage();
     await seedProjectTurn(storage, '/workspace/alpha', 'turn-a', '2026-07-22T10:30:00.000Z');
-    await seedProjectTurn(storage, '/workspace/beta', 'turn-b', '2026-07-22T11:00:00.000Z');
+    await seedProjectTurn(storage, '/workspace/alpha', 'turn-b', '2026-07-22T11:00:00.000Z');
     handle = await startMcpServer(storage, { port: 0 });
 
     await withClient(handle.url, async (client) => {
       const first = (await client.callTool({
         name: 'find_clusters',
-        arguments: { since: SINCE, until: UNTIL, group_by: 'project', page_size: 1 },
+        arguments: { since: SINCE, until: UNTIL, group_by: 'project', representative_limit: 1 },
       })) as CallToolResultLike;
       expect(first.isError).not.toBe(true);
       const firstBody = JSON.parse(first.content![0]!.text) as {
-        groups?: { group_id: string }[];
-        next_cursor?: string | null;
+        groups?: { representative_atom_ids: string[]; membership_cursor: string | null }[];
       };
       expect(firstBody.groups).toHaveLength(1);
-      expect(firstBody.next_cursor).toBeTruthy();
+      const group = firstBody.groups![0]!;
+      expect(group.representative_atom_ids).toHaveLength(1);
+      expect(group.membership_cursor).toBeTruthy();
 
       const second = (await client.callTool({
         name: 'find_clusters',
-        arguments: { cursor: firstBody.next_cursor },
+        arguments: { cursor: group.membership_cursor },
       })) as CallToolResultLike;
       expect(second.isError).not.toBe(true);
       const secondBody = JSON.parse(second.content![0]!.text) as {
-        groups?: { group_id: string }[];
-        next_cursor?: string | null;
+        membership_page?: { atom_ids: string[] };
       };
-      expect(secondBody.groups).toHaveLength(1);
-      expect(secondBody.groups![0]!.group_id).not.toBe(firstBody.groups![0]!.group_id);
+      expect(secondBody.membership_page?.atom_ids).toHaveLength(1);
+      expect(secondBody.membership_page!.atom_ids[0]).not.toBe(group.representative_atom_ids[0]);
     });
   });
 

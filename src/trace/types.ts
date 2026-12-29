@@ -93,7 +93,6 @@ export interface RecentWorkContextResponse {
 }
 
 export interface RankSignals {
-  recent_activity: boolean;
   matches_artifact_hint: boolean;
   has_unresolved_open_loop: boolean;
   has_open_loop: boolean;

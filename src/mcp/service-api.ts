@@ -308,7 +308,10 @@ export async function handleServiceApi(
         route,
         response,
         projectServiceV1Clusters(
-          await getRecentWorkContext(storage, input as unknown as RecentWorkContextParams),
+          await getRecentWorkContext(storage, {
+            limit: 20,
+            ...input,
+          } as unknown as RecentWorkContextParams),
         ),
       );
       return true;

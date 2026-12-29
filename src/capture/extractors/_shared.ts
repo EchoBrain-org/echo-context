@@ -42,8 +42,6 @@ export const MAX_SEGMENT_TEXT_CHARS = 256 * 1024;
 
 const SEGMENT_ONCE_KEYS = [
   "tool_calls",
-  "tool_call_total",
-  "tool_calls_truncated",
   "files_referenced",
   "thinking",
   "open",

@@ -44,21 +44,19 @@ describe('get_atoms', () => {
     expect(r.atoms_missing_ids).toEqual([fakeId]);
   });
 
-  it('a single requested turn is verbatim up to the result ceiling', async () => {
+  it('a turn that fits one result is verbatim, alone or first on a shared page', async () => {
     const store = new MemoryStorage();
-    // Larger than the 64,000-byte per-turn budget, smaller than one result.
     const body = 'v'.repeat(70_000);
     const id = await store.append(evShape(1, { content: body }));
     const other = await store.append(evShape(2));
 
-    const paged = await getAtoms(store, { atom_ids: [id, other] });
-    expect(paged.atoms[0]?.truncations).toContain('content');
-
-    const solo = await getAtoms(store, { atom_ids: [id] });
-    expect(solo.atoms[0]?.content).toBe(body);
-    expect(solo.atoms[0]?.truncations).not.toContain('content');
-    expect(solo.atoms[0]?.content_bytes_elided).toBeUndefined();
-    expect(Buffer.byteLength(JSON.stringify(solo), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+    for (const atom_ids of [[id], [id, other]]) {
+      const r = await getAtoms(store, { atom_ids });
+      expect(r.atoms[0]?.content).toBe(body);
+      expect(r.atoms[0]?.truncations).toEqual([]);
+      expect(r.atoms[0]?.content_bytes_elided).toBeUndefined();
+      expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+    }
   });
 
   it('a single turn larger than one result stays clipped, bounded, and points at its source', async () => {
@@ -175,23 +173,76 @@ describe('get_atoms', () => {
     );
   });
 
-  it('projector reshape (tool_calls) → truncations contains "metadata.tool_calls:projected" (NOT "metadata.tool_calls")', async () => {
+  it('returns metadata as stored: tool_calls, large values and every key', async () => {
+    const store = new MemoryStorage();
+    const metadata = {
+      session_id: 'abc',
+      tool_calls: Array.from({ length: 10 }, (_, i) => ({
+        name: 'Bash',
+        args: 'a'.repeat(2_000),
+        output: 'b'.repeat(1_000),
+        call_id: `call_${i}`,
+      })),
+      ...Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`key_${i}`, 'small'])),
+    };
+    const id1 = await store.append(evShape(1, { metadata }));
+    const r = await getAtoms(store, { atom_ids: [id1] });
+    expect(r.atoms[0]!.metadata).toEqual(metadata);
+    expect(r.atoms[0]!.truncations).toEqual([]);
+    expect(r.atoms[0]!.metadata_bytes_elided).toBeUndefined();
+  });
+
+  it('one atom with a ~300 KB tool output in metadata.tool_calls stays under the ceiling and marks the clip', async () => {
     const store = new MemoryStorage();
     const id1 = await store.append(
       evShape(1, {
+        content: 'ran the build',
         metadata: {
           session_id: 'abc',
-          tool_calls: Array.from({ length: 30 }, () => ({
-            name: 'Bash',
-            args: 'a'.repeat(2_000),
-            output: 'b'.repeat(1_000),
-          })),
+          repo_root: '/repo',
+          tool_calls: [{ name: 'Bash', args: 'npm run build', output: 'o'.repeat(300_000) }],
         },
       }),
     );
+
+    for (const fields of [undefined, ['metadata']]) {
+      const r = await getAtoms(store, { atom_ids: [id1], ...(fields ? { fields } : {}) });
+      expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+      const atom = r.atoms[0]!;
+      expect(atom.metadata).toEqual({
+        session_id: 'abc',
+        repo_root: '/repo',
+        tool_calls: { __elided: true, original_size: expect.any(Number) },
+      });
+      expect(atom.metadata_bytes_elided).toBeGreaterThan(300_000);
+      expect(atom.truncations).toContain('metadata');
+      expect(r.next_cursor).toBeNull();
+    }
+    const whole = await getAtoms(store, { atom_ids: [id1], fields: ['content'] });
+    expect(whole.atoms[0]!.content).toBe('ran the build');
+  });
+
+  it('an atom whose metadata is larger than one result keeps its small keys; fields gives content the whole result', async () => {
+    const store = new MemoryStorage();
+    const body = 'c'.repeat(60_000);
+    const id1 = await store.append(
+      evShape(1, {
+        content: body,
+        metadata: { session_id: 'abc', tool_calls: [{ name: 'Bash', output: 'o'.repeat(120_000) }] },
+      }),
+    );
+
     const r = await getAtoms(store, { atom_ids: [id1] });
-    expect(r.atoms[0]!.truncations).toContain('metadata.tool_calls:projected');
-    expect(r.atoms[0]!.truncations).not.toContain('metadata.tool_calls');
+    expect(r.atoms[0]!.metadata!['session_id']).toBe('abc');
+    expect(r.atoms[0]!.metadata!['tool_calls']).toMatchObject({ __elided: true });
+    expect(r.atoms[0]!.metadata_bytes_elided).toBeGreaterThan(100_000);
+    expect(r.atoms[0]!.truncations).toEqual(['metadata']);
+    expect(r.atoms[0]!.content).toBe(body);
+    expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+
+    const contentOnly = await getAtoms(store, { atom_ids: [id1], fields: ['content'] });
+    expect(contentOnly.atoms[0]!.content).toBe(body);
+    expect(contentOnly.atoms[0]!.truncations).toEqual(['fields_omitted']);
   });
 
   it('fields[] projection narrows atoms + emits "fields_omitted" in truncations', async () => {
@@ -203,86 +254,6 @@ describe('get_atoms', () => {
     expect(r.atoms[0]!.truncations).toContain('fields_omitted');
   });
 
-  it('view defaults to rich and view="rich" is byte-identical to the default envelope', async () => {
-    const store = new MemoryStorage();
-    const id1 = await store.append(
-      evShape(1, { metadata: { session_id: 'abc', repo_root: '/repo' } }),
-    );
-    const defaultResult = await getAtoms(store, { atom_ids: [id1] });
-    const richResult = await getAtoms(store, { atom_ids: [id1], view: 'rich' });
-    expect(JSON.stringify(richResult)).toBe(JSON.stringify(defaultResult));
-  });
-
-  it('view="compact" returns compact-shaped atoms and drops rich debug fields', async () => {
-    const store = new MemoryStorage();
-    const id1 = await store.append(
-      evShape(1, {
-        source: 'fs:/Users/dev/.codex/sessions/2026/05/20/rollout.jsonl',
-        metadata: {
-          session_id: 'sess_codex',
-          repo_root: '/repo',
-          cwd: '/repo',
-          had_tool_use: true,
-          tool_call_total: 2,
-          tool_calls: [
-            { name: 'exec_command', args: 'a'.repeat(2_000), output: 'b'.repeat(2_000) },
-            { name: 'apply_patch', args: 'patch', output: 'ok' },
-          ],
-          codex: {
-            model: 'gpt-5.5',
-            reasoning_effort: 'xhigh',
-            cli_version: '0.128.0',
-            sandbox_policy_type: 'workspace-write',
-          },
-          git: { sha: 'abc', branch: 'agent/compact', origin_url: 'https://example.test/repo.git' },
-          git_state: { branch: 'agent/compact', head_sha: 'abc' },
-        },
-      }),
-    );
-
-    const r = await getAtoms(store, { atom_ids: [id1], view: 'compact' });
-    const atom = r.atoms[0] as unknown as Record<string, unknown>;
-
-    expect(atom['id']).toBe(id1);
-    expect(atom['source']).toBe('fs:/Users/dev/.codex/sessions/2026/05/20/rollout.jsonl');
-    expect(atom['timestamp']).toBe('2026-05-09T10:01:00.000Z');
-    expect(atom['content']).toBe('turn 1 body');
-    expect(atom['truncations']).toContain('metadata.tool_calls:projected');
-    expect(atom['content_bytes_elided']).toBeUndefined();
-    expect(atom['metadata_bytes_elided']).toBeUndefined();
-    expect(atom['metadata']).toEqual({
-      session_id: 'sess_codex',
-      repo_root: '/repo',
-      tool_call_total: 2,
-      had_tool_use: true,
-      tool_calls_by_name: { exec_command: 1, apply_patch: 1 },
-      codex: { model: 'gpt-5.5', reasoning_effort: 'xhigh' },
-      git: { branch: 'agent/compact' },
-    });
-  });
-
-  it('view="compact" composes with fields[] while preserving always-on fields', async () => {
-    const store = new MemoryStorage();
-    const id1 = await store.append(
-      evShape(1, {
-        metadata: {
-          session_id: 'sess',
-          repo_root: '/repo',
-          files_referenced: ['/repo/a.ts'],
-        },
-      }),
-    );
-
-    const r = await getAtoms(store, { atom_ids: [id1], view: 'compact', fields: ['content'] });
-    expect(r.atoms[0]).toEqual({
-      id: id1,
-      source: 'fs:/tmp/sess-1.jsonl',
-      timestamp: '2026-05-09T10:01:00.000Z',
-      truncations: ['fields_omitted'],
-      content: 'turn 1 body',
-    });
-  });
-
   it('rejects empty atom_ids', async () => {
     const store = new MemoryStorage();
     await expect(getAtoms(store, { atom_ids: [] })).rejects.toThrow(/non-empty/);
@@ -292,14 +263,6 @@ describe('get_atoms', () => {
     const store = new MemoryStorage();
     const ids = Array.from({ length: GET_ATOMS_MAX_IDS + 1 }, (_, i) => `id-${i}`);
     await expect(getAtoms(store, { atom_ids: ids })).rejects.toThrow(/max/);
-  });
-
-  it('rejects unknown view values with accepted enum members in the message', async () => {
-    const store = new MemoryStorage();
-    const id1 = await store.append(evShape(1));
-    await expect(getAtoms(store, { atom_ids: [id1], view: 'debug' as never })).rejects.toThrow(
-      /compact.*rich|rich.*compact/,
-    );
   });
 
   it('deterministic prefix-drop on response budget overflow — drops the overflow atom AND every remaining requested ID (NOT a hole in the middle)', async () => {
@@ -374,8 +337,9 @@ describe('get_atoms', () => {
 
   it('keeps later atoms reachable after an escape-heavy source descriptor', async () => {
     const store = new MemoryStorage();
+    const source = 'fs:/' + '\\"'.repeat(7_000);
     const hugeSourceId = await store.append({
-      source: 'fs:/' + '\\"'.repeat(7_000),
+      source,
       timestamp: '2026-05-08T22:00:00.000Z',
       content: 'large source, small body',
     });
@@ -388,7 +352,8 @@ describe('get_atoms', () => {
     });
 
     expect(page.atoms.map((atom) => atom.id)).toEqual([hugeSourceId, smallId]);
-    expect(page.atoms[0]?.truncations).toContain('source');
+    expect(page.atoms[0]?.source).toBe(source);
+    expect(page.atoms[0]?.truncations).toEqual([]);
     expect(page.atoms_deferred).toBe(0);
     expect(page.next_cursor).toBeNull();
     expect(Buffer.byteLength(JSON.stringify(page), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
@@ -456,7 +421,7 @@ describe('get_atoms', () => {
       getAtoms(store, {
         atom_ids: requested,
         cursor: first.next_cursor!,
-        view: 'compact',
+        fields: ['content'],
       }),
     ).rejects.toThrow(/GET_ATOMS_CURSOR_MISMATCH/);
   });
@@ -496,63 +461,6 @@ describe('get_atoms', () => {
 
     expect(recovered).toEqual([...ids].reverse());
     expect(new Set(recovered).size).toBe(ids.length);
-  });
-
-  it('view="compact" sizes prefix-drop on post-compact atom bytes', async () => {
-    const store = new MemoryStorage();
-    const ids: string[] = [];
-    for (let i = 0; i < 50; i++) {
-      ids.push(
-        await store.append(
-          evShape(i, {
-            source: `fs:/Users/dev/.codex/sessions/2026/05/20/rollout-${i}.jsonl`,
-            content: 'b'.repeat(1_500),
-            metadata: {
-              session_id: `s${i}`,
-              repo_root: '/repo',
-              had_tool_use: true,
-              tool_call_total: 50,
-              tool_calls: Array.from({ length: 50 }, () => ({
-                name: 'exec_command',
-                args: 'x'.repeat(2_000),
-                output: 'y'.repeat(2_000),
-              })),
-              codex: {
-                model: 'gpt-5.5',
-                reasoning_effort: 'xhigh',
-                sandbox_policy_type: 'workspace-write',
-                approval_policy: 'on-request',
-              },
-              git: { branch: 'agent/compact', sha: `sha-${i}` },
-            },
-          }),
-        ),
-      );
-    }
-
-    const rich = await getAtoms(store, { atom_ids: ids });
-    const compact = await getAtoms(store, { atom_ids: ids, view: 'compact' });
-
-    expect(rich.atoms_deferred).toBeGreaterThan(0);
-    expect(compact.atoms_deferred).toBeLessThan(rich.atoms_deferred);
-    expect(JSON.stringify(compact).length).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
-  });
-
-  it('many individually-small metadata keys are bounded before one atom can exceed the ceiling', async () => {
-    const store = new MemoryStorage();
-    const huge: Record<string, unknown> = {};
-    // 40 metadata keys, each just under the per-key cap.
-    for (let i = 0; i < 40; i++) {
-      huge[`key_${i.toString().padStart(2, '0')}`] = { payload: 'a'.repeat(950) };
-    }
-    const id1 = await store.append(evShape(1, { content: 'small', metadata: huge }));
-
-    const r = await getAtoms(store, { atom_ids: [id1] });
-    expect(r.atoms).toHaveLength(1);
-    expect(r.atoms[0]?.metadata_keys_omitted).toBeGreaterThan(0);
-    expect(r.atoms[0]?.truncations).toContain('metadata');
-    expect(r.atoms_deferred).toBe(0);
-    expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
   });
 
   it('REGRESSION (post-build review): final envelope respects the ceiling even with many missing IDs after a near-ceiling accepted prefix', async () => {

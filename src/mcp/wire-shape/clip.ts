@@ -1,30 +1,5 @@
 import { jsonByteLength, utf8ByteLength } from './bytes.js';
 
-const METADATA_PRIORITY = new Map(
-  [
-    'surface',
-    'session_id',
-    'repo_root',
-    'cwd',
-    'turn_index',
-    'canonical_subject',
-    'signal_type',
-    'note_id',
-    'files_referenced',
-    'git_state',
-    'model',
-    'tool_calls',
-    'tool_calls_by_name',
-  ].map((key, index) => [key, index]),
-);
-
-function compareMetadataKeys(a: string, b: string): number {
-  const aPriority = METADATA_PRIORITY.get(a) ?? Number.POSITIVE_INFINITY;
-  const bPriority = METADATA_PRIORITY.get(b) ?? Number.POSITIVE_INFINITY;
-  if (aPriority !== bPriority) return aPriority - bPriority;
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
 function marker(elidedBytes: number): string {
   return `\n…[${elidedBytes} bytes elided]…\n`;
 }
@@ -83,57 +58,32 @@ export function clipJsonString(value: string, jsonBudget: number): ClipResult {
   }
 }
 
-export interface ClippedMetadata {
+export interface FittedMetadata {
   metadata: Record<string, unknown>;
-  /** Sum of per-key bytes dropped (after subtracting the placeholder size). */
+  /** Original bytes dropped. Zero when the input was within the budget. */
   bytes_elided: number;
-  keys_elided: string[];
-  /** Count only: names are not returned, so the signal stays bounded. */
-  keys_omitted: number;
 }
 
-/** Per-key plus whole-object clip. Keys are taken in lexicographic order so the retained
- *  subset is deterministic. Values that fail to serialize count as omitted. */
-export function clipMetadataValues(
-  metadata: Record<string, unknown> | undefined,
-  valueCap: number,
-  totalCap: number,
-  keyCap: number,
-): ClippedMetadata {
-  if (metadata === undefined) {
-    return { metadata: {}, bytes_elided: 0, keys_elided: [], keys_omitted: 0 };
+/** Fits metadata to a serialized JSON budget by replacing its largest values with
+ *  `{__elided: true, original_size: N}`. Empty when even the placeholders do not fit. */
+export function fitMetadata(
+  metadata: Record<string, unknown>,
+  jsonBudget: number,
+): FittedMetadata {
+  const originalBytes = jsonByteLength(metadata);
+  if (originalBytes <= jsonBudget) return { metadata, bytes_elided: 0 };
+  const out: Record<string, unknown> = { ...metadata };
+  let bytes = originalBytes;
+  const bySize = Object.keys(metadata)
+    .map((key) => ({ key, size: utf8ByteLength(JSON.stringify(metadata[key]) ?? '') }))
+    .sort((a, b) => b.size - a.size || (a.key < b.key ? -1 : 1));
+  for (const { key, size } of bySize) {
+    const placeholder = { __elided: true, original_size: size };
+    const saved = size - jsonByteLength(placeholder);
+    if (saved <= 0) break;
+    out[key] = placeholder;
+    bytes -= saved;
+    if (bytes <= jsonBudget) return { metadata: out, bytes_elided: originalBytes - bytes };
   }
-  const out: Record<string, unknown> = {};
-  let total_elided = 0;
-  const keys_elided: string[] = [];
-  let keys_omitted = 0;
-  for (const [k, v] of Object.entries(metadata).sort(([a], [b]) =>
-    compareMetadataKeys(a, b),
-  )) {
-    const serialized = JSON.stringify(v);
-    if (serialized === undefined) {
-      keys_omitted += 1;
-      continue;
-    }
-    const serializedBytes = utf8ByteLength(serialized);
-    let projectedValue = v;
-    let valueWasElided = false;
-    if (serializedBytes > valueCap) {
-      projectedValue = { __elided: true, original_size: serializedBytes };
-      valueWasElided = true;
-    }
-    const projectedBytes = jsonByteLength({ [k]: projectedValue }) - 2;
-    const candidate = { ...out, [k]: projectedValue };
-    if (Object.keys(out).length >= keyCap || jsonByteLength(candidate) > totalCap) {
-      keys_omitted += 1;
-      total_elided += Math.max(0, jsonByteLength({ [k]: v }) - 2);
-      continue;
-    }
-    out[k] = projectedValue;
-    if (valueWasElided) {
-      total_elided += Math.max(0, serializedBytes - projectedBytes);
-      keys_elided.push(k);
-    }
-  }
-  return { metadata: out, bytes_elided: total_elided, keys_elided, keys_omitted };
+  return { metadata: {}, bytes_elided: originalBytes };
 }

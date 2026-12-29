@@ -9,11 +9,7 @@ import { normaliseRepoPath } from '../util/repo-path.js';
 export type DiscoveryGroupBy = 'project' | 'thread';
 export type DiscoveryIdentityQuality = 'canonical' | 'fallback';
 
-export const FIND_CLUSTERS_GROUP_PAGE_DEFAULT = 20;
-export const FIND_CLUSTERS_GROUP_PAGE_MAX = 20;
 export const FIND_CLUSTERS_REPRESENTATIVE_DEFAULT = 3;
-export const FIND_CLUSTERS_REPRESENTATIVE_MAX = 5;
-export const FIND_CLUSTERS_MEMBER_PAGE_MAX = 50;
 export const FIND_CLUSTERS_CURSOR_MAX_CHARS = 16_384;
 
 export interface DiscoveryGroup {
@@ -53,7 +49,6 @@ export interface DiscoveryCursor {
   window_hours: number;
   repo_path: string | null;
   offset: number;
-  page_size: number;
   representative_limit: number;
   snapshot_digest: string;
   group_id?: string;
@@ -68,7 +63,6 @@ interface CompactDiscoveryCursorBody {
   w: number;
   r: string | null;
   o: number;
-  n: number;
   l: number;
   d: string;
   g?: string;
@@ -403,7 +397,6 @@ function compactCursor(cursor: DiscoveryCursor): CompactDiscoveryCursorBody {
     w: cursor.window_hours,
     r: cursor.repo_path,
     o: cursor.offset,
-    n: cursor.page_size,
     l: cursor.representative_limit,
     d: cursor.snapshot_digest,
     ...(cursor.group_id !== undefined ? { g: cursor.group_id } : {}),
@@ -420,13 +413,8 @@ export function encodeDiscoveryCursor(cursor: DiscoveryCursor): string {
   return encoded;
 }
 
-function cursorInteger(
-  value: unknown,
-  field: string,
-  min: number,
-  max: number,
-): number {
-  if (!Number.isInteger(value) || (value as number) < min || (value as number) > max) {
+function cursorInteger(value: unknown, field: string, min: number): number {
+  if (!Number.isSafeInteger(value) || (value as number) < min) {
     throw new DiscoveryCursorError('INVALID', `invalid ${field}`);
   }
   return value as number;
@@ -468,7 +456,6 @@ export function decodeDiscoveryCursor(raw: string): DiscoveryCursor {
     'w',
     'r',
     'o',
-    'n',
     'l',
     'd',
     'c',
@@ -509,29 +496,8 @@ export function decodeDiscoveryCursor(raw: string): DiscoveryCursor {
     throw new DiscoveryCursorError('INVALID', 'group cursor has an unexpected group_id');
   }
 
-  const offset = cursorInteger(
-    obj.o,
-    'offset',
-    obj.k === 'g' ? 1 : 0,
-    500,
-  );
-  const pageSize = cursorInteger(
-    obj.n,
-    'page_size',
-    1,
-    obj.k === 'g'
-      ? FIND_CLUSTERS_GROUP_PAGE_MAX
-      : FIND_CLUSTERS_MEMBER_PAGE_MAX,
-  );
-  const representativeLimit = cursorInteger(
-    obj.l,
-    'representative_limit',
-    1,
-    FIND_CLUSTERS_REPRESENTATIVE_MAX,
-  );
-  if (obj.k === 'm' && pageSize !== FIND_CLUSTERS_MEMBER_PAGE_MAX) {
-    throw new DiscoveryCursorError('INVALID', 'member cursor page_size is not canonical');
-  }
+  const offset = cursorInteger(obj.o, 'offset', obj.k === 'g' ? 1 : 0);
+  const representativeLimit = cursorInteger(obj.l, 'representative_limit', 1);
   if (obj.k === 'm' && offset < representativeLimit) {
     throw new DiscoveryCursorError(
       'INVALID',
@@ -553,7 +519,6 @@ export function decodeDiscoveryCursor(raw: string): DiscoveryCursor {
           })(),
     repo_path: obj.r,
     offset,
-    page_size: pageSize,
     representative_limit: representativeLimit,
     snapshot_digest: obj.d,
     ...(obj.g !== undefined ? { group_id: obj.g } : {}),
@@ -564,7 +529,6 @@ export function cursorForGroupPage(input: {
   response: RecentWorkContextResponse;
   group_by: DiscoveryGroupBy;
   offset: number;
-  page_size: number;
   representative_limit: number;
   snapshot_digest: string;
 }): string {
@@ -577,7 +541,6 @@ export function cursorForGroupPage(input: {
     window_hours: input.response.query.window_hours,
     repo_path: input.response.query.repo_path,
     offset: input.offset,
-    page_size: input.page_size,
     representative_limit: input.representative_limit,
     snapshot_digest: input.snapshot_digest,
   });
@@ -599,7 +562,6 @@ export function cursorForMemberPage(input: {
     window_hours: input.response.query.window_hours,
     repo_path: input.response.query.repo_path,
     offset: input.offset,
-    page_size: FIND_CLUSTERS_MEMBER_PAGE_MAX,
     representative_limit: input.representative_limit,
     snapshot_digest: input.group.snapshot_digest,
     group_id: input.group.wire.group_id,

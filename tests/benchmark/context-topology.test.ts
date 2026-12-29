@@ -35,7 +35,7 @@ describe('fork-storm-v1 logical topology benchmark', () => {
         thread_groups: 7,
         project_representative_ids: 9,
         thread_representative_ids: 21,
-        project_membership_pages: 4,
+        project_membership_pages: 3,
         project_membership_ids: 123,
       },
     });

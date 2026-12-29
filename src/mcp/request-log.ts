@@ -189,7 +189,6 @@ function projectArgs(tool: string, args: unknown): Record<string, unknown> {
         window_hours: numberValue(obj['window_hours']),
         repo_path_present: isPresent(obj['repo_path']),
         group_by: stringValue(obj['group_by']),
-        page_size: numberValue(obj['page_size']),
         representative_limit: numberValue(obj['representative_limit']),
         cursor_present: isPresent(obj['cursor']),
       };

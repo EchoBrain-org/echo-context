@@ -161,7 +161,6 @@ describe('find_clusters grouped routing contract', () => {
     const hydrated = await getAtoms(fixture.store, {
       atom_ids: representativeIds,
       fields: ['content'],
-      view: 'compact',
     });
     expect(hydrated.atoms.map((atom) => atom.id)).toEqual(representativeIds);
     expect(hydrated.atoms_deferred).toBe(0);
@@ -318,15 +317,35 @@ describe('find_clusters grouped routing contract', () => {
   });
 
   it('paginates every group exactly once and fails closed when the snapshot changes', async () => {
-    const fixture = await buildForkStormFixture();
+    const GROUPS = 300;
+    const buildManyProjects = async (): Promise<{ store: MemoryStorage }> => {
+      const store = new MemoryStorage();
+      for (let index = 0; index < GROUPS; index += 1) {
+        await appendRoutingTurn(store, {
+          provider: 'codex',
+          occurredAt: new Date(Date.parse(SINCE) + index * 1_000).toISOString(),
+          logicalTurnId: `turn-${index}`,
+          sessionId: `session-${index}`,
+          rootThreadId: `root-${index}`,
+          projectRoot: `/workspace/project-${index}`,
+        });
+      }
+      return { store };
+    };
+    const fixture = await buildManyProjects();
     const first = await findClusters(fixture.store, {
       since: SINCE,
       until: UNTIL,
       group_by: 'project',
-      page_size: 1,
     });
-    expect(first.groups).toHaveLength(1);
+    // A page holds as many headers as fit one result, not a fixed count.
+    expect(first.groups!.length).toBeGreaterThan(20);
+    expect(first.groups!.length).toBeLessThan(GROUPS);
+    expect(Buffer.byteLength(JSON.stringify(first), 'utf8')).toBeLessThanOrEqual(
+      RESULT_BYTE_CEILING,
+    );
     expect(first.next_cursor).not.toBeNull();
+    expect(first.warnings).toEqual([]);
 
     const repeatA = await findClusters(fixture.store, {
       cursor: first.next_cursor!,
@@ -344,14 +363,14 @@ describe('find_clusters grouped routing contract', () => {
       ...(first.groups ?? []).map((group) => group.group_id),
       ...remaining,
     ];
-    expect(new Set(allIds).size).toBe(3);
+    expect(allIds).toHaveLength(GROUPS);
+    expect(new Set(allIds).size).toBe(GROUPS);
 
-    const staleFixture = await buildForkStormFixture();
+    const staleFixture = await buildManyProjects();
     const staleFirst = await findClusters(staleFixture.store, {
       since: SINCE,
       until: UNTIL,
       group_by: 'project',
-      page_size: 1,
     });
     await appendRoutingTurn(staleFixture.store, {
       provider: 'codex',
@@ -378,7 +397,7 @@ describe('find_clusters grouped routing contract', () => {
     const widenedPayload = JSON.parse(
       Buffer.from(first.next_cursor!, 'base64url').toString('utf8'),
     ) as Record<string, unknown>;
-    widenedPayload['n'] = 50;
+    widenedPayload['o'] = (widenedPayload['o'] as number) + 1;
     const widenedCursor = Buffer.from(JSON.stringify(widenedPayload), 'utf8').toString(
       'base64url',
     );
@@ -386,6 +405,7 @@ describe('find_clusters grouped routing contract', () => {
       findClusters(fixture.store, { cursor: widenedCursor }),
     ).rejects.toThrow(/FIND_CLUSTERS_CURSOR_INVALID.*integrity/);
 
+    widenedPayload['n'] = 50;
     const integrityBody = Object.fromEntries(
       Object.entries(widenedPayload).filter(([key]) => key !== 'c'),
     );
@@ -398,7 +418,7 @@ describe('find_clusters grouped routing contract', () => {
     ).toString('base64url');
     await expect(
       findClusters(fixture.store, { cursor: retaggedWidenedCursor }),
-    ).rejects.toThrow(/FIND_CLUSTERS_CURSOR_INVALID.*page_size/);
+    ).rejects.toThrow(/FIND_CLUSTERS_CURSOR_INVALID.*unexpected fields/);
   });
 
   it('paginates full membership after representatives without duplicates or gaps', async () => {
@@ -448,7 +468,6 @@ describe('find_clusters grouped routing contract', () => {
       since: SINCE,
       until: UNTIL,
       group_by: 'project',
-      page_size: 20,
       representative_limit: 1,
     });
 

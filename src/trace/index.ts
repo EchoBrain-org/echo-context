@@ -64,7 +64,6 @@ export function buildRecentWorkContext(
 ): RecentWorkContextResponse {
   const sinceMs = Date.parse(query.since);
   const untilMs = Date.parse(query.until);
-  const limit = query.limit ?? 100;
   const windowHours = query.window_hours ?? DEFAULT_WINDOW_HOURS;
 
   const atoms: NormalizedContextEvent[] = [];
@@ -124,7 +123,7 @@ export function buildRecentWorkContext(
   let returnedClusters = clusters;
   let didTruncate = false;
   if (mode === 'ranked') {
-    const page = truncate(rankAndAnnotate(clusters, atomsById, query), atomsById, limit);
+    const page = truncate(rankAndAnnotate(clusters, atomsById, query), atomsById, query.limit);
     didTruncate = page.didTruncate;
     // A partially retained cluster is a new membership set. Rebuild every
     // membership-derived field rather than leaving labels, hints, counts, time
@@ -320,11 +319,11 @@ interface TruncResult {
 function truncate(
   clusters: Cluster[],
   atomsById: Map<string, NormalizedContextEvent>,
-  limit: number,
+  limit: number | undefined,
 ): TruncResult {
   let total = 0;
   for (const c of clusters) total += c.atom_ids.length;
-  if (total <= limit) {
+  if (limit === undefined || total <= limit) {
     return { clusters, didTruncate: false };
   }
 

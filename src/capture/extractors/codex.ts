@@ -51,11 +51,10 @@ import {
   type JsonlSourceInspection,
 } from "./_shared.js";
 import {
-  boundFiles,
   buildToolCall,
   FILE_INPUT_KEYS,
-  MAX_TOOL_CALLS_PER_TURN,
-  truncateThinking,
+  fitEventBudget,
+  MAX_CARRIED_TOOL_CALLS,
   type GitState,
   type ToolCall,
 } from "./_turn_meta.js";
@@ -118,8 +117,6 @@ export interface CodexTurn {
   git?: CodexGitMeta;
   codex?: CodexSessionMeta;
   tool_calls?: ToolCall[];
-  tool_call_total?: number;
-  tool_calls_truncated?: boolean;
   files_referenced?: string[];
   thinking?: string;
   git_state?: GitState;
@@ -653,7 +650,6 @@ interface PendingCluster {
   git?: CodexGitMeta;
   codex?: CodexSessionMeta;
   toolCalls: PendingToolCall[];
-  toolCallTotal: number;
   files: string[];
   thinking: string[];
   contextTurnId?: string;
@@ -1189,7 +1185,6 @@ export async function extractCodexTurns(
       hadTool: false,
       timestamp: o.at,
       toolCalls: [],
-      toolCallTotal: 0,
       files: [],
       thinking: [],
       logicalIdentityConflict: o.identity_conflict,
@@ -1300,18 +1295,10 @@ export async function extractCodexTurns(
         }),
       );
     }
-    if (pending.toolCallTotal > 0) {
-      turn.tool_call_total = pending.toolCallTotal;
-      if (pending.toolCallTotal > pending.toolCalls.length) {
-        turn.tool_calls_truncated = true;
-      }
-    }
-    const files = boundFiles(pending.files);
+    const files = dedupStrings(pending.files);
     if (files.length > 0) turn.files_referenced = files;
-    if (pending.thinking.length > 0) {
-      const t = truncateThinking(pending.thinking.join("\n\n"));
-      turn.thinking = t.value;
-    }
+    if (pending.thinking.length > 0)
+      turn.thinking = pending.thinking.join("\n\n");
     turns.push(...segmentParts(turn));
     confirmedThroughOffset = endOffset;
   }
@@ -1329,7 +1316,7 @@ export async function extractCodexTurns(
           ? [{ call_id, name }]
           : [],
       ),
-    ].slice(-MAX_TOOL_CALLS_PER_TURN);
+    ].slice(-MAX_CARRIED_TOOL_CALLS);
     const next: CodexOpenTurn = {
       identity_conflict: p.logicalIdentityConflict,
       initiator: p.initiator,
@@ -1497,20 +1484,16 @@ export async function extractCodexTurns(
       if (pending !== null) {
         pending.hadTool = true;
         consumeRecord(pending, lineEndOffset, parsed.timestamp);
-        pending.toolCallTotal += 1;
         if (parsed.tool_call_args !== undefined) {
           pending.files.push(
             ...extractFileRefsFromToolArgs(parsed.tool_call_args),
           );
         }
-        if (pending.toolCalls.length < MAX_TOOL_CALLS_PER_TURN) {
-          const tc: PendingToolCall = { name: parsed.tool_call_name ?? "?" };
-          if (parsed.tool_call_args !== undefined)
-            tc.args = parsed.tool_call_args;
-          if (parsed.tool_call_id !== undefined)
-            tc.call_id = parsed.tool_call_id;
-          pending.toolCalls.push(tc);
-        }
+        const tc: PendingToolCall = { name: parsed.tool_call_name ?? "?" };
+        if (parsed.tool_call_args !== undefined)
+          tc.args = parsed.tool_call_args;
+        if (parsed.tool_call_id !== undefined) tc.call_id = parsed.tool_call_id;
+        pending.toolCalls.push(tc);
       }
       markSafeThrough(lineEndOffset);
       continue;
@@ -1541,10 +1524,7 @@ export async function extractCodexTurns(
               (c) => c.call_id === parsed.tool_call_id,
             );
         if (carried !== undefined && parsed.tool_output !== undefined) {
-          pending.toolCallTotal += 1;
-          if (pending.toolCalls.length < MAX_TOOL_CALLS_PER_TURN) {
-            pending.toolCalls.push({ ...carried, output: parsed.tool_output });
-          }
+          pending.toolCalls.push({ ...carried, output: parsed.tool_output });
         }
       }
       markSafeThrough(lineEndOffset);
@@ -1667,7 +1647,6 @@ export async function extractCodexTurns(
         hadTool: false,
         timestamp: parsed.timestamp ?? new Date(fileMtime).toISOString(),
         toolCalls: [],
-        toolCallTotal: 0,
         files: [],
         thinking: [],
         logicalIdentityConflict:
@@ -2438,10 +2417,6 @@ export async function startCodexExtractor(
         }
         if (turn.tool_calls !== undefined)
           metadata["tool_calls"] = turn.tool_calls;
-        if (turn.tool_call_total !== undefined)
-          metadata["tool_call_total"] = turn.tool_call_total;
-        if (turn.tool_calls_truncated !== undefined)
-          metadata["tool_calls_truncated"] = turn.tool_calls_truncated;
         if (turn.files_referenced !== undefined)
           metadata["files_referenced"] = turn.files_referenced;
         if (turn.thinking !== undefined) metadata["thinking"] = turn.thinking;
@@ -2470,6 +2445,7 @@ export async function startCodexExtractor(
           metadata,
           dedupe_key: captureDedupeKey("codex", dedupeParts),
         };
+        fitEventBudget(candidate);
         log.info("candidate", {
           session_id: turn.session_id,
           turn_index: nextTurnIndex,

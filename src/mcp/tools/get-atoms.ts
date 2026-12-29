@@ -2,7 +2,10 @@
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { StorageBudgetExceededError } from '../../storage/budgets.js';
+import {
+  STORAGE_GET_BY_IDS_MAX_IDS,
+  StorageBudgetExceededError,
+} from '../../storage/budgets.js';
 import type { CaptureEvent, Storage } from '../../storage/interface.js';
 import {
   decodeGetAtomsCursor,
@@ -14,21 +17,20 @@ import {
 } from '../internal/get-atoms-continuation.js';
 import { strictInputSchema } from '../util/strict-input.js';
 import { jsonByteLength } from '../wire-shape/bytes.js';
-import { RESULT_BYTE_CEILING, WIRE_SHAPE_CAPS } from '../wire-shape/caps.js';
-import { compactAtom, type CompactAtom, type ViewMode } from '../wire-shape/compact.js';
-import { projectMatch, type ProjectedMatch } from '../wire-shape/match.js';
+import { RESULT_BYTE_CEILING } from '../wire-shape/caps.js';
+import { projectMatch } from '../wire-shape/match.js';
 
 const SCHEMA_VERSION = 1;
 
-// Maximum atom_ids per call. The response byte budget may still defer some of them.
-export const GET_ATOMS_MAX_IDS = 50;
+// Maximum atom_ids per call: what one storage hydration accepts. The response byte budget
+// may still defer some of them.
+export const GET_ATOMS_MAX_IDS = STORAGE_GET_BY_IDS_MAX_IDS;
 
 export const GET_ATOMS_DESCRIPTION =
-  'Fetch bodies for known atom IDs from `find_clusters` or `search_memories`. Send 1–50 IDs per call; chunk larger cluster lists. The default `prefer="as_requested"` preserves input order and duplicates. Use `prefer="newest_first"` for resume flows; it de-duplicates, sorts newest first, and puts missing IDs last.\n\n' +
-  '`fields` accepts only `content` and `metadata`; identity fields and `truncations` are always returned. `view="rich"` is the default; `compact` removes low-value metadata. Turns are returned whole, and a single requested ID gets the whole result for its content; a turn still marked `truncations: ["content"]` then is larger than one result, so read its `source`. When a page fills, the tool keeps a deterministic atom prefix and returns `next_cursor`. Repeat the exact same atom_ids, fields, view, and prefer with that cursor until it becomes null. `atoms_missing_ids` do not exist; `atoms_deferred` existing atoms wait behind `next_cursor`. Inspect coded warnings and per-atom `truncations`.';
+  `Fetch bodies for known atom IDs from \`find_clusters\` or \`search_memories\`. Send 1–${GET_ATOMS_MAX_IDS} IDs per call; chunk larger lists. The default \`prefer="as_requested"\` preserves input order and duplicates. Use \`prefer="newest_first"\` for resume flows; it de-duplicates, sorts newest first, and puts missing IDs last.\n\n` +
+  '`fields` accepts only `content` and `metadata`; identity fields and `truncations` are always returned. Content and metadata are returned as stored. When a page fills, the tool keeps a deterministic atom prefix and returns `next_cursor`. Repeat the exact same atom_ids, fields, and prefer with that cursor until it becomes null. Only an atom that is larger than one result by itself is clipped, and its `truncations` then names `content` and/or `metadata`; request that ID alone with `fields: ["content"]` or `fields: ["metadata"]` to give one field the whole result, or read its `source`. `atoms_missing_ids` do not exist; `atoms_deferred` existing atoms wait behind `next_cursor`.';
 
 const preferSchema = z.enum(['as_requested', 'newest_first']);
-const viewSchema = z.enum(['compact', 'rich']);
 
 export type GetAtomsPrefer = 'as_requested' | 'newest_first';
 
@@ -36,7 +38,6 @@ export interface GetAtomsParams {
   atom_ids: string[];
   fields?: string[];
   prefer?: GetAtomsPrefer;
-  view?: ViewMode;
   /** Request-bound continuation. The original atom_ids and projection options
    * must be repeated exactly. */
   cursor?: string;
@@ -48,14 +49,12 @@ export interface GetAtomsAtom {
   timestamp: string;
   content?: string;
   metadata?: Record<string, unknown>;
-  /** Always present. Carries `source`, `content`, `fields_omitted`, `metadata.<key>` and
-   *  `metadata.<key>:projected` entries even when `metadata` itself is omitted. */
+  /** Always present. `content` and `metadata` name a clipped field; `fields_omitted` means
+   *  `fields` left one out. */
   truncations: string[];
-  /** Set only when one turn could not fit a page by itself and was clipped. */
+  /** Set only when the atom could not fit a page by itself and was clipped. */
   content_bytes_elided?: number;
   metadata_bytes_elided?: number;
-  /** Count of metadata keys omitted by the whole-metadata budget. */
-  metadata_keys_omitted?: number;
 }
 
 export interface GetAtomsResult {
@@ -81,86 +80,37 @@ export interface GetAtomsPage {
   unreturned_ids: string[];
 }
 
-const ALWAYS_KEEP_FIELDS = new Set(['id', 'source', 'timestamp', 'truncations']);
-
-function validateView(view: unknown): ViewMode {
-  if (view === undefined) return 'rich';
-  if (view === 'compact' || view === 'rich') return view;
-  throw new Error('get_atoms: view must be one of "compact" or "rich"');
-}
-
+/** `room` clips the requested fields to the bytes a page has for this atom. */
 function projectAtom(
   e: CaptureEvent,
   fields: Set<string> | undefined,
-  view: ViewMode,
-  contentBudget?: number,
+  room?: number,
 ): GetAtomsAtom {
-  const projected: ProjectedMatch = projectMatch(e, contentBudget);
+  const wantContent = fields === undefined || fields.has('content');
+  const wantMetadata = fields === undefined || fields.has('metadata');
+  const { id, source, timestamp } = e;
+  const projected = projectMatch(
+    {
+      id,
+      source,
+      timestamp,
+      content: wantContent ? e.content : '',
+      ...(wantMetadata && e.metadata !== undefined ? { metadata: e.metadata } : {}),
+    },
+    room,
+  );
 
-  const truncations: string[] = [...projected.truncations];
-
-  const atom: GetAtomsAtom = {
-    id: projected.id,
-    source: projected.source,
-    timestamp: projected.timestamp,
-    truncations,
-  };
-  if (projected.bytes_elided !== undefined) {
-    atom.content_bytes_elided = projected.bytes_elided;
-  }
+  const atom: GetAtomsAtom = { id, source, timestamp, truncations: projected.truncations };
+  if (wantContent) atom.content = projected.content;
+  if (projected.metadata !== undefined) atom.metadata = projected.metadata;
+  if (projected.bytes_elided !== undefined) atom.content_bytes_elided = projected.bytes_elided;
   if (projected.metadata_bytes_elided !== undefined) {
     atom.metadata_bytes_elided = projected.metadata_bytes_elided;
   }
-  if (projected.metadata_keys_omitted !== undefined) {
-    atom.metadata_keys_omitted = projected.metadata_keys_omitted;
+  if (!wantContent || (!wantMetadata && e.metadata !== undefined)) {
+    atom.truncations.push('fields_omitted');
   }
-
-  const fullContent = projected.content;
-  const fullMetadata = projected.metadata;
-
-  let fieldsOmitted = false;
-  if (fields !== undefined) {
-    if (fields.has('content') || ALWAYS_KEEP_FIELDS.has('content')) {
-      atom.content = fullContent;
-    } else {
-      fieldsOmitted = true;
-    }
-    if (fields.has('metadata')) {
-      if (fullMetadata !== undefined) atom.metadata = fullMetadata;
-    } else if (fullMetadata !== undefined) {
-      fieldsOmitted = true;
-    }
-  } else {
-    atom.content = fullContent;
-    if (fullMetadata !== undefined) atom.metadata = fullMetadata;
-  }
-
-  if (fieldsOmitted) atom.truncations.push('fields_omitted');
-
-  return view === 'compact' ? applyCompactFields(compactAtom(atom), fields) : atom;
-}
-
-function applyCompactFields(atom: CompactAtom, fields: Set<string> | undefined): GetAtomsAtom {
-  if (fields === undefined) return atom;
-  const out: CompactAtom = {
-    id: atom.id,
-    source: atom.source,
-    timestamp: atom.timestamp,
-    truncations: [...atom.truncations],
-  };
-  let fieldsOmitted = false;
-  if (fields.has('content')) {
-    if (atom.content !== undefined) out.content = atom.content;
-  } else if (atom.content !== undefined) {
-    fieldsOmitted = true;
-  }
-  if (fields.has('metadata')) {
-    if (atom.metadata !== undefined) out.metadata = atom.metadata;
-  } else if (atom.metadata !== undefined) {
-    fieldsOmitted = true;
-  }
-  if (fieldsOmitted) out.truncations.push('fields_omitted');
-  return out;
+  return atom;
 }
 
 /** Order in which atoms are processed, which is also the order of unreturned ids.
@@ -249,7 +199,6 @@ export async function getAtomsPage(storage: Storage, params: GetAtomsParams): Pr
     }
   }
   const prefer: GetAtomsPrefer = preferIn ?? 'as_requested';
-  const view = validateView(params.view);
 
   const fieldsSet = fields !== undefined && fields.length > 0 ? new Set(fields) : undefined;
 
@@ -264,7 +213,6 @@ export async function getAtomsPage(storage: Storage, params: GetAtomsParams): Pr
     atom_ids,
     fields,
     prefer,
-    view,
   });
   const processDigest = getAtomsProcessDigest(processOrder, fetchedById);
   let startIndex = 0;
@@ -274,7 +222,7 @@ export async function getAtomsPage(storage: Storage, params: GetAtomsParams): Pr
     if (cursor.request_digest !== requestDigest) {
       throw new GetAtomsCursorError(
         'MISMATCH',
-        'atom_ids, fields, prefer, or view differ from the original request',
+        'atom_ids, fields, or prefer differ from the original request',
       );
     }
     if (cursor.process_digest !== processDigest) {
@@ -324,23 +272,19 @@ export async function getAtomsPage(storage: Storage, params: GetAtomsParams): Pr
   for (let i = startIndex; i < processOrder.length; i++) {
     const ev = fetchedById.get(processOrder[i]!);
     if (ev === undefined) continue;
-    const first = atoms.length === 0;
-    atoms.push(projectAtom(ev, fieldsSet, view, first ? 0 : undefined));
-    // The first atom of a page cannot be deferred, so its content gets the room the page has
-    // left and is clipped only when it cannot fit at all.
-    if (first) {
-      const room = PAGE_BYTES - pageBytes(i + 1) + jsonByteLength(atoms[0]!.content ?? '');
-      atoms[0] = projectAtom(
-        ev,
-        fieldsSet,
-        view,
-        atom_ids.length === 1 ? room : Math.min(room, WIRE_SHAPE_CAPS.match_content),
-      );
-    } else if (pageBytes(i + 1) > PAGE_BYTES) {
+    atoms.push(projectAtom(ev, fieldsSet));
+    if (pageBytes(i + 1) <= PAGE_BYTES) continue;
+    if (atoms.length > 1) {
       atoms.pop();
       capIndex = i;
       break;
     }
+    // The first atom of a page cannot be deferred, so it is clipped to the room the page has.
+    atoms[0] = projectAtom(ev, fieldsSet, 0);
+    const clippedBytes =
+      jsonByteLength(atoms[0].content ?? '') +
+      (atoms[0].metadata === undefined ? 0 : jsonByteLength(atoms[0].metadata));
+    atoms[0] = projectAtom(ev, fieldsSet, PAGE_BYTES - pageBytes(i + 1) + clippedBytes);
   }
 
   const unreturnedIds = unreturnedFrom(capIndex ?? processOrder.length);
@@ -380,7 +324,6 @@ const getAtomsAtomSchema = z.object({
   truncations: z.array(z.string()),
   content_bytes_elided: z.number().int().nonnegative().optional(),
   metadata_bytes_elided: z.number().int().nonnegative().optional(),
-  metadata_keys_omitted: z.number().int().nonnegative().optional(),
 });
 
 const getAtomsOutputSchema = {
@@ -405,16 +348,13 @@ export function registerGetAtoms(server: McpServer, storage: Storage): void {
         prefer: preferSchema
           .optional()
           .describe('as_requested (default) or newest_first for resume-style hydration.'),
-        view: viewSchema
-          .optional()
-          .describe('rich (default) or compact to retain only high-signal metadata.'),
         cursor: z
           .string()
           .min(1)
           .max(GET_ATOMS_CURSOR_MAX_CHARS)
           .optional()
           .describe(
-            'Opaque byte-budget continuation. Repeat the exact original atom_ids, fields, prefer, and view.',
+            'Opaque byte-budget continuation. Repeat the exact original atom_ids, fields, and prefer.',
           ),
       }),
       outputSchema: getAtomsOutputSchema,

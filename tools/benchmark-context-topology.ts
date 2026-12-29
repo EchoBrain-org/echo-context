@@ -225,7 +225,6 @@ async function hydrateAll(
     const response = await getAtoms(store, {
       atom_ids: ids.slice(offset, offset + GET_ATOMS_MAX_IDS),
       fields: ['content'],
-      view: 'compact',
     });
     if (response.atoms_missing + response.atoms_deferred !== 0) {
       throw new Error(
@@ -268,7 +267,7 @@ export async function benchmarkForkStorm(input: {
   const warmup = input.warmup ?? 5;
   const iterations = input.iterations ?? 30;
   const fixture = await buildForkStormFixture(copyMultiplier);
-  const params = { since: SINCE, until: UNTIL, view: 'rich' as const };
+  const params = { since: SINCE, until: UNTIL };
 
   for (let index = 0; index < warmup; index += 1) {
     await findClusters(fixture.store, params);
@@ -384,7 +383,7 @@ export async function benchmarkForkStorm(input: {
       `thread_representatives=${report.phase3_routing.thread_representative_ids}`,
     );
   }
-  if (report.phase3_routing.project_membership_pages !== 4) {
+  if (report.phase3_routing.project_membership_pages !== 3) {
     failures.push(
       `project_membership_pages=${report.phase3_routing.project_membership_pages}`,
     );

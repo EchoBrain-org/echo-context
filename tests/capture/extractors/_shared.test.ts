@@ -31,11 +31,8 @@ import {
   type ExtractorHandle,
 } from "../../../src/capture/extractors/_shared.js";
 import {
-  boundFiles,
   buildToolCall,
-  MAX_FILES_PER_TURN,
-  MAX_TOOL_CALLS_PER_TURN,
-  truncateThinking,
+  fitEventBudget,
 } from "../../../src/capture/extractors/_turn_meta.js";
 import {
   eventStoredBytes,
@@ -632,7 +629,6 @@ describe("segmentParts", () => {
     byte_offset: 99,
     logical_turn_id: "t1",
     tool_calls: [{ name: "shell" }],
-    tool_call_total: 1,
     files_referenced: ["/a"],
     thinking: "hm",
     open: { at: "2026-05-01T10:00:02Z" },
@@ -685,40 +681,54 @@ describe("segmentParts", () => {
     ]);
   });
 
-  it("keeps the largest event the caps allow well inside storage's event budget", () => {
-    // Three UTF-8 bytes a unit is the most text can cost; a control
-    // character is the most a capped metadata character can cost in JSON.
-    const worst = "\u0001".repeat(10_000);
-    const content = `USER: \n\nASSISTANT: ${"\u4e2d".repeat(MAX_SEGMENT_TEXT_CHARS)}`;
+  it("leaves an event that fits storage's event budget as it is", () => {
     const call = buildToolCall({
-      name: worst,
-      call_id: worst,
-      argsRaw: worst,
-      outputRaw: worst,
+      name: "n".repeat(1_000),
+      call_id: "c".repeat(1_000),
+      argsRaw: "a".repeat(500_000),
+      outputRaw: "o".repeat(1_000_000),
     });
-    const files = boundFiles(
-      Array.from({ length: 1_000 }, (_, index) =>
-        `${index}`.padEnd(1_024, "\u0001"),
-      ),
+    const metadata = {
+      tool_calls: Array.from({ length: 2 }, () => ({ ...call })),
+      thinking: "t".repeat(500_000),
+    };
+    const whole = structuredClone(metadata);
+    fitEventBudget({ source: "fs:/s.jsonl", content: "USER: q", metadata });
+    expect(metadata).toEqual(whole);
+  });
+
+  it("shortens the longest tool args, output or thinking until the event fits storage's event budget", () => {
+    // A control character is the most one character can cost in JSON.
+    const metadata = {
+      tool_calls: [
+        { name: "a", args: "{}", output: "\u0001".repeat(600_000) },
+        { name: "b", args: "x".repeat(300_000), output: "ok" },
+      ],
+      thinking: "t".repeat(400_000),
+      files_referenced: ["/a"],
+    };
+    const content = `USER: q\n\nASSISTANT: ${"\u4e2d".repeat(MAX_SEGMENT_TEXT_CHARS)}`;
+    const event = { source: "fs:/s.jsonl", content, metadata };
+    fitEventBudget(event);
+
+    expect(metadata.tool_calls[0]!.output).toMatch(
+      /^\u0001+\n\[…truncated; \d+ chars dropped\]$/,
     );
-    expect(files).toHaveLength(MAX_FILES_PER_TURN);
-    expect(boundFiles(["/a", "/a", worst, "/b"])).toEqual(["/a", "/b"]);
-    const metadataJson = JSON.stringify({
-      tool_calls: Array.from({ length: MAX_TOOL_CALLS_PER_TURN }, () => call),
-      thinking: truncateThinking(worst).value,
-      files_referenced: files,
+    expect(metadata.tool_calls[1]).toEqual({
+      name: "b",
+      args: "x".repeat(300_000),
+      output: "ok",
     });
-    // The half megabyte left over is for the single values of one record
-    // (cwd, model, branch, ids), which nothing multiplies.
-    expect(
-      eventStoredBytes({
-        id: "",
-        source: "",
-        timestamp: "",
-        content,
-        metadataJson,
-        embeddingBytes: 0,
-      }),
-    ).toBeLessThan(STORAGE_PAYLOAD_PAGE_BYTES - 512 * 1024);
+    expect(metadata.thinking).toBe("t".repeat(400_000));
+    const stored = eventStoredBytes({
+      id: "",
+      source: event.source,
+      timestamp: "",
+      content,
+      metadataJson: JSON.stringify(metadata),
+      embeddingBytes: 0,
+    });
+    expect(stored).toBeLessThanOrEqual(STORAGE_PAYLOAD_PAGE_BYTES);
+    expect(stored).toBeGreaterThan(STORAGE_PAYLOAD_PAGE_BYTES - 4 * 1024);
   });
 });

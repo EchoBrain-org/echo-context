@@ -68,7 +68,6 @@ describe('find_clusters', () => {
     const bigCluster = r.clusters.find((c) => c.atom_ids.length >= N);
     expect(bigCluster).toBeDefined();
     expect(bigCluster!.atom_ids.length).toBe(N);
-    expect(bigCluster!.atom_ids_truncated).toBeUndefined();
   });
 
   it('graph-membership equality with the un-clipped trace builder (acceptance #1)', async () => {
@@ -149,23 +148,6 @@ describe('find_clusters', () => {
     expect(r.clusters.length).toBeGreaterThan(0);
   });
 
-  it('no-args 4h→24h auto-expand: empty-4h fixture returns the older content with [AUTO_EXPAND] warning', async () => {
-    // Base content at 6h ago (outside 4h, inside 24h). With no since/until,
-    // the 4h pass returns 0 clusters; the 24h retry catches it.
-    const now = new Date('2026-05-09T20:00:00.000Z');
-    const sixHoursAgo = '2026-05-09T14:00:00.000Z';
-    const store = new MemoryStorage();
-    await store.append(claudeCodeTurn(1, `${PROJECT_ECHO}/src/x.ts`, sixHoursAgo));
-    await store.append(
-      claudeCodeTurn(2, `${PROJECT_ECHO}/src/x.ts`, sixHoursAgo.replace('00.000', '30.000')),
-    );
-
-    const r = await findClusters(store, {}, now);
-
-    expect(r.clusters.length).toBeGreaterThan(0);
-    expect(r.warnings.some((w) => w.includes('[AUTO_EXPAND]'))).toBe(true);
-  });
-
   it('result_caps mirrors the trace builder truncation summary (renamed from `truncation`)', async () => {
     const store = new MemoryStorage();
     const file = `${PROJECT_ECHO}/src/y.ts`;
@@ -187,89 +169,6 @@ describe('find_clusters', () => {
     expect(typeof r.result_caps.truncated).toBe('boolean');
   });
 
-  it('view defaults to rich and view="rich" is byte-identical to the default envelope', async () => {
-    const store = new MemoryStorage();
-    const file = `${PROJECT_ECHO}/src/rich-parity.ts`;
-    for (let i = 0; i < 4; i++) {
-      await store.append(
-        claudeCodeTurn(i, file, `2026-05-09T10:${i.toString().padStart(2, '0')}:00.000Z`),
-      );
-    }
-
-    const params = {
-      since: '2026-05-09T09:00:00.000Z',
-      until: '2026-05-09T12:00:00.000Z',
-    };
-    const defaultResult = await findClusters(store, params);
-    const richResult = await findClusters(store, { ...params, view: 'rich' });
-
-    expect(JSON.stringify(richResult)).toBe(JSON.stringify(defaultResult));
-  });
-
-  it('rejects unknown view values with accepted enum members in the message', async () => {
-    const store = new MemoryStorage();
-    await expect(findClusters(store, { view: 'debug' as never })).rejects.toThrow(
-      /compact.*rich|rich.*compact/,
-    );
-  });
-
-  it('view="compact" emits the compact envelope and cluster shape', async () => {
-    const store = new MemoryStorage();
-    const file = `${PROJECT_ECHO}/src/compact-shape.ts`;
-    for (let i = 0; i < 3; i++) {
-      const turn = claudeCodeTurn(i, file, `2026-05-09T10:0${i}:00.000Z`);
-      turn.content = `USER: still open?\n\nASSISTANT: maybe?`;
-      await store.append(turn);
-    }
-
-    const r = await findClusters(store, {
-      since: '2026-05-09T09:00:00.000Z',
-      until: '2026-05-09T12:00:00.000Z',
-      view: 'compact',
-    });
-
-    expect(r.query).toMatchObject({ format: 'skeleton', repo_path: null });
-    expect(r.result_caps).toMatchObject({ truncated: false });
-    expect(r.warnings).toEqual([]);
-    expect(r.clusters.length).toBeGreaterThan(0);
-    const cluster = r.clusters[0] as unknown as Record<string, unknown>;
-    expect(cluster['cluster_id']).toBeDefined();
-    expect(cluster['atom_ids']).toBeDefined();
-    expect(cluster['source_breakdown']).toBeDefined();
-    expect(cluster['time_range']).toBeDefined();
-    expect(cluster['open_loop_hints']).toBeDefined();
-    expect(cluster['rank']).toBe(1);
-    expect(cluster['rank_reason']).toEqual([
-      'has_unresolved_open_loop',
-      'code_session_anchor',
-    ]);
-  });
-
-  it('view="compact" preserves open_loop_hints_omitted when hint capping fires', async () => {
-    const store = new MemoryStorage();
-    const file = `${PROJECT_ECHO}/src/compact-hints.ts`;
-    for (let i = 0; i < 35; i++) {
-      const turn = claudeCodeTurn(
-        i,
-        file,
-        `2026-05-09T10:${i.toString().padStart(2, '0')}:00.000Z`,
-      );
-      turn.content = `USER: still confused?\n\nASSISTANT: iteration ${i}`;
-      await store.append(turn);
-    }
-
-    const r = await findClusters(store, {
-      since: '2026-05-09T09:00:00.000Z',
-      until: '2026-05-09T12:00:00.000Z',
-      view: 'compact',
-    });
-
-    const clipped = r.clusters.find((c) => (c.open_loop_hints_omitted ?? 0) > 0);
-    expect(clipped).toBeDefined();
-    expect(clipped!.open_loop_hints.length).toBe(30);
-    expect(clipped!.open_loop_hints_omitted).toBe(5);
-  });
-
   it('does not invent labels from opaque conversation UUIDs', async () => {
     const store = new MemoryStorage();
     const sessionId = '11111111-2222-3333-4444-555555555555';
@@ -289,117 +188,58 @@ describe('find_clusters', () => {
       until: '2026-05-09T12:00:00.000Z',
     };
 
-    const rich = await findClusters(store, { ...params, view: 'rich' });
-    const compact = await findClusters(store, { ...params, view: 'compact' });
+    const r = await findClusters(store, params);
 
-    expect(rich.clusters[0]!.label).toBeUndefined();
-    expect((compact.clusters[0] as unknown as Record<string, unknown>)['label']).toBeUndefined();
+    expect(r.clusters[0]!.label).toBeUndefined();
   });
 
-  it('per-cluster atom_ids hard cap fires only when cluster size exceeds PER_CLUSTER_ATOM_IDS_HARD_CAP (safety net, not routine)', async () => {
+  it('a large cluster carries its full ID list and every open-loop hint', async () => {
     const store = new MemoryStorage();
     const sharedFile = `${PROJECT_ECHO}/src/giant.ts`;
-    const N = 250;
-    for (let i = 0; i < N; i++) {
-      // Distribute across an hour to stay within cluster-gap
-      const totalSeconds = i * 14;
-      const minute = Math.floor(totalSeconds / 60);
-      const second = totalSeconds % 60;
-      const ts = `2026-05-09T10:${minute
-        .toString()
-        .padStart(2, '0')}:${second.toString().padStart(2, '0')}.000Z`;
-      await store.append(claudeCodeTurn(i, sharedFile, ts));
-    }
-
-    const r = await findClusters(store, {
-      since: '2026-05-09T09:00:00.000Z',
-      until: '2026-05-09T12:00:00.000Z',
-    });
-
-    const giant = r.clusters.find((c) => c.atom_ids_truncated === true);
-    expect(giant).toBeDefined();
-    expect(giant!.atom_ids_total).toBe(N);
-    expect(giant!.atom_ids.length).toBe(200);
-  });
-
-  it('REGRESSION (post-build review): per-cluster atom_ids cap firing lifts result_caps.truncated to true', async () => {
-    const store = new MemoryStorage();
-    const sharedFile = `${PROJECT_ECHO}/src/giant-truncation.ts`;
-    const N = 250;
-    for (let i = 0; i < N; i++) {
-      const totalSeconds = i * 14;
-      const minute = Math.floor(totalSeconds / 60);
-      const second = totalSeconds % 60;
-      const ts = `2026-05-09T10:${minute
-        .toString()
-        .padStart(2, '0')}:${second.toString().padStart(2, '0')}.000Z`;
-      await store.append(claudeCodeTurn(i, sharedFile, ts));
-    }
-
-    const r = await findClusters(store, {
-      since: '2026-05-09T09:00:00.000Z',
-      until: '2026-05-09T12:00:00.000Z',
-    });
-
-    expect(r.clusters.some((c) => c.atom_ids_truncated === true)).toBe(true);
-    expect(r.result_caps.truncated).toBe(true);
-  });
-
-  it('keeps >500-atom cluster summaries and hints truthful to bounded retained membership', async () => {
-    const store = new MemoryStorage();
-    const sharedFile = `${PROJECT_ECHO}/src/over-trace-limit.ts`;
     const startMs = Date.parse('2026-05-09T10:00:00.000Z');
     const N = 510;
+    const ids: string[] = [];
     for (let i = 0; i < N; i++) {
-      const timestamp = new Date(startMs + i * 5_000).toISOString();
-      const turn = claudeCodeTurn(i, sharedFile, timestamp);
+      const turn = claudeCodeTurn(i, sharedFile, new Date(startMs + i * 5_000).toISOString());
       turn.content = `USER: we will follow up later on iteration ${i}\n\nASSISTANT: noted`;
-      await store.append(turn);
+      ids.push(await store.append(turn));
     }
 
     const r = await findClusters(store, {
       since: '2026-05-09T09:00:00.000Z',
       until: '2026-05-09T12:00:00.000Z',
     });
-    const cluster = r.clusters.find(
-      (candidate) => candidate.atom_ids_truncated === true,
-    );
-    if (cluster === undefined) throw new Error('expected bounded giant cluster');
 
-    // The trace builder retained the newest MAX_LIMIT=500 atoms, then the
-    // bodyless response applied its independently signalled ID slice.
-    expect(r.result_caps.atoms_total_in_window).toBe(N);
-    expect(r.result_caps.truncated).toBe(true);
-    expect(cluster.atom_ids_total).toBe(500);
-    expect(cluster.source_breakdown).toEqual({ claude_code: 500 });
-    expect(cluster.time_range).toEqual({
-      from: new Date(startMs + 10 * 5_000).toISOString(),
-      to: new Date(startMs + (N - 1) * 5_000).toISOString(),
-    });
-
-    const visibleIds = new Set(cluster.atom_ids);
-    expect(cluster.open_loop_hints.length).toBeGreaterThan(0);
-    for (const hint of cluster.open_loop_hints) {
-      expect(visibleIds.has(hint.atom_id)).toBe(true);
-    }
-    expect(cluster.open_loop_hints_omitted).toBeGreaterThan(0);
+    expect(r.clusters).toHaveLength(1);
+    const cluster = r.clusters[0]!;
+    expect([...cluster.atom_ids].sort()).toEqual([...ids].sort());
+    expect(cluster.source_breakdown).toEqual({ claude_code: N });
+    expect(cluster.open_loop_hints.length).toBeGreaterThan(30);
+    expect(Object.keys(cluster).sort()).toEqual([
+      'atom_ids',
+      'cluster_id',
+      'label',
+      'open_loop_hints',
+      'rank',
+      'rank_reason',
+      'source_breakdown',
+      'time_range',
+    ]);
+    expect(r.result_caps).toMatchObject({ atoms_returned: N, truncated: false });
+    expect(r.warnings).toEqual([]);
+    expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
   });
 
-  it('REGRESSION (post-build review): response-level envelope ceiling actually enforced — membership trimmed before cluster headers when the total exceeds the ceiling', async () => {
-    // Many small question-heavy clusters: each carries its header, its IDs
-    // and up to the hint cap, so the un-trimmed envelope exceeds the ceiling
-    // inside the 500-atom work budget.
+  it('leaves out whole lowest-ranked clusters when the response exceeds the ceiling, and says so', async () => {
     const store = new MemoryStorage();
-    const CLUSTERS = 33;
+    const CLUSTERS = 60;
     const ATOMS_PER_CLUSTER = 15;
     for (let cluster = 0; cluster < CLUSTERS; cluster++) {
       const file = `${PROJECT_ECHO}/src/qheavy_${cluster}.ts`;
-      const start = Date.parse('2026-05-09T00:00:00.000Z') + cluster * 40 * 60_000;
+      const start = Date.parse('2026-05-09T00:00:00.000Z') + cluster * 20 * 60_000;
       for (let i = 0; i < ATOMS_PER_CLUSTER; i++) {
         const ts = new Date(start + i * 14_000).toISOString();
         const t = claudeCodeTurn(cluster * 1000 + i, file, ts);
-        // Question-ending content triggers open_loop_hints, which can grow per
-        // cluster up to the hint cap.
         t.content = `USER: still confused about ${file}?\n\nASSISTANT: not sure either, what about iteration ${i}?`;
         await store.append(t);
       }
@@ -411,120 +251,54 @@ describe('find_clusters', () => {
     });
 
     expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
-    expect(r.clusters.length).toBe(r.result_caps.clusters_returned);
-    expect(r.clusters.length).toBeGreaterThanOrEqual(CLUSTERS - 1);
-    expect(r.clusters.every((cluster) => cluster.atom_ids.length < ATOMS_PER_CLUSTER)).toBe(true);
-    expect(r.result_caps.truncated).toBe(true);
-    expect(r.warnings.some((w) => w.includes('[FIND_CLUSTERS_ID_BUDGET]'))).toBe(true);
-  });
-
-  it('view="compact" sizes the response cap after compact projection', async () => {
-    const store = new MemoryStorage();
-    const CLUSTERS = 10;
-    const ATOMS_PER_CLUSTER = 60;
-    for (let cluster = 0; cluster < CLUSTERS; cluster++) {
-      const file = `${PROJECT_ECHO}/src/compact_budget_${cluster}.ts`;
-      const hour = 10 + cluster;
-      for (let i = 0; i < ATOMS_PER_CLUSTER; i++) {
-        const totalSeconds = i * 14;
-        const minute = Math.floor(totalSeconds / 60);
-        const second = totalSeconds % 60;
-        const ts = `2026-05-09T${hour.toString().padStart(2, '0')}:${minute
-          .toString()
-          .padStart(2, '0')}:${second.toString().padStart(2, '0')}.000Z`;
-        const t = claudeCodeTurn(cluster * 1000 + i, file, ts);
-        t.content = `USER: still confused about ${file}?\n\nASSISTANT: what about iteration ${i}?`;
-        await store.append(t);
-      }
-    }
-
-    const params = {
-      since: '2026-05-09T00:00:00.000Z',
-      until: '2026-05-10T00:00:00.000Z',
-    };
-    const rich = await findClusters(store, params);
-    const compact = await findClusters(store, { ...params, view: 'compact' });
-
-    expect(JSON.stringify(compact).length).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
-    expect(compact.clusters.length).toBeGreaterThanOrEqual(rich.clusters.length);
-  });
-
-  it('no-args 4h→24h auto-expand: single-source-recent trigger demotes noise, prior multi-source work surfaces at clusters[0]', async () => {
-    const now = new Date('2026-05-10T20:00:00.000Z');
-    const NOW_MS = now.getTime();
-    const store = new MemoryStorage();
-
-    // Single-source noise: 2 claude_code atoms within the last 5 minutes.
-    const noiseTs1 = new Date(NOW_MS - 2 * 60_000).toISOString();
-    const noiseTs2 = new Date(NOW_MS - 1 * 60_000).toISOString();
-    await store.append(claudeCodeTurn(900, `${PROJECT_ECHO}/src/active.ts`, noiseTs1));
-    await store.append(claudeCodeTurn(901, `${PROJECT_ECHO}/src/active.ts`, noiseTs2));
-
-    // Prior multi-source work session about 6h ago: outside 4h, inside 24h.
-    const workTs = '2026-05-10T14:00:00.000Z';
-    const workFile = `${PROJECT_ECHO}/src/feature.ts`;
-    await store.append(claudeCodeTurn(800, workFile, workTs));
-    await store.append({
-      source: `git:${PROJECT_ECHO}`,
-      timestamp: '2026-05-10T14:05:00.000Z',
-      content: `commit deadbeef: edit ${workFile}`,
-      metadata: {
-        surface: 'git',
-        files_referenced: [workFile],
-        sha: 'deadbeef00',
-      },
-    });
-    await store.append({
-      source: `fs:/Users/redacted/.codex/sessions/sess-x.jsonl`,
-      timestamp: '2026-05-10T14:10:00.000Z',
-      content: `USER: where did we leave off on ${workFile}?\n\nASSISTANT: working on it`,
-      metadata: {
-        surface: 'codex',
-        files_referenced: [workFile],
-        cwd: PROJECT_ECHO,
-        session_id: 'sess-x',
-        turn_index: 0,
-      },
-    });
-
-    const r = await findClusters(store, {}, now);
-
-    expect(
-      r.warnings.some((w) => w.includes('[AUTO_EXPAND]') && w.includes('single-source-recent')),
-    ).toBe(true);
-
     expect(r.clusters.length).toBeGreaterThan(0);
-    const top = r.clusters[0]!;
-    const topSources = Object.keys(top.source_breakdown);
-    expect(topSources.length).toBeGreaterThan(1);
-
-    const noise = r.clusters.find(
-      (c) => Object.keys(c.source_breakdown).length === 1 && c.source_breakdown.claude_code === 2,
+    expect(r.clusters.length).toBeLessThan(CLUSTERS);
+    expect(r.clusters.map((cluster) => cluster.rank)).toEqual(
+      r.clusters.map((_, index) => index + 1),
     );
-    expect(noise).toBeDefined();
-    expect(noise!.rank).toBeGreaterThan(top.rank);
-
-    const { getAtoms } = await import('../../src/mcp/tools/get-atoms.js');
-    const atomsResp = await getAtoms(store, {
-      atom_ids: top.atom_ids,
-      prefer: 'newest_first',
+    expect(r.clusters.every((cluster) => cluster.atom_ids.length === ATOMS_PER_CLUSTER)).toBe(true);
+    expect(r.result_caps).toMatchObject({
+      clusters_returned: r.clusters.length,
+      clusters_total: CLUSTERS,
+      truncated: true,
     });
-    expect(atomsResp.atoms.length).toBeGreaterThan(0);
-    const newestTimestamp = atomsResp.atoms[0]!.timestamp;
-    expect(newestTimestamp).toBe('2026-05-10T14:10:00.000Z');
+    expect(r.warnings).toEqual([
+      expect.stringContaining(
+        `[FIND_CLUSTERS_RESPONSE_CAP] response retained the ${r.clusters.length} highest-ranked of ${CLUSTERS} clusters`,
+      ),
+    ]);
   });
 
-  it('no-args auto-expand warning carries the explicit trigger label (empty vs single-source-recent)', async () => {
-    const now = new Date('2026-05-09T20:00:00.000Z');
-    const sixHoursAgo = '2026-05-09T14:00:00.000Z';
+  it('a cluster larger than one result is left out with a pointer to group_by, which pages every ID', async () => {
     const store = new MemoryStorage();
-    await store.append(claudeCodeTurn(1, `${PROJECT_ECHO}/src/x.ts`, sixHoursAgo));
+    const sharedFile = `${PROJECT_ECHO}/src/over-ceiling.ts`;
+    const startMs = Date.parse('2026-05-09T10:00:00.000Z');
+    const N = 900;
+    const ids: string[] = [];
+    for (let i = 0; i < N; i++) {
+      const turn = claudeCodeTurn(i, sharedFile, new Date(startMs + i * 5_000).toISOString());
+      turn.content = `USER: we will follow up later on iteration ${i}\n\nASSISTANT: noted`;
+      ids.push(await store.append(turn));
+    }
+    const params = { since: '2026-05-09T09:00:00.000Z', until: '2026-05-09T12:00:00.000Z' };
 
-    const r = await findClusters(store, {}, now);
-    expect(r.warnings.some((w) => w.includes('[AUTO_EXPAND]') && w.includes('empty'))).toBe(true);
-    expect(
-      r.warnings.some((w) => w.includes('[AUTO_EXPAND]') && w.includes('single-source-recent')),
-    ).toBe(false);
+    const r = await findClusters(store, params);
+    expect(r.clusters).toEqual([]);
+    expect(r.result_caps).toMatchObject({ clusters_returned: 0, clusters_total: 1, truncated: true });
+    expect(r.warnings.join('\n')).toMatch(/\[FIND_CLUSTERS_RESPONSE_CAP\].*group_by/);
+
+    const groups = await findClusters(store, { ...params, group_by: 'thread' });
+    const seen = [...groups.groups![0]!.representative_atom_ids];
+    let cursor = groups.groups![0]!.membership_cursor;
+    while (cursor !== null) {
+      const page: Awaited<ReturnType<typeof findClusters>> = await findClusters(store, { cursor });
+      expect(Buffer.byteLength(JSON.stringify(page), 'utf8')).toBeLessThanOrEqual(
+        RESULT_BYTE_CEILING,
+      );
+      seen.push(...page.membership_page!.atom_ids);
+      cursor = page.next_cursor ?? null;
+    }
+    expect(seen.sort()).toEqual([...ids].sort());
   });
 
   it('AC4: repo_path passes through to recent_work_context and scopes the candidate set', async () => {
@@ -610,23 +384,6 @@ describe('find_clusters', () => {
     expect(r.clusters.length).toBeGreaterThan(0);
   });
 
-  it('open_loop_hints stays capped at SKELETON_CLUSTER_OPEN_LOOP_HINTS_CAP (50-cap reused)', async () => {
-    const store = new MemoryStorage();
-    const file = `${PROJECT_ECHO}/src/q.ts`;
-    for (let i = 0; i < 60; i++) {
-      const ts = `2026-05-09T10:${i.toString().padStart(2, '0')}:00.000Z`;
-      const turn = claudeCodeTurn(i, file, ts);
-      turn.content = `USER: still confused?\n\nASSISTANT: not sure either, what do you think?`;
-      await store.append(turn);
-    }
-    const r = await findClusters(store, {
-      since: '2026-05-09T09:00:00.000Z',
-      until: '2026-05-09T12:00:00.000Z',
-    });
-    const clipped = r.clusters.find((c) => (c.open_loop_hints_omitted ?? 0) > 0);
-    expect(clipped).toBeDefined();
-    expect(clipped!.open_loop_hints.length).toBeLessThanOrEqual(30);
-  });
 });
 
 describe('Item 038 / AC3 — find_clusters({repo_path}) inherits 037 forwarding', () => {
@@ -689,15 +446,6 @@ describe('find_clusters — cluster engine contract', () => {
     });
     expect(r.query.window_hours).toBe(8);
     expect(r.clusters).toHaveLength(1);
-  });
-
-  it('does not auto-expand when the caller passed since', async () => {
-    const now = new Date('2026-05-09T20:00:00.000Z');
-    const store = new MemoryStorage();
-    await store.append(claudeCodeTurn(1, file, '2026-05-09T14:00:00.000Z'));
-    const r = await findClusters(store, { since: '2026-05-09T16:00:00.000Z' }, now);
-    expect(r.clusters).toHaveLength(0);
-    expect(r.warnings.some((w) => w.includes('[AUTO_EXPAND]'))).toBe(false);
   });
 
   it('rejects a relative repo_path', async () => {

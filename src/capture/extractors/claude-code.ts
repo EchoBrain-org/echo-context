@@ -22,6 +22,7 @@ import {
 import { CLAUDE_CODE_CHECKPOINT_NAMESPACE } from "../checkpoint-namespaces.js";
 import {
   consumeRecord,
+  dedupStrings,
   assertJsonlReadSnapshotCurrent,
   assertJsonlSourceSnapshotCurrent,
   classifyJsonlDiscontinuity,
@@ -48,11 +49,10 @@ import {
   type JsonlSourceInspection,
 } from "./_shared.js";
 import {
-  boundFiles,
   buildToolCall,
   FILE_INPUT_KEYS,
-  MAX_TOOL_CALLS_PER_TURN,
-  truncateThinking,
+  fitEventBudget,
+  MAX_CARRIED_TOOL_CALLS,
   type GitState,
   type ToolCall,
 } from "./_turn_meta.js";
@@ -79,9 +79,6 @@ export interface ClaudeCodeTurn {
   repo_root?: string;
   files_referenced?: string[];
   tool_calls?: ToolCall[];
-  /** Total tool_use blocks before truncation to MAX_TOOL_CALLS_PER_TURN. */
-  tool_call_total?: number;
-  tool_calls_truncated?: boolean;
   thinking?: string;
   git_state?: GitState;
   /** Branch as the CC client recorded it on the JSONL line at turn time. */
@@ -558,7 +555,7 @@ export async function extractClaudeCodeTurns(
 
   function emitPending(p: PendingCluster, endOffset: number): void {
     const t = p.turn;
-    const allFiles = boundFiles(p.files);
+    const allFiles = dedupStrings(p.files);
     const turn: ClaudeCodeTurn = {
       project,
       session_id,
@@ -597,19 +594,12 @@ export async function extractClaudeCodeTurns(
         : "unknown";
     if (t.repo_root !== undefined) turn.repo_root = t.repo_root;
     if (allFiles.length > 0) turn.files_referenced = allFiles;
-    const tc = matchToolCalls(
+    const calls = matchToolCalls(
       [...resolvedCarriedTools(p), ...p.toolUses],
       p.toolResults,
     );
-    if (tc.calls.length > 0) {
-      turn.tool_calls = tc.calls;
-      turn.tool_call_total = tc.total;
-      if (tc.truncated) turn.tool_calls_truncated = true;
-    }
-    if (p.thinking.length > 0) {
-      const thinking = truncateThinking(p.thinking.join("\n\n"));
-      turn.thinking = thinking.value;
-    }
+    if (calls.length > 0) turn.tool_calls = calls;
+    if (p.thinking.length > 0) turn.thinking = p.thinking.join("\n\n");
     if (t.git_branch !== undefined) turn.git_branch_jsonl = t.git_branch;
     if (t.permission_mode !== undefined)
       turn.permission_mode = t.permission_mode;
@@ -626,7 +616,7 @@ export async function extractClaudeCodeTurns(
     const resolved = new Set(p.toolResults.map((r) => r.tool_use_id));
     const waiting = [...(p.turn.pending_tools ?? []), ...p.toolUses]
       .filter((use) => !resolved.has(use.id))
-      .slice(-MAX_TOOL_CALLS_PER_TURN)
+      .slice(-MAX_CARRIED_TOOL_CALLS)
       .map(({ id, name }) => ({ id, name }));
     const open: ClaudeCodeOpenTurn = { ...p.turn, at: p.timestamp };
     if (waiting.length > 0) open.pending_tools = waiting;
@@ -830,15 +820,11 @@ export async function extractClaudeCodeTurns(
 function matchToolCalls(
   uses: ParsedToolUse[],
   results: ParsedToolResult[],
-): { calls: ToolCall[]; total: number; truncated: boolean } {
+): ToolCall[] {
   const resultById = new Map<string, ParsedToolResult>();
   for (const r of results) resultById.set(r.tool_use_id, r);
-  const total = uses.length;
-  const truncated = total > MAX_TOOL_CALLS_PER_TURN;
-  const cap = truncated ? MAX_TOOL_CALLS_PER_TURN : total;
   const calls: ToolCall[] = [];
-  for (let i = 0; i < cap; i++) {
-    const u = uses[i]!;
+  for (const u of uses) {
     const r = resultById.get(u.id);
     let argsRaw: string | undefined;
     if (u.input != null) {
@@ -854,7 +840,7 @@ function matchToolCalls(
       }),
     );
   }
-  return { calls, total, truncated };
+  return calls;
 }
 
 export interface ClaudeCodeExtractorOptions {
@@ -1317,10 +1303,6 @@ export async function startClaudeCodeExtractor(
           metadata["files_referenced"] = turn.files_referenced;
         if (turn.tool_calls !== undefined)
           metadata["tool_calls"] = turn.tool_calls;
-        if (turn.tool_call_total !== undefined)
-          metadata["tool_call_total"] = turn.tool_call_total;
-        if (turn.tool_calls_truncated === true)
-          metadata["tool_calls_truncated"] = true;
         if (turn.thinking !== undefined) metadata["thinking"] = turn.thinking;
         if (turn.permission_mode !== undefined)
           metadata["permission_mode"] = turn.permission_mode;
@@ -1363,6 +1345,7 @@ export async function startClaudeCodeExtractor(
           metadata,
           dedupe_key: captureDedupeKey("claude-code", dedupeParts),
         };
+        fitEventBudget(candidate);
         log.info("candidate", {
           session_id: turn.session_id,
           turn_index: nextTurnIndex,
