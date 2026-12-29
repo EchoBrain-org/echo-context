@@ -19,9 +19,7 @@ import {
   acquireDatabaseAuthority,
   type DatabaseAuthorityLock,
 } from './database-authority.js';
-import {
-  databaseIdentityDigest,
-} from './artifact-identity.js';
+import { databaseIdentityMatches } from './artifact-identity.js';
 import { verifyPromotionReceipt } from './promotion-receipt.js';
 import { createCaptureAdapterRunner } from './capture-adapter-runner.js';
 
@@ -82,13 +80,12 @@ export async function startContextRuntime(
     artifactDigest = verified.receipt.artifactDigest;
     promotionReceiptDigest = verified.receiptDigest;
   }
-  let databaseDigest = config.identity.databaseDigest;
-  if (databaseDigest !== null) {
-    const observed = databaseIdentityDigest(config.dbPath);
-    if (observed !== databaseDigest) {
-      throw new Error('configured database digest does not match runtime database identity');
-    }
-    databaseDigest = observed;
+  const databaseDigest = config.identity.databaseDigest;
+  if (
+    databaseDigest !== null &&
+    !databaseIdentityMatches(config.dbPath, databaseDigest)
+  ) {
+    throw new Error('configured database digest does not match runtime database identity');
   }
   // Compose provider bindings before acquiring process-owned resources. A
   // future adapter configuration error must not strand the PID lock.

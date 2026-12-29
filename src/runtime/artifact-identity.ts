@@ -138,7 +138,30 @@ export function verifyRuntimeArtifact(startPath: string): {
   };
 }
 
+/** A database is the file its resolved path names: path and inode. */
 export function databaseIdentityDigest(dbPath: string): string {
-  const stat = statSync(dbPath);
-  return sha256(`${realpathSync(dbPath)}\0${stat.dev}\0${stat.ino}`);
+  return sha256(`${realpathSync(dbPath)}\0${statSync(dbPath).ino}`);
+}
+
+const DEVICE_MINORS = 1 << 16;
+
+/** Whether a stored digest names the database now at `dbPath`. Digests
+ * written through 0.1.0-beta.11 also hashed the device number, which macOS
+ * changes across reboots; one of those matches when the path and inode do
+ * under any device minor of the file's current major. */
+export function databaseIdentityMatches(
+  dbPath: string,
+  storedDigest: string,
+): boolean {
+  if (storedDigest === databaseIdentityDigest(dbPath)) return true;
+  const path = realpathSync(dbPath);
+  const { dev, ino } = statSync(dbPath);
+  const withDevice = (device: number): string =>
+    sha256(`${path}\0${device}\0${ino}`);
+  if (storedDigest === withDevice(dev)) return true;
+  const major = dev - (dev % (1 << 24));
+  for (let minor = 0; minor < DEVICE_MINORS; minor += 1) {
+    if (storedDigest === withDevice(major + minor)) return true;
+  }
+  return false;
 }

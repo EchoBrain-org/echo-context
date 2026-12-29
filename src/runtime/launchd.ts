@@ -30,6 +30,7 @@ import {
 } from './authority-receipt.js';
 import {
   databaseIdentityDigest,
+  databaseIdentityMatches,
 } from './artifact-identity.js';
 import { verifyPromotionReceipt } from './promotion-receipt.js';
 import { acquirePidLock } from './pid-lock.js';
@@ -511,7 +512,7 @@ function assertArtifactBinding(
 }
 
 function assertDatabaseBinding(path: string, expectedDigest: string, description: string): void {
-  if (databaseIdentityDigest(path) !== expectedDigest) {
+  if (!databaseIdentityMatches(path, expectedDigest)) {
     throw new Error(`${description} database identity no longer matches the authority receipt`);
   }
 }
@@ -1218,7 +1219,7 @@ function assertReceiptBindings(input: {
       identity.artifactDigest !== receipt.artifact.verifiedDigest ||
       identity.promotionReceiptDigest !==
         receipt.artifact.verifiedPromotionReceiptDigest ||
-      identity.databaseDigest !== receipt.nextDbBefore.identityDigest
+      !databaseIdentityMatches(receipt.nextDbBefore.path, identity.databaseDigest)
     ) {
       throw new Error('next launch identity does not match the authority receipt');
     }

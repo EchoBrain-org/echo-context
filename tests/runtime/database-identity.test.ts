@@ -3,6 +3,13 @@ import { mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import Database from 'better-sqlite3';
+import { copyDatabaseForContext } from '../../src/migration/copy-database.js';
+import { assertCopyContainsCurrentLegacy } from '../../src/migration/copy-lineage.js';
+import {
+  databaseIdentityDigest,
+  databaseIdentityMatches,
+} from '../../src/runtime/artifact-identity.js';
 import { resolveContextRuntimeConfig } from '../../src/runtime/config.js';
 import { startContextRuntime } from '../../src/runtime/context-runtime.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
@@ -58,10 +65,41 @@ describe('database identity across a reboot', () => {
     await runtime.stop();
   });
 
-  it.fails('starts on its database after the device number has changed', async () => {
+  it('starts on its database after the device number has changed', async () => {
     const config = managedConfig((dbPath) => statSync(dbPath).dev + 4);
     const runtime = await startContextRuntime(config);
     await runtime.stop();
+  });
+
+  it('accepts its own digest and an earlier release\'s digest under any device number', () => {
+    const { dbPath } = managedConfig((path) => statSync(path).dev);
+    const device = statSync(dbPath).dev;
+    expect(databaseIdentityMatches(dbPath, databaseIdentityDigest(dbPath))).toBe(true);
+    for (const stored of [device, device + 4, device - 2]) {
+      expect(databaseIdentityMatches(dbPath, digestWithDevice(dbPath, stored))).toBe(true);
+    }
+    const other = join(dbPath, '..', 'other.db');
+    new SqliteStorage(other).close();
+    expect(databaseIdentityMatches(dbPath, databaseIdentityDigest(other))).toBe(false);
+    expect(databaseIdentityMatches(dbPath, digestWithDevice(other, device))).toBe(false);
+  });
+
+  it('accepts a copy whose lineage was recorded under another device number', async () => {
+    const { dbPath: source } = managedConfig((path) => statSync(path).dev);
+    const copy = join(source, '..', 'copy', 'context.db');
+    await copyDatabaseForContext(source, copy);
+    const db = new Database(copy);
+    db.prepare('UPDATE context_copy_lineage SET source_database_digest = ?').run(
+      digestWithDevice(source, statSync(source).dev + 4),
+    );
+    db.close();
+    expect(() => assertCopyContainsCurrentLegacy(source, copy)).not.toThrow();
+
+    const unrelated = join(source, '..', 'unrelated.db');
+    new SqliteStorage(unrelated).close();
+    expect(() => assertCopyContainsCurrentLegacy(unrelated, copy)).toThrow(
+      /sourceDatabaseDigest no longer matches/,
+    );
   });
 
   it('refuses a different file at the configured path', async () => {

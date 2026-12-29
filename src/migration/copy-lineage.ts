@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import { databaseIdentityDigest } from '../runtime/artifact-identity.js';
+import { databaseIdentityMatches } from '../runtime/artifact-identity.js';
 
 export interface DatabaseSnapshotLineage {
   sourceDatabaseDigest: string;
@@ -119,7 +119,10 @@ export function readCopyLineage(path: string): DatabaseSnapshotLineage {
 
 function currentLegacySnapshot(
   path: string,
-): Omit<DatabaseSnapshotLineage, 'copiedAt' | 'previousSourceDatabaseDigest'> {
+): Omit<
+  DatabaseSnapshotLineage,
+  'copiedAt' | 'previousSourceDatabaseDigest' | 'sourceDatabaseDigest'
+> {
   const db = new Database(path, { readonly: true, fileMustExist: true });
   try {
     const sourceEventCount = (
@@ -134,7 +137,6 @@ function currentLegacySnapshot(
       )
       .get() as SnapshotTail | undefined;
     return {
-      sourceDatabaseDigest: databaseIdentityDigest(path),
       sourceEventCount,
       snapshotLastRowid: tail?.rowid ?? null,
       snapshotLastEventId: tail?.id ?? null,
@@ -156,8 +158,12 @@ export function assertCopyContainsCurrentLegacy(
 ): DatabaseSnapshotLineage {
   const recorded = readCopyLineage(nextPath);
   const current = currentLegacySnapshot(legacyPath);
+  if (!databaseIdentityMatches(legacyPath, recorded.sourceDatabaseDigest)) {
+    throw new Error(
+      'next database is stale or unrelated: legacy sourceDatabaseDigest no longer matches its copy lineage',
+    );
+  }
   for (const key of [
-    'sourceDatabaseDigest',
     'sourceEventCount',
     'snapshotLastRowid',
     'snapshotLastEventId',
