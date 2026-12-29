@@ -22,7 +22,10 @@ import {
 import type { Storage } from "../../storage/interface.js";
 import { BoundedLruMap } from "../../util/bounded-lru-map.js";
 import { captureDedupeKey, processExtractorCandidate } from "../pipeline.js";
-import type { CaptureSourcePolicy } from "../pipeline-core.js";
+import {
+  canonicalizeTimestamp,
+  type CaptureSourcePolicy,
+} from "../pipeline-core.js";
 import { _isAllowedPathIn } from "../sources.js";
 
 export type {
@@ -118,20 +121,20 @@ export function nextEventTimestamp(
     : timestamp;
 }
 
-/** What makes a stored event the same turn when its file is read again: the
- *  provider's turn id, or the stored time of a turn that has none; which part
- *  of a long turn it is; and the words, tool calls and thinking stored for
- *  it. Where the turn sits in the file is not part of it. */
-function storedTurnKey(event: {
-  timestamp: string;
-  content: string;
-  metadata?: Record<string, unknown>;
-}): string {
+/** What makes a stored event the same turn when its file is read again: an
+ *  identity, which part of a long turn it is, and the words, tool calls and
+ *  thinking stored for it. Where the turn sits in the file is not part of
+ *  it. The identity is the provider's turn id, or the stored time of an
+ *  event that carries none. */
+function turnKey(
+  identity: string,
+  event: { content: string; metadata?: Record<string, unknown> },
+): string {
   const metadata = event.metadata ?? {};
   return createHash("sha256")
     .update(
       JSON.stringify([
-        metadata["logical_turn_id"] ?? event.timestamp,
+        identity,
         metadata["parts_after"] ?? null,
         event.content,
         metadata["tool_calls"] ?? null,
@@ -139,6 +142,21 @@ function storedTurnKey(event: {
       ]),
     )
     .digest("base64");
+}
+
+function turnId(
+  metadata: Record<string, unknown> | undefined,
+): string | undefined {
+  const id = metadata?.["logical_turn_id"];
+  return typeof id === "string" ? id : undefined;
+}
+
+function storableTime(timestamp: string): string | undefined {
+  try {
+    return canonicalizeTimestamp(timestamp);
+  } catch {
+    return undefined;
+  }
 }
 
 /** One query may return this many events of the largest storable size. */
@@ -176,7 +194,9 @@ async function storedTurnKeysOf(
         ...(after !== undefined ? { after } : {}),
       });
       for (const event of page) {
-        if (keys.size < MAX_STORED_TURN_KEYS) keys.add(storedTurnKey(event));
+        if (keys.size < MAX_STORED_TURN_KEYS) {
+          keys.add(turnKey(turnId(event.metadata) ?? event.timestamp, event));
+        }
       }
       const last = page.at(-1);
       if (last === undefined || page.length < STORED_TURN_PAGE_ROWS) break;
@@ -227,23 +247,28 @@ export async function storeJsonlTurn(opts: {
       storage,
       opts.policy,
     );
-  const storedAt = Date.parse(timestamp);
-  if (opts.generation === 0 || Number.isNaN(storedAt)) {
+  // The pipeline rejects a time it cannot store; leave that to it.
+  const storedTime = storableTime(timestamp);
+  const ownTime = storableTime(candidate.timestamp);
+  if (opts.generation === 0 || storedTime === undefined || ownTime === undefined) {
     return {
       result: await store(captureDedupeKey(opts.extractor, opts.position)),
       timestamp,
     };
   }
-  const turnKey = storedTurnKey({
-    ...candidate,
-    timestamp: new Date(storedAt).toISOString(),
-  });
+  // An event stored before turn ids were captured carries only its time:
+  // the turn's own, or one moved just past the event stored before it.
+  const id = turnId(candidate.metadata);
+  const identities = [...(id !== undefined ? [id] : []), storedTime, ownTime];
   const known = await storedTurnKeysOf(storage, candidate.source);
-  if (known.has(turnKey)) return { result: { accepted: true }, timestamp };
+  if (identities.some((identity) => known.has(turnKey(identity, candidate)))) {
+    return { result: { accepted: true }, timestamp };
+  }
+  const key = turnKey(id ?? storedTime, candidate);
   const result = await store(
-    captureDedupeKey(opts.extractor, [candidate.source, "turn", turnKey]),
+    captureDedupeKey(opts.extractor, [candidate.source, "turn", key]),
   );
-  if (result.accepted) known.add(turnKey);
+  if (result.accepted) known.add(key);
   return { result, timestamp };
 }
 
