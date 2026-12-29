@@ -7,7 +7,14 @@ import { useKillPoints } from '../fixtures/launchd-kill-points.js';
 
 describe('wherever a cutover or an install stops', () => {
   const scratch = useScratchHome(1_500);
-  const { agentsDir, enabledAgents, killPointsOf, expectOneAgentCanStart, expectRecoverSettles } = useKillPoints(scratch);
+  const {
+    agentsDir,
+    enabledAgents,
+    killPointsOf,
+    returnTo,
+    expectOneAgentCanStart,
+    expectRecoverSettles,
+  } = useKillPoints(scratch);
 
   it('a cutover leaves at most one agent able to start at every step, and recover settles each', async () => {
     await scratch.installOld();
@@ -95,6 +102,35 @@ describe('wherever a cutover or an install stops', () => {
     expect(fakeLaunchd.loaded()).toEqual([NEW]);
     await scratch.rollback().catch(() => undefined);
     expect(enabledAgents()).toEqual([NEW]);
+  }, 240_000);
+
+  it('names the way out when an interrupted cutover finds the old service cannot start, and that way works from every step', async () => {
+    await scratch.installOld();
+    const points = await killPointsOf(scratch.cutover);
+    fakeLaunchd.behaviour.set(OLD, { exitsAtStart: true });
+    const seen = new Set<string>();
+    for (const point of points) {
+      const key = JSON.stringify([point.status, point.launchd]);
+      if (point.status === 'active_next' || seen.has(key)) continue;
+      seen.add(key);
+      const where = `after ${point.after} (receipt ${point.status})`;
+      await returnTo(point);
+
+      await expect(scratch.recover(), where).rejects.toThrow(
+        /reinstall the next service with install --replace/,
+      );
+      expect(enabledAgents().length, where).toBeLessThanOrEqual(1);
+      expect(fakeLaunchd.running(), where).toEqual([]);
+
+      fakeLaunchd.bootout(OLD);
+      fakeLaunchd.disabled.add(OLD);
+      await scratch.installNew();
+      expect(enabledAgents(), where).toEqual([NEW]);
+      expect(fakeLaunchd.isHealthy(NEW), where).toBe(true);
+      expect(await scratch.recover(), where).toMatchObject({ acceptedAuthority: 'next' });
+      await fakeLaunchd.rebootAndLogin();
+      expect(fakeLaunchd.loaded(), where).toEqual([NEW]);
+    }
   }, 240_000);
 
   it('a failed reinstall over a disabled agent leaves it disabled', async () => {

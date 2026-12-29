@@ -555,8 +555,9 @@ launchctl disable gui/$(id -u)/com.echo.daemon
 `install` refuses, and prints these two `launchctl` commands, while the legacy
 agent named in the receipt can still start. When it succeeds it records the
 next service as the accepted authority again, so `rollback` and `recover` keep
-working. The same command is the way out when neither service was accepted
-after a failed rollback.
+working. The same steps are the way out when `recover` reports that the
+legacy service of an interrupted cutover cannot start, and when neither service
+was accepted after a failed rollback.
 
 ### Restoring the database from a backup
 

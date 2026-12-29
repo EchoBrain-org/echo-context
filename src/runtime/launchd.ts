@@ -369,7 +369,9 @@ export async function executeAuthorityRecovery(
       'recover',
       'ambiguous',
       'accept_legacy',
-      `${errorMessage(primary)}; legacy was left as it is, so run recover again once it has settled`,
+      `${errorMessage(primary)}; legacy was left as it is, so run recover again once it has ` +
+        `settled; if it cannot start, stop and disable it and reinstall the next service ` +
+        `with install --replace`,
     );
   }
 }
