@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createLogger } from '../../src/logging/index.js';
+import {
+  beginRecentMcpCall,
+  failRecentMcpCall,
+  finishRecentMcpCall,
+  readRecentMcpCalls,
+  resetRecentMcpCallLogForTests,
+} from '../../src/mcp/request-log.js';
 import { waitFor } from '../fixtures/jsonl.js';
 import { captureOutput } from '../fixtures/output.js';
 import {
@@ -62,6 +69,7 @@ describe('nothing a session or a caller says reaches the logs', () => {
   beforeEach(() => {
     scratch = createScratchHome();
     output = captureOutput();
+    resetRecentMcpCallLogForTests();
   });
 
   afterEach(async () => {
@@ -113,6 +121,71 @@ describe('nothing a session or a caller says reaches the logs', () => {
     expect(JSON.parse(recentCalls).calls.length).toBeGreaterThanOrEqual(6);
     expect(recentCalls).not.toContain('CANARY');
   });
+
+  it('records no argument text for any argument of any tool on the roster', async () => {
+    daemon = await startScratchRuntime(scratch);
+    const tools = await daemon.listTools();
+    expect(tools.length).toBeGreaterThanOrEqual(6);
+    let argumentsSent = 0;
+    for (const tool of tools) {
+      const properties = Object.entries(tool.inputSchema.properties ?? {});
+      const value = (name: string, type: string | undefined): unknown => {
+        const text = marker(`${tool.name}-${name}`);
+        if (type === 'array') return [text];
+        if (type === 'object') return { [text]: text };
+        if (type === 'number' || type === 'integer') return 1;
+        if (type === 'boolean') return true;
+        return text;
+      };
+      const everything = Object.fromEntries(
+        properties.map(([name, schema]) => [name, value(name, schema.type)]),
+      );
+      const required = Object.fromEntries(
+        (tool.inputSchema.required ?? []).map((name) => [name, everything[name]]),
+      );
+      const attempts = [
+        everything,
+        // One argument at a time, so a refusal of one cannot hide the rest,
+        // and as text where the tool expects something else.
+        ...properties.flatMap(([name]) => [
+          { ...required, [name]: everything[name] },
+          { ...required, [name]: marker(`${tool.name}-${name}-as-text`) },
+        ]),
+      ];
+      for (const args of attempts) {
+        await daemon.callTool(tool.name, args).catch(() => undefined);
+      }
+      argumentsSent += properties.length;
+    }
+    expect(argumentsSent).toBeGreaterThan(20);
+    const recentCalls = await (await fetch(`${daemon.baseUrl}/mcp/recent-calls`)).text();
+    await daemon.stop();
+    daemon = undefined;
+
+    expect(JSON.parse(recentCalls).calls.length).toBeGreaterThan(tools.length);
+    expect(recentCalls).not.toContain('CANARY');
+    expect(output.text()).not.toContain('CANARY');
+  });
+
+  it.each(['search_memories', 'find_clusters', 'get_atoms', 'echo_ping', 'wait_for_new_turns', 'echo_resolve_mru', 'a-tool-not-on-the-roster'])(
+    'records no text of an error or a result of %s',
+    (tool) => {
+      const text = marker(`${tool}-result`);
+      const thrown = beginRecentMcpCall(tool, {});
+      failRecentMcpCall(thrown, tool, new Error(text));
+      const refused = beginRecentMcpCall(tool, {});
+      finishRecentMcpCall(refused, tool, { isError: true, content: [{ type: 'text', text }] });
+      const answered = beginRecentMcpCall(tool, {});
+      finishRecentMcpCall(answered, tool, {
+        content: [{ type: 'text', text: JSON.stringify({ [text]: text, matches: [{ content: text }] }) }],
+        structuredContent: { [text]: text, matches: [{ content: text }], warnings: [text] },
+      });
+
+      const recorded = JSON.stringify(readRecentMcpCalls());
+      expect(recorded).toContain(tool);
+      expect(recorded).not.toContain('CANARY');
+    },
+  );
 
   it('logs at debug level while these tests run', () => {
     createLogger('test').debug('probe');

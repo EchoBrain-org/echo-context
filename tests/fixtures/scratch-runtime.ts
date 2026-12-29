@@ -48,6 +48,8 @@ export interface ScratchRuntime {
   /** Base URL without a path, for /healthz and /mcp/recent-calls. */
   baseUrl: string;
   callTool: (name: string, args: Record<string, unknown>) => Promise<ToolCallResult>;
+  /** The roster as a client sees it: each tool's name and argument schema. */
+  listTools: () => Promise<ListedTool[]>;
   /** The stored turns whose text contains `query`, as `search_memories` returns them. */
   search: (query: string) => Promise<SearchMatch[]>;
   stop: () => Promise<void>;
@@ -58,6 +60,14 @@ export interface SearchMatch {
   source: string;
   content: string;
   metadata: Record<string, unknown>;
+}
+
+export interface ListedTool {
+  name: string;
+  inputSchema: {
+    properties?: Record<string, { type?: string }>;
+    required?: string[];
+  };
 }
 
 export interface ToolCallResult {
@@ -77,6 +87,15 @@ export async function startScratchRuntime(scratch: ScratchHome): Promise<Scratch
     runtime,
     baseUrl: runtime.mcp.url.replace(/\/mcp$/, ''),
     callTool: (name, args) => callTool(runtime.mcp.url, name, args),
+    listTools: async () => {
+      const client = new Client({ name: 'echo-test', version: '0.0.0' });
+      await client.connect(new StreamableHTTPClientTransport(new URL(runtime.mcp.url)));
+      try {
+        return (await client.listTools()).tools as ListedTool[];
+      } finally {
+        await client.close();
+      }
+    },
     search: async (query) => {
       const result = await callTool(runtime.mcp.url, 'search_memories', { query, limit: 10 });
       return (JSON.parse(result.text) as { matches: SearchMatch[] }).matches;
