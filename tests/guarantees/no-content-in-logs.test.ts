@@ -1,3 +1,4 @@
+import { homedir } from 'node:os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createLogger } from '../../src/logging/index.js';
 import {
@@ -237,6 +238,12 @@ describe('nothing a session or a caller says reaches the logs', () => {
       { ...event, source: marker('refused-source-without-kind') },
       { ...event, source: `${marker('refused-source-kind')}:granola` },
       { ...event, timestamp: marker('refused-timestamp') },
+      // A source the allowlist accepts by its prefix, in an event refused later.
+      {
+        ...event,
+        source: `fs:${homedir()}/.codex/sessions/${marker('refused-allowed-path')}.jsonl`,
+        timestamp: 'not a time',
+      },
       { ...event, metadata: marker('refused-metadata') },
       { ...event, content: { text: marker('refused-content-object') } },
       [marker('refused-array')],

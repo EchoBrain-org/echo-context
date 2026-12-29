@@ -221,7 +221,7 @@ describe('processCandidate', () => {
       expect(await storage.count()).toBe(0);
     });
 
-    it('logs a warn line naming the rejection reason and source', async () => {
+    it('logs a warn line naming the rejection reason and the kind of source', async () => {
       const captured = captureStdout();
       try {
         await processCandidate(validEvent({ source: 'api:github', timestamp: 'n/a' }), storage);
@@ -230,7 +230,8 @@ describe('processCandidate', () => {
       }
       const out = captured.writes.join('');
       expect(out).toContain('invalid_timestamp');
-      expect(out).toContain('api:github');
+      expect(out).toContain('"kind":"api"');
+      expect(out).not.toContain('api:github');
     });
   });
 });
