@@ -79,7 +79,6 @@ export interface LaunchdScratch {
 export function useLaunchdScratch(): LaunchdScratch {
   const scratch = {} as LaunchdScratch;
 
-
   beforeEach(async () => {
     scratch.home = realpathSync(mkdtempSync(join(tmpdir(), 'echo-context-launchd-')));
     await fakeLaunchd.reset(scratch.home);
@@ -94,8 +93,8 @@ export function useLaunchdScratch(): LaunchdScratch {
         ECHO_CONTEXT_CAPTURE_CODEX: 'false',
         ECHO_CONTEXT_CAPTURE_CLAUDE: 'false',
       });
-    scratch.oldConfig = configFor('old-scratch.home');
-    scratch.newConfig = configFor('new-scratch.home');
+    scratch.oldConfig = configFor('old-home');
+    scratch.newConfig = configFor('new-home');
 
     // The old version's database, and the copy `migrate` makes for the new.
     const seed = join(scratch.home, 'seed.db');
@@ -124,7 +123,7 @@ export function useLaunchdScratch(): LaunchdScratch {
       label: OLD,
       healthTimeoutMs: DEADLINE_MS,
     });
-  }
+  };
 
   scratch.cutover = function cutover(deadlineMs = DEADLINE_MS): Promise<unknown> {
     return cutoverLaunchdAgent({
@@ -136,7 +135,7 @@ export function useLaunchdScratch(): LaunchdScratch {
       legacyDbPath: scratch.oldConfig.dbPath,
       healthTimeoutMs: deadlineMs,
     });
-  }
+  };
 
   scratch.recover = function recover(): ReturnType<typeof recoverLaunchdAuthority> {
     return recoverLaunchdAuthority({
@@ -145,7 +144,7 @@ export function useLaunchdScratch(): LaunchdScratch {
       config: scratch.newConfig,
       healthTimeoutMs: DEADLINE_MS,
     });
-  }
+  };
 
   /** Rewrite the receipt's database digests as beta.11 wrote them, under a
    * device number the disk no longer has. */
@@ -162,7 +161,7 @@ export function useLaunchdScratch(): LaunchdScratch {
         .digest('hex');
     }
     writeFileSync(path, `${JSON.stringify(receipt, null, 2)}\n`);
-  }
+  };
 
   scratch.plistOf = (label: string): string =>
     readFileSync(join(scratch.home, 'Library', 'LaunchAgents', `${label}.plist`), 'utf8');
@@ -176,7 +175,7 @@ export function useLaunchdScratch(): LaunchdScratch {
         return /\.db(-wal|-shm)?$/.test(entry.name) ? '' : readFileSync(path, 'utf8');
       })
       .join('\n');
-  }
+  };
 
   /** The old database as a daemon killed without closing leaves it, and a
    * fresh copy of it for the new version. */
@@ -184,7 +183,7 @@ export function useLaunchdScratch(): LaunchdScratch {
     leaveUnmergedLog(scratch.oldConfig.dbPath, 'only-in-wal');
     rmSync(scratch.newConfig.dataDir, { recursive: true, force: true });
     await copyDatabaseForContext(scratch.oldConfig.dbPath, scratch.newConfig.dbPath);
-  }
+  };
 
   return scratch;
 }
