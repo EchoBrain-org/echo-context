@@ -139,8 +139,8 @@
       "path": "tools/smoke-package.mjs"
     },
     {
-      "blob_oid": "6f708a52df1faf682526843d9b801a1c21047264",
-      "content_sha256": "4550a099abf172344b94d5807dc90e37c41e45aaa1a9a47693d9101aba6bdaa3",
+      "blob_oid": "1ca25316b68f20c91ec28a79b34c05ad14790861",
+      "content_sha256": "fb72a7c161640ede9a0cc89923eb81b69da00d36a27dc92fe772f7f49e6205f7",
       "mode": "100644",
       "path": "tools/smoke-portable-onboarding.mjs"
     },
