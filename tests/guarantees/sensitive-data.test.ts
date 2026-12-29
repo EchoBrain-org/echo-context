@@ -25,7 +25,8 @@ const ACCEPTABLE = {
   email: 'ada.lovelace@example.com',
   phone: '+1 415 555 0134',
 };
-const REMOTE_WITH_TOKEN = ['https://deploy-bot:', 'ghp', '_', 'A1b2'.repeat(9), '@github.com/acme/app.git'].join('');
+const REMOTE_TOKEN = ['ghp', '_', 'A1b2'.repeat(9)].join('');
+const REMOTE_WITH_TOKEN = `https://deploy-bot:${REMOTE_TOKEN}@github.com/acme/app.git`;
 
 describe('sensitive text in captured sessions', () => {
   let scratch: ScratchHome;
@@ -96,13 +97,13 @@ describe('sensitive text in captured sessions', () => {
     await retrieved(SENSITIVE.cardNumber);
     const recentCalls = await (await fetch(`${daemon.baseUrl}/mcp/recent-calls`)).text();
 
-    for (const value of [...Object.values(SENSITIVE), REMOTE_WITH_TOKEN]) {
+    for (const value of [...Object.values(SENSITIVE), REMOTE_TOKEN]) {
       expect(output.text()).not.toContain(value);
       expect(recentCalls).not.toContain(value);
     }
   });
 
-  // KNOWN GAPS, NOT GUARANTEES. The three tests below record what the daemon
+  // KNOWN GAPS, NOT GUARANTEES. The two tests below record what the daemon
   // does today, which does not meet the owner's rule. When capture starts
   // protecting such text they fail: replace each with the opposite assertion.
   it('CURRENT BEHAVIOUR: returns a credential or card number in a prompt or reply verbatim', async () => {
@@ -119,7 +120,69 @@ describe('sensitive text in captured sessions', () => {
     expect(rows.split(SENSITIVE.ssn).length - 1).toBe(2);
   });
 
-  it('CURRENT BEHAVIOUR: returns a token embedded in the git remote of a Codex session', async () => {
-    expect(await retrieved('codex follow-up')).toContain(REMOTE_WITH_TOKEN);
+  it('stores and returns the git remote of a Codex session without the token embedded in it', async () => {
+    expect(await retrieved('codex follow-up')).toContain('https://github.com/acme/app.git');
+    expect(storedRows()).not.toContain(REMOTE_TOKEN);
+  });
+});
+
+describe('a Codex checkpoint written before the git remote was scrubbed', () => {
+  let scratch: ScratchHome;
+  let daemon: ScratchRuntime | undefined;
+  let output: ReturnType<typeof captureOutput>;
+
+  beforeEach(() => {
+    scratch = createScratchHome();
+    output = captureOutput();
+  });
+
+  afterEach(async () => {
+    await daemon?.stop();
+    output.restore();
+    scratch.remove();
+  });
+
+  it('does not put the token on the turns stored after the upgrade', async () => {
+    const session = {
+      id: '019f5f43-20f0-7000-8000-0000000000d3',
+      repositoryUrl: REMOTE_WITH_TOKEN,
+    };
+    seedCodexSession(scratch.codexSessionsDir, {
+      ...session,
+      turns: [{ user: 'question before the upgrade' }],
+    });
+    daemon = await startScratchRuntime(scratch);
+    const checkpointed = (): boolean => {
+      const db = new Database(scratch.dbPath, { readonly: true });
+      try {
+        return db.prepare('SELECT state FROM capture_checkpoints').all().length > 0;
+      } finally {
+        db.close();
+      }
+    };
+    await waitFor(async () => checkpointed());
+    await daemon.stop();
+    daemon = undefined;
+
+    const db = new Database(scratch.dbPath);
+    const rewritten = db
+      .prepare('UPDATE capture_checkpoints SET state = replace(state, ?, ?)')
+      .run('https://github.com/acme/app.git', REMOTE_WITH_TOKEN);
+    db.close();
+    expect(rewritten.changes).toBe(1);
+
+    seedCodexSession(scratch.codexSessionsDir, {
+      ...session,
+      turns: [{ user: 'question before the upgrade', assistant: 'answer after the upgrade' }],
+    });
+    daemon = await startScratchRuntime(scratch);
+    const started = daemon;
+    await waitFor(async () => (await started.search('answer after the upgrade')).length > 0);
+
+    const rows = new Database(scratch.dbPath, { readonly: true });
+    const stored = JSON.stringify(rows.prepare('SELECT metadata FROM events').all());
+    rows.close();
+    expect(stored).toContain('https://github.com/acme/app.git');
+    expect(stored).not.toContain(REMOTE_TOKEN);
   });
 });

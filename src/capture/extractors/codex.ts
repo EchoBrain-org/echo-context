@@ -3,7 +3,7 @@ import { basename } from "node:path";
 import { isNonEmptyString } from "../../guards.js";
 import { createLogger } from "../../logging/index.js";
 import type { Storage } from "../../storage/interface.js";
-import { probeGitState } from "../git-state.js";
+import { probeGitState, scrubOriginUrlCredentials } from "../git-state.js";
 import { createExtractorFilesystemPolicy } from "../pipeline.js";
 import {
   projectKeyForCanonicalRoot,
@@ -439,7 +439,10 @@ function parseLine(line: string): ParsedLine | null {
         const br = g["branch"];
         if (isNonEmptyString(br)) gm.branch = br;
         const url = g["repository_url"];
-        if (isNonEmptyString(url)) gm.origin_url = url;
+        const originUrl = isNonEmptyString(url)
+          ? scrubOriginUrlCredentials(url)
+          : undefined;
+        if (originUrl !== undefined) gm.origin_url = originUrl;
         if (Object.keys(gm).length > 0) out.git = gm;
       }
     }
@@ -1845,8 +1848,12 @@ function readGitMetaFromMd(
   const out: CodexGitMeta = {};
   if (typeof r["sha"] === "string") out.sha = r["sha"] as string;
   if (typeof r["branch"] === "string") out.branch = r["branch"] as string;
-  if (typeof r["origin_url"] === "string")
-    out.origin_url = r["origin_url"] as string;
+  // A checkpoint or row written before the header value was scrubbed.
+  const originUrl =
+    typeof r["origin_url"] === "string"
+      ? scrubOriginUrlCredentials(r["origin_url"])
+      : undefined;
+  if (originUrl !== undefined) out.origin_url = originUrl;
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
