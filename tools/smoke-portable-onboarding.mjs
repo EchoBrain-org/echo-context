@@ -634,7 +634,6 @@ export async function runPortableOnboarding() {
       arguments: {
         since: '2026-08-03T19:59:00.000Z',
         until: '2026-08-03T20:01:00.000Z',
-        view: 'compact',
       },
     });
     const clustered = JSON.stringify(clusters);
