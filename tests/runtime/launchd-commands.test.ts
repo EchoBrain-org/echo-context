@@ -1,6 +1,6 @@
 import { writeFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { NEW, OLD, useScratchHome } from '../fixtures/launchd-scratch-home.js';
+import { eventually, NEW, OLD, useScratchHome } from '../fixtures/launchd-scratch-home.js';
 import {
   authorityReceiptPath,
   readAuthorityReceipt,
@@ -8,14 +8,6 @@ import {
 import { fakeLaunchd } from '../fixtures/fake-launchd.js';
 
 const DEADLINE_MS = 2_500;
-
-async function eventually(condition: () => boolean, timeoutMs = 15_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!condition()) {
-    if (Date.now() > deadline) throw new Error('condition was not met in time');
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-}
 
 describe('install, cutover, rollback and recover against a scratch home', () => {
   const scratch = useScratchHome(DEADLINE_MS);

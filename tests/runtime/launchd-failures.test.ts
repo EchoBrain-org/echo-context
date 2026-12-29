@@ -1,36 +1,18 @@
+import { eventually, NEW, OLD, useScratchHome } from '../fixtures/launchd-scratch-home.js';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   authorityReceiptPath,
   readAuthorityReceipt,
 } from '../../src/runtime/authority-receipt.js';
-import { installLaunchdAgent } from '../../src/runtime/launchd.js';
 import { databaseFiles } from '../fixtures/database-files.js';
 import { fakeLaunchd } from '../fixtures/fake-launchd.js';
-import {
-  ARTIFACT,
-  DEADLINE_MS,
-  eventually,
-  NEW,
-  OLD,
-  useLaunchdScratch,
-} from '../fixtures/launchd-scratch.js';
 import { SHELL_SECRETS } from '../fixtures/secret-shell.js';
-
-vi.mock('node:child_process', async (original) =>
-  (await import('../fixtures/launchd-mocks.js')).childProcess(original),
-);
-vi.mock('node:os', async (original) =>
-  (await import('../fixtures/launchd-mocks.js')).os(original),
-);
-vi.mock('../../src/runtime/promotion-receipt.js', async () =>
-  (await import('../fixtures/launchd-mocks.js')).promotionReceipt(),
-);
 
 // AGENTS.md: "preserve the old database and LaunchAgent, and fail back
 // automatically before claiming health."
 describe('a service that fails, and what the commands leave behind', () => {
-  const scratch = useLaunchdScratch();
+  const scratch = useScratchHome(2_500);
   afterEach(() => vi.unstubAllEnvs());
 
   it('starts an installed agent again at login and after a crash', async () => {
@@ -49,7 +31,7 @@ describe('a service that fails, and what the commands leave behind', () => {
     fakeLaunchd.behaviour.set(OLD, { releasesPortAfterMs: 1_000 });
 
     // Long enough for the old service to be seen stopped on a loaded machine.
-    await scratch.cutover(20_000);
+    await scratch.cutover({ deadlineMs: 20_000 });
 
     expect(fakeLaunchd.running()).toEqual([NEW]);
     expect(fakeLaunchd.isHealthy(NEW)).toBe(true);
@@ -131,16 +113,7 @@ describe('a service that fails, and what the commands leave behind', () => {
     const plistBefore = scratch.plistOf(OLD);
     fakeLaunchd.behaviour.set(OLD, { neverHealthyOnStart: 2 });
 
-    await expect(
-      installLaunchdAgent({
-        ...ARTIFACT,
-        cliPath: scratch.cliPath,
-        config: scratch.oldConfig,
-        label: OLD,
-        replace: true,
-        healthTimeoutMs: DEADLINE_MS,
-      }),
-    ).rejects.toThrow(/did not become exact-artifact healthy/);
+    await expect(scratch.reinstallOld()).rejects.toThrow(/did not become exact-artifact healthy/);
 
     expect(scratch.plistOf(OLD)).toBe(plistBefore);
     expect(fakeLaunchd.loaded()).toEqual([OLD]);

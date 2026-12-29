@@ -61,7 +61,7 @@ describe('wherever a cutover or an install stops', () => {
     );
     fakeLaunchd.disabled.add(NEW);
     fakeLaunchd.behaviour.set(NEW, { neverHealthy: true });
-    const points = await killPointsOf(() => scratch.cutover(true));
+    const points = await killPointsOf(() => scratch.cutover({ replace: true }));
     expect(points.at(-1)).toMatchObject({
       after: 'refused',
       enabled: [OLD],

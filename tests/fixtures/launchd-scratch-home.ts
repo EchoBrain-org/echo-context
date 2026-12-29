@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import {
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -25,6 +26,7 @@ import {
   rollbackLaunchdCutover,
 } from '../../src/runtime/launchd.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
+import { leaveUnmergedLog } from './database-files.js';
 import { fakeLaunchd } from './fake-launchd.js';
 
 vi.mock('node:child_process', async (importOriginal) => {
@@ -101,16 +103,42 @@ function freePort(): Promise<number> {
   });
 }
 
+export async function eventually(condition: () => boolean, timeoutMs = 15_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error('condition was not met in time');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+function textUnder(dir: string): string {
+  return readdirSync(dir, { withFileTypes: true })
+    .map((entry) => {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) return textUnder(path);
+      return /\.db(-wal|-shm)?$/.test(entry.name) ? '' : readFileSync(path, 'utf8');
+    })
+    .join('\n');
+}
+
 export interface ScratchHome {
   readonly home: string;
   readonly oldConfig: ContextRuntimeConfig;
   readonly newConfig: ContextRuntimeConfig;
   installOld: () => Promise<unknown>;
+  /** Install the old agent again over itself, with `--replace`. */
+  reinstallOld: () => Promise<unknown>;
   installNew: () => Promise<unknown>;
-  cutover: (replace?: boolean) => Promise<unknown>;
+  cutover: (options?: { replace?: boolean; deadlineMs?: number }) => Promise<unknown>;
   rollback: () => ReturnType<typeof rollbackLaunchdCutover>;
   recover: () => ReturnType<typeof recoverLaunchdAuthority>;
   backdateReceiptDigests: () => void;
+  plistOf: (label: string) => string;
+  /** Every file the commands wrote, except the databases. */
+  writtenText: () => string;
+  /** Leave the old database as a daemon killed without closing does, with a
+   * fresh copy of it for the new version. */
+  crashOldDatabase: () => Promise<void>;
 }
 
 /**
@@ -182,8 +210,9 @@ export function useScratchHome(deadlineMs: number): ScratchHome {
       return newConfig;
     },
     installOld: () => install(OLD, oldConfig, false),
+    reinstallOld: () => install(OLD, oldConfig, true),
     installNew: () => install(NEW, newConfig, true),
-    cutover: (replace = false) =>
+    cutover: (options = {}) =>
       cutoverLaunchdAgent({
         ...ARTIFACT,
         cliPath,
@@ -191,8 +220,8 @@ export function useScratchHome(deadlineMs: number): ScratchHome {
         label: NEW,
         legacyLabel: OLD,
         legacyDbPath: oldConfig.dbPath,
-        healthTimeoutMs: deadlineMs,
-        replace,
+        healthTimeoutMs: options.deadlineMs ?? deadlineMs,
+        replace: options.replace ?? false,
       }),
     rollback: () =>
       rollbackLaunchdCutover({
@@ -225,6 +254,14 @@ export function useScratchHome(deadlineMs: number): ScratchHome {
           .digest('hex');
       }
       writeFileSync(path, `${JSON.stringify(receipt, null, 2)}\n`);
+    },
+    plistOf: (label) =>
+      readFileSync(join(home, 'Library', 'LaunchAgents', `${label}.plist`), 'utf8'),
+    writtenText: () => textUnder(home),
+    crashOldDatabase: async () => {
+      leaveUnmergedLog(oldConfig.dbPath, 'only-in-wal');
+      rmSync(newConfig.dataDir, { recursive: true, force: true });
+      await copyDatabaseForContext(oldConfig.dbPath, newConfig.dbPath);
     },
   };
 }
