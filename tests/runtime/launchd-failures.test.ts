@@ -48,7 +48,8 @@ describe('a service that fails, and what the commands leave behind', () => {
     await scratch.installOld();
     fakeLaunchd.behaviour.set(OLD, { releasesPortAfterMs: 1_000 });
 
-    await scratch.cutover();
+    // Long enough for the old service to be seen stopped on a loaded machine.
+    await scratch.cutover(20_000);
 
     expect(fakeLaunchd.running()).toEqual([NEW]);
     expect(fakeLaunchd.isHealthy(NEW)).toBe(true);

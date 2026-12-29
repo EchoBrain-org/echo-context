@@ -63,7 +63,8 @@ export interface LaunchdScratch {
   oldConfig: ContextRuntimeConfig;
   newConfig: ContextRuntimeConfig;
   installOld: () => Promise<unknown>;
-  cutover: () => Promise<unknown>;
+  /** Every wait of the cutover is bounded by `deadlineMs`. */
+  cutover: (deadlineMs?: number) => Promise<unknown>;
   recover: () => ReturnType<typeof recoverLaunchdAuthority>;
   backdateReceiptDigests: () => void;
   plistOf: (label: string) => string;
@@ -125,7 +126,7 @@ export function useLaunchdScratch(): LaunchdScratch {
     });
   }
 
-  scratch.cutover = function cutover(): Promise<unknown> {
+  scratch.cutover = function cutover(deadlineMs = DEADLINE_MS): Promise<unknown> {
     return cutoverLaunchdAgent({
       ...ARTIFACT,
       cliPath: scratch.cliPath,
@@ -133,7 +134,7 @@ export function useLaunchdScratch(): LaunchdScratch {
       label: NEW,
       legacyLabel: OLD,
       legacyDbPath: scratch.oldConfig.dbPath,
-      healthTimeoutMs: DEADLINE_MS,
+      healthTimeoutMs: deadlineMs,
     });
   }
 
