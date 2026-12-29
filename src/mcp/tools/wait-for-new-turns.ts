@@ -244,14 +244,15 @@ async function pollOnce(
       : {}),
   });
   const filterCommonAsc: QueryFilter = { ...filterCommon, order: 'asc' };
-  const queries: Promise<WaitRow[]>[] = [];
-  for (const exact of resolved.exact) {
-    queries.push(queryPollSource(storage, { ...filterCommonAsc, source: exact }, signal));
+  // One source at a time: each poll holds full rows until they are reduced to wake rows.
+  const filters: QueryFilter[] = [
+    ...resolved.exact.map((source) => ({ ...filterCommonAsc, source })),
+    ...resolved.prefixes.map((source_prefix) => ({ ...filterCommonAsc, source_prefix })),
+  ];
+  const results: WaitRow[][] = [];
+  for (const filter of filters) {
+    results.push(await queryPollSource(storage, filter, signal));
   }
-  for (const prefix of resolved.prefixes) {
-    queries.push(queryPollSource(storage, { ...filterCommonAsc, source_prefix: prefix }, signal));
-  }
-  const results = await Promise.all(queries);
 
   const merged = new Map<string, WaitRow>();
   for (const rows of results) {
