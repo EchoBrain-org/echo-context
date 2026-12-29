@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CAPTURED_SOURCES } from "../../../src/capture/sources.js";
 import { startClaudeCodeExtractor } from "../../../src/capture/extractors/claude-code.js";
@@ -502,6 +503,28 @@ describe.each([claudeCode, codex])(
         (await storage.query({ order: "asc" })).map((event) => event.id),
       ).toEqual(before.map((event) => event.id));
       expect(await handedToWaiter(since)).toEqual([]);
+    });
+
+    it("still reads a replaced file when one of its stored events is too large to read back", async () => {
+      await firstRead();
+      const raw = new Database(join(dir, "context.db"));
+      raw
+        .prepare("UPDATE events SET content = ? WHERE content = ?")
+        .run("x".repeat(5 * 1024 * 1024), text(THREE[1]!));
+      raw.close();
+      const fourth = { question: "Q4", answer: "A4" };
+
+      const copy = `${path}.copy`;
+      copyFileSync(path, copy);
+      renameSync(copy, path);
+      appendJsonl(path, provider.exchange(4, fourth));
+      await pass();
+
+      expect(
+        (await storage.query({ since: at(4, 0), order: "asc" })).map(
+          (event) => event.content,
+        ),
+      ).toEqual([text(fourth)]);
     });
 
     it("stores nothing when the file is replaced by an identical copy, one oversized record included", async () => {

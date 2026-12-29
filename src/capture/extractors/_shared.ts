@@ -141,7 +141,9 @@ function turnKey(
         metadata["thinking"] ?? null,
       ]),
     )
-    .digest("base64");
+    .digest()
+    .subarray(0, 12)
+    .toString("base64");
 }
 
 function turnId(
@@ -163,25 +165,29 @@ function storableTime(timestamp: string): string | undefined {
 const STORED_TURN_PAGE_ROWS = Math.floor(
   STORAGE_QUERY_STORED_BYTES / STORAGE_PAYLOAD_PAGE_BYTES,
 );
-/** Keys kept for one file. Turns beyond it are stored again, never dropped. */
+/** Keys kept in memory, over all files. A file's keys beyond it are not
+ *  kept, so its turns beyond it are stored again, never dropped. */
 const MAX_STORED_TURN_KEYS = 200_000;
-const MAX_STORED_TURN_FILES = 4;
 
 const storedTurnKeys = new WeakMap<Storage, Map<string, Set<string>>>();
 
 /** The keys of every turn stored for one session file, read once in bounded
- *  pages and then kept while the file is among the last few re-read. */
+ *  pages and kept until the files read since need the room. */
 async function storedTurnKeysOf(
   storage: Storage,
   source: string,
 ): Promise<Set<string>> {
   let files = storedTurnKeys.get(storage);
   if (files === undefined) {
-    files = new BoundedLruMap(MAX_STORED_TURN_FILES);
+    files = new Map();
     storedTurnKeys.set(storage, files);
   }
   const known = files.get(source);
-  if (known !== undefined) return known;
+  if (known !== undefined) {
+    files.delete(source);
+    files.set(source, known);
+    return known;
+  }
   const keys = new Set<string>();
   let after: { timestamp: string; id: string } | undefined;
   try {
@@ -209,6 +215,13 @@ async function storedTurnKeysOf(
     keys.clear();
   }
   files.set(source, keys);
+  let kept = 0;
+  for (const set of files.values()) kept += set.size;
+  for (const [oldest, set] of files) {
+    if (kept <= MAX_STORED_TURN_KEYS || oldest === source) break;
+    files.delete(oldest);
+    kept -= set.size;
+  }
   return keys;
 }
 
