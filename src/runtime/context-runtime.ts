@@ -130,9 +130,15 @@ export async function startContextRuntime(
   }
 
   try {
+    // Own the database before opening storage, which migrates it: a daemon
+    // refused here has not touched a database another daemon is serving.
+    databaseAuthority = acquireDatabaseAuthority(config.dbPath) ?? undefined;
     storage = new SqliteStorage(config.dbPath);
     const startupStorage = storage;
-    databaseAuthority = acquireDatabaseAuthority(config.dbPath);
+    databaseAuthority ??= acquireDatabaseAuthority(config.dbPath) ?? undefined;
+    if (databaseAuthority === undefined) {
+      throw new Error('context database has no writer row after migration');
+    }
     health.setComponent('storage', 'healthy');
     mcp = await startMcpServer(startupStorage, {
       host: config.host,

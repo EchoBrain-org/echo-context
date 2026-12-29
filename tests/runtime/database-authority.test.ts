@@ -68,13 +68,54 @@ describe('database writer authority', () => {
 
     const first = acquireDatabaseAuthority(dbPath);
     expect(() => acquireDatabaseAuthority(alias)).toThrow(/live writer/);
-    first.release();
+    first?.release();
 
     const replacement = acquireDatabaseAuthority(alias);
-    replacement.release();
+    expect(replacement).not.toBeNull();
+    replacement?.release();
   });
 
-  it.fails('refuses a second daemon without touching the database its owner has not migrated', async () => {
+  it('owns nothing, and changes nothing, where no writer row exists yet', () => {
+    const root = mkdtempSync(join(tmpdir(), 'echo-context-db-authority-'));
+    roots.push(root);
+    const dbPath = join(root, 'context.db');
+    expect(acquireDatabaseAuthority(dbPath)).toBeNull();
+    expect(existsSync(dbPath)).toBe(false);
+
+    const db = new Database(dbPath);
+    db.exec('CREATE TABLE events (id TEXT PRIMARY KEY)');
+    db.close();
+    const before = readFileSync(dbPath);
+    expect(acquireDatabaseAuthority(dbPath)).toBeNull();
+    expect(readFileSync(dbPath).equals(before)).toBe(true);
+  });
+
+  it('migrates an unowned database once it owns it', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'echo-context-db-authority-'));
+    roots.push(root);
+    const dbPath = join(root, 'context.db');
+    const schemaVersion = createDatabaseOneMigrationBehind(dbPath);
+    const config = resolveContextRuntimeConfig({
+      ECHO_CONTEXT_HOME: join(root, 'home'),
+      ECHO_CONTEXT_DB_PATH: dbPath,
+      ECHO_CONTEXT_CAPTURE_CODEX: 'false',
+      ECHO_CONTEXT_CAPTURE_CLAUDE: 'false',
+    });
+
+    const runtime = await startContextRuntime({ ...config, port: 0 });
+    try {
+      const db = new Database(dbPath, { readonly: true });
+      expect(db.pragma('user_version', { simple: true })).toBe(schemaVersion + 1);
+      expect(
+        db.prepare('SELECT owner_pid FROM context_authority').get(),
+      ).toEqual({ owner_pid: process.pid });
+      db.close();
+    } finally {
+      await runtime.stop();
+    }
+  });
+
+  it('refuses a second daemon without touching the database its owner has not migrated', async () => {
     const root = mkdtempSync(join(tmpdir(), 'echo-context-db-authority-'));
     roots.push(root);
     const dbPath = join(root, 'context.db');

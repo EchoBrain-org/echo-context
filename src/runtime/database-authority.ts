@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import Database from 'better-sqlite3';
 
 export interface DatabaseAuthorityLock {
@@ -31,9 +31,26 @@ function isProcessAlive(pid: number): boolean {
  * Acquire the database's logical writer row in an IMMEDIATE transaction.
  * Unlike a home-scoped PID file, this cannot be bypassed by using a second
  * label, home, symlink, or spelling for the same SQLite database.
+ *
+ * Returns null, having changed nothing, when no database exists yet or it
+ * predates the writer row: nothing can own it, so the caller creates or
+ * migrates it and asks again.
  */
-export function acquireDatabaseAuthority(dbPath: string): DatabaseAuthorityLock {
+export function acquireDatabaseAuthority(
+  dbPath: string,
+): DatabaseAuthorityLock | null {
+  if (!existsSync(dbPath)) return null;
   const db = new Database(dbPath, { fileMustExist: true });
+  const hasWriterRow =
+    db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'context_authority'",
+      )
+      .get() !== undefined;
+  if (!hasWriterRow) {
+    db.close();
+    return null;
+  }
   const token = randomUUID();
   const identity = processIdentity(process.pid) ?? `pid:${process.pid}`;
   const dbStat = statSync(dbPath);
