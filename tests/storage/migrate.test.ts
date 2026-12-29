@@ -168,7 +168,7 @@ describe('migrate against a database another process is migrating', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it.fails('applies nothing twice when the other process finishes first', () => {
+  it('applies nothing twice when the other process finishes first', () => {
     const path = join(dir, 'context.db');
     const first = new Database(path);
     const second = new Database(path);

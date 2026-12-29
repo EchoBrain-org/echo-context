@@ -58,8 +58,7 @@ export function migrate(db: Database.Database, migrationsDir: string): number {
       `database schema version ${compatibility.current_version} is newer than supported version ${compatibility.latest_supported_version}`,
     );
   }
-  const currentRow = compatibility.current_version;
-  let applied = currentRow;
+  let applied = compatibility.current_version;
 
   // Migration 0005 uses the exact same path normalization as runtime writes.
   // Registration is connection-local and deterministic; no event payload is
@@ -72,12 +71,22 @@ export function migrate(db: Database.Database, migrationsDir: string): number {
 
   for (const m of migrations) {
     if (m.version <= applied) continue;
-    const tx = db.transaction(() => {
+    // Another process may be migrating the same file. Taking the write lock
+    // first makes this one wait for it, and the version read under the lock
+    // is the one the other process left.
+    const apply = db.transaction(() => {
+      const current = db.pragma('user_version', { simple: true }) as number;
+      if (current >= m.version) return current;
       db.exec(m.sql);
       db.pragma(`user_version = ${m.version}`);
+      return m.version;
     });
-    tx();
-    applied = m.version;
+    applied = apply.immediate();
+  }
+  if (applied > compatibility.latest_supported_version) {
+    throw new Error(
+      `database schema version ${applied} is newer than supported version ${compatibility.latest_supported_version}`,
+    );
   }
   return applied;
 }
