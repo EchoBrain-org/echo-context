@@ -24,6 +24,15 @@ export interface DaemonBehaviour {
    * a daemon that has history to catch up on when it is started again. */
   restartHealthyAfterMs?: number;
   neverHealthy?: boolean;
+  /** The process exits before it binds its port, as a daemon that refuses
+   * its database does. */
+  exitsAtStart?: boolean;
+}
+
+/** What launchd holds at one moment: enough to put it back after a kill. */
+export interface LaunchdState {
+  disabled: string[];
+  jobs: Array<{ label: string; running: boolean }>;
 }
 
 const ok = (stdout = ''): SpawnResult => ({ status: 0, stdout, stderr: '' });
@@ -57,6 +66,8 @@ class FakeLaunchd {
   private readonly jobs = new Map<string, Job>();
   private readonly starts = new Map<string, number>();
   private nextPid = 40_000;
+  /** Called after every launchctl call that changed state. */
+  onChange: ((call: string) => void) | null = null;
 
   async reset(home: string): Promise<void> {
     await this.powerOff();
@@ -64,6 +75,29 @@ class FakeLaunchd {
     this.disabled.clear();
     this.behaviour.clear();
     this.starts.clear();
+    this.onChange = null;
+  }
+
+  capture(): LaunchdState {
+    return {
+      disabled: [...this.disabled].sort(),
+      jobs: [...this.jobs]
+        .map(([label, job]) => ({ label, running: job.pid !== null }))
+        .sort((a, b) => a.label.localeCompare(b.label)),
+    };
+  }
+
+  /** Put launchd back as it was captured; the plists must be back already. */
+  async restore(state: LaunchdState): Promise<void> {
+    await this.powerOff();
+    this.disabled.clear();
+    for (const label of state.disabled) this.disabled.add(label);
+    for (const { label, running } of state.jobs) {
+      const job = this.load(join(this.home, 'Library', 'LaunchAgents', `${label}.plist`));
+      this.jobs.set(label, job);
+      if (running) this.startProcess(label, job);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
 
   loaded(): string[] {
@@ -88,7 +122,7 @@ class FakeLaunchd {
   }
 
   private startProcess(label: string, job: Job): void {
-    if (job.pid !== null) return;
+    if (job.pid !== null || this.behaviour.get(label)?.exitsAtStart === true) return;
     job.pid = this.nextPid;
     this.nextPid += 1;
     job.startedAt = Date.now();
@@ -143,7 +177,14 @@ class FakeLaunchd {
     if (this.disabled.has(label) || this.jobs.has(label)) {
       return failed(5, 'Bootstrap failed: 5: Input/output error');
     }
-    const job: Job = {
+    const job = this.load(plistPath);
+    this.jobs.set(label, job);
+    this.startProcess(label, job);
+    return ok();
+  }
+
+  private load(plistPath: string): Job {
+    return {
       pid: null,
       startedAt: 0,
       healthyAfterMs: 0,
@@ -151,12 +192,18 @@ class FakeLaunchd {
       server: null,
       listening: false,
     };
-    this.jobs.set(label, job);
-    this.startProcess(label, job);
-    return ok();
   }
 
   private launchctl(args: readonly string[]): SpawnResult {
+    const result = this.apply(args);
+    const changes = ['bootstrap', 'kickstart', 'bootout', 'enable', 'disable'];
+    if (result.status === 0 && changes.includes(args[0] ?? '')) {
+      this.onChange?.(`launchctl ${args[0]} ${basename(args.at(-1) ?? '', '.plist')}`);
+    }
+    return result;
+  }
+
+  private apply(args: readonly string[]): SpawnResult {
     const [verb, target, plistPath] = args;
     const label = target?.split('/').at(-1) ?? '';
     const job = this.jobs.get(label);
@@ -178,6 +225,15 @@ class FakeLaunchd {
           job.pid === null
             ? '\tstate = not running\n'
             : `\tstate = running\n\tpid = ${job.pid}\n`,
+        );
+      case 'print-disabled':
+        return ok(
+          `\tdisabled services = {\n${[...new Set([...this.disabled, ...this.jobs.keys()])]
+            .map(
+              (name) =>
+                `\t\t"${name}" => ${this.disabled.has(name) ? 'disabled' : 'enabled'}\n`,
+            )
+            .join('')}\t}\n`,
         );
       case 'enable':
         this.disabled.delete(label);

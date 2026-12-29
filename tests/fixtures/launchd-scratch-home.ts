@@ -1,0 +1,230 @@
+import { createHash } from 'node:crypto';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, vi } from 'vitest';
+import { copyDatabaseForContext } from '../../src/migration/copy-database.js';
+import { authorityReceiptPath } from '../../src/runtime/authority-receipt.js';
+import {
+  resolveContextRuntimeConfig,
+  type ContextRuntimeConfig,
+} from '../../src/runtime/config.js';
+import {
+  cutoverLaunchdAgent,
+  installLaunchdAgent,
+  recoverLaunchdAuthority,
+  rollbackLaunchdCutover,
+} from '../../src/runtime/launchd.js';
+import { SqliteStorage } from '../../src/storage/sqlite.js';
+import { fakeLaunchd } from './fake-launchd.js';
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const { fakeLaunchd: launchd } = await import('./fake-launchd.js');
+  return {
+    ...(await importOriginal<typeof import('node:child_process')>()),
+    spawnSync: launchd.spawnSync,
+  };
+});
+
+vi.mock('node:os', async (importOriginal) => {
+  const os = await importOriginal<typeof import('node:os')>();
+  const { fakeLaunchd: launchd } = await import('./fake-launchd.js');
+  return { ...os, homedir: () => launchd.home };
+});
+
+// The package and its promotion receipt are verified by their own tests; here
+// every artifact the commands are given is the reviewed one.
+vi.mock('../../src/runtime/promotion-receipt.js', async () => {
+  const { fakeLaunchd: launchd } = await import('./fake-launchd.js');
+  const { join: joinPath } = await import('node:path');
+  const { realpathSync: realpath } = await import('node:fs');
+  const { ECHO_CONTEXT_VERSION } = await import('../../src/version.js');
+  return {
+    verifyPromotionReceipt: (input: {
+      expectedArtifactDigest: string;
+      expectedPromotionReceiptDigest: string;
+    }) => ({
+      receipt: {
+        version: ECHO_CONTEXT_VERSION,
+        artifactDigest: input.expectedArtifactDigest,
+        nodeExecutable: realpath(process.execPath),
+        sourceCommit: 'c'.repeat(40),
+        packageRoot: launchd.home,
+      },
+      receiptPath: joinPath(launchd.home, 'promotion-receipt.json'),
+      receiptDigest: input.expectedPromotionReceiptDigest,
+      installedTree: { digest: 'd'.repeat(64) },
+    }),
+  };
+});
+
+// Every plist and receipt write is a point a kill can fall after.
+vi.mock('../../src/echo-home/adapters/atomic-write.js', async (importOriginal) => {
+  const original =
+    await importOriginal<typeof import('../../src/echo-home/adapters/atomic-write.js')>();
+  const { fakeLaunchd: launchd } = await import('./fake-launchd.js');
+  const { basename: fileName } = await import('node:path');
+  return {
+    ...original,
+    atomicWrite: (input: Parameters<typeof original.atomicWrite>[0]) => {
+      original.atomicWrite(input);
+      launchd.onChange?.(`write ${fileName(input.filePath)}`);
+    },
+  };
+});
+
+export const OLD = 'test.echo.context.old';
+export const NEW = 'test.echo.context.new';
+const ARTIFACT = {
+  expectedArtifactDigest: 'a'.repeat(64),
+  expectedPromotionReceiptDigest: 'b'.repeat(64),
+};
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      const port = typeof address === 'object' && address !== null ? address.port : 0;
+      probe.close(() => resolve(port));
+    });
+  });
+}
+
+export interface ScratchHome {
+  readonly home: string;
+  readonly oldConfig: ContextRuntimeConfig;
+  readonly newConfig: ContextRuntimeConfig;
+  installOld: () => Promise<unknown>;
+  installNew: () => Promise<unknown>;
+  cutover: (replace?: boolean) => Promise<unknown>;
+  rollback: () => ReturnType<typeof rollbackLaunchdCutover>;
+  recover: () => ReturnType<typeof recoverLaunchdAuthority>;
+  backdateReceiptDigests: () => void;
+}
+
+/**
+ * A scratch home under the fake launchd for each test: the old version's
+ * database, the copy `migrate` makes for the new one, and the launchd commands
+ * bound to them. Import this module before anything from `src`: its mocks
+ * put the fake under the commands. Every wait in the commands is bounded by
+ * `deadlineMs`, so a refusal is quick.
+ */
+export function useScratchHome(deadlineMs: number): ScratchHome {
+  let home: string;
+  let cliPath: string;
+  let oldConfig: ContextRuntimeConfig;
+  let newConfig: ContextRuntimeConfig;
+
+  beforeEach(async () => {
+    home = realpathSync(mkdtempSync(join(tmpdir(), 'echo-context-launchd-')));
+    await fakeLaunchd.reset(home);
+    cliPath = join(home, 'cli.js');
+    writeFileSync(cliPath, '');
+    writeFileSync(join(home, 'promotion-receipt.json'), '{}');
+    const port = await freePort();
+    const configFor = (name: string): ContextRuntimeConfig =>
+      resolveContextRuntimeConfig({
+        ECHO_CONTEXT_HOME: join(home, name),
+        ECHO_CONTEXT_PORT: String(port),
+        ECHO_CONTEXT_CAPTURE_CODEX: 'false',
+        ECHO_CONTEXT_CAPTURE_CLAUDE: 'false',
+      });
+    oldConfig = configFor('old-home');
+    newConfig = configFor('new-home');
+
+    const seed = join(home, 'seed.db');
+    const store = new SqliteStorage(seed);
+    await store.append({
+      source: 'fs:/tmp/session.jsonl',
+      timestamp: '2026-07-20T12:00:00.000Z',
+      content: 'USER: hi\n\nASSISTANT: hello',
+    });
+    store.close();
+    mkdirSync(oldConfig.dataDir, { recursive: true });
+    await copyDatabaseForContext(seed, oldConfig.dbPath);
+    await copyDatabaseForContext(oldConfig.dbPath, newConfig.dbPath);
+  });
+
+  afterEach(async () => {
+    await fakeLaunchd.powerOff();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const install = (label: string, config: ContextRuntimeConfig, replace: boolean) =>
+    installLaunchdAgent({
+      ...ARTIFACT,
+      cliPath,
+      config,
+      label,
+      replace,
+      healthTimeoutMs: deadlineMs,
+    });
+
+  return {
+    get home() {
+      return home;
+    },
+    get oldConfig() {
+      return oldConfig;
+    },
+    get newConfig() {
+      return newConfig;
+    },
+    installOld: () => install(OLD, oldConfig, false),
+    installNew: () => install(NEW, newConfig, true),
+    cutover: (replace = false) =>
+      cutoverLaunchdAgent({
+        ...ARTIFACT,
+        cliPath,
+        config: newConfig,
+        label: NEW,
+        legacyLabel: OLD,
+        legacyDbPath: oldConfig.dbPath,
+        healthTimeoutMs: deadlineMs,
+        replace,
+      }),
+    rollback: () =>
+      rollbackLaunchdCutover({
+        ...ARTIFACT,
+        cliPath,
+        config: newConfig,
+        nextLabel: NEW,
+        legacyLabel: OLD,
+        healthTimeoutMs: deadlineMs,
+      }),
+    recover: () =>
+      recoverLaunchdAuthority({
+        ...ARTIFACT,
+        cliPath,
+        config: newConfig,
+        healthTimeoutMs: deadlineMs,
+      }),
+    /** Rewrite the receipt's database digests as beta.11 wrote them, under a
+     * device number the disk no longer has. */
+    backdateReceiptDigests: () => {
+      const path = authorityReceiptPath(newConfig.home);
+      const receipt = JSON.parse(readFileSync(path, 'utf8')) as {
+        legacyDb: { path: string; identityDigest: string };
+        nextDbBefore: { path: string; identityDigest: string };
+      };
+      for (const database of [receipt.legacyDb, receipt.nextDbBefore]) {
+        const stat = statSync(database.path);
+        database.identityDigest = createHash('sha256')
+          .update(`${realpathSync(database.path)}\0${stat.dev + 4}\0${stat.ino}`)
+          .digest('hex');
+      }
+      writeFileSync(path, `${JSON.stringify(receipt, null, 2)}\n`);
+    },
+  };
+}
