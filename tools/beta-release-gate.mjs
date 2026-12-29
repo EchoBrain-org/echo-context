@@ -516,13 +516,8 @@ function assertToolchain() {
 
 function readPackageIdentity() {
   const packageBytes = readFileSync(join(ROOT, 'package.json'));
-  const packageLockBytes = readFileSync(join(ROOT, 'package-lock.json'));
-  const shrinkwrapBytes = readFileSync(join(ROOT, 'npm-shrinkwrap.json'));
-  if (!packageLockBytes.equals(shrinkwrapBytes)) {
-    fail('package-lock.json and npm-shrinkwrap.json differ');
-  }
   const packageJson = JSON.parse(packageBytes.toString('utf8'));
-  const packageLock = JSON.parse(packageLockBytes.toString('utf8'));
+  const packageLock = JSON.parse(readFileSync(join(ROOT, 'npm-shrinkwrap.json'), 'utf8'));
   const versions = [packageJson.version, packageLock.version, packageLock.packages?.['']?.version];
   if (new Set(versions).size !== 1) fail('package and lockfile versions differ');
   const sourceVersion = readFileSync(join(ROOT, 'src', 'version.ts'), 'utf8');

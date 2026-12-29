@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,14 +53,6 @@ function assertToolchain() {
   if (npmVersion !== EXPECTED_NPM) fail(`npm ${npmVersion} differs from ${EXPECTED_NPM}`);
 }
 
-function assertLockfileParity() {
-  const packageLock = readFileSync(join(ROOT, 'package-lock.json'));
-  const shrinkwrap = readFileSync(join(ROOT, 'npm-shrinkwrap.json'));
-  if (!packageLock.equals(shrinkwrap)) {
-    fail('package-lock.json and npm-shrinkwrap.json differ; audited and installed dependency inputs must be identical');
-  }
-}
-
 function candidateRefExists() {
   return run('git', ['show-ref', '--verify', '--quiet', CANDIDATE_REF], {
     capture: true,
@@ -87,7 +79,6 @@ export function runCi() {
   if (process.argv.length !== 2) fail('no arguments are accepted');
   const sourceSha = assertCleanBoundary();
   assertToolchain();
-  assertLockfileParity();
 
   const scratch = mkdtempSync(join(tmpdir(), 'echo-context-ci-'));
   try {

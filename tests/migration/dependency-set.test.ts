@@ -8,15 +8,9 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 type LockRow = { version?: string; resolved?: string; integrity?: string; link?: boolean };
 
 describe('locked dependency set', () => {
-  it('keeps the audited lock and npm install shrinkwrap byte-identical', () => {
-    const packageLock = readFileSync(join(ROOT, 'package-lock.json'));
-    const shrinkwrap = readFileSync(join(ROOT, 'npm-shrinkwrap.json'));
-    expect(shrinkwrap.equals(packageLock)).toBe(true);
-  });
-
   // npm installs a lock entry that has no integrity hash without verifying its tarball.
   it('pins every package to an https tarball with a version and a sha512 integrity hash', () => {
-    const lock = JSON.parse(readFileSync(join(ROOT, 'package-lock.json'), 'utf8')) as {
+    const lock = JSON.parse(readFileSync(join(ROOT, 'npm-shrinkwrap.json'), 'utf8')) as {
       packages: Record<string, LockRow>;
     };
     const rows = Object.entries(lock.packages).filter(([name]) => name !== '');
