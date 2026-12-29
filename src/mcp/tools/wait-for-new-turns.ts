@@ -10,6 +10,7 @@ import {
 } from '../../storage/budgets.js';
 import type { CaptureEvent, QueryFilter, Storage } from '../../storage/interface.js';
 import { canonicalizeTimestamp, compareTimestampInstants } from '../../util/timestamp.js';
+import { yieldToEventLoop } from '../util/event-loop.js';
 import { withFsExclusion } from '../util/fs-exclusion.js';
 import { assertIsoWithOffset, isoStringWithOffset } from '../util/iso8601.js';
 import { strictInputSchema } from '../util/strict-input.js';
@@ -22,7 +23,6 @@ import { buildSourceAppMap, SOURCE_APP_VALUES, type SourceApp } from '../util/so
 
 const SCHEMA_VERSION = 1;
 
-export const WAIT_MAX_SOURCES = 8;
 export const WAIT_DEFAULT_TIMEOUT_SECONDS = 30;
 export const WAIT_MAX_TIMEOUT_SECONDS = 60;
 export const WAIT_DEFAULT_POLL_INTERVAL_MS = 1_000;
@@ -32,14 +32,13 @@ export const WAIT_MAX_RETURNED_TURNS = 20;
 // detectable and rows at exactly `since` cannot starve the window. A tie group larger
 // than this window can still be split.
 export const WAIT_PER_POLL_LIMIT_PER_SOURCE = 2 * WAIT_MAX_RETURNED_TURNS + 1;
-export const WAIT_MAX_STORAGE_SCAN_WINDOWS = 4;
 
 // Names in this set resolve by prefix; any other source is an exact match.
 const SOURCE_APP_SET = new Set<string>(SOURCE_APP_VALUES);
 
 export const WAIT_FOR_NEW_TURNS_DESCRIPTION =
   'Long-poll for new context atoms. Provide non-empty `sources`, non-empty `source_prefix`, or both. In `sources`, app names (`cursor`, `claude_code`, `codex`, `git`, `granola`) match every captured source for that app; other strings are exact sources. `source_prefix` is additive, so combining it with `sources` returns their union. Duplicate selectors are de-duplicated.\n\n' +
-  '`since` is exclusive and must carry an explicit UTC offset (`Z` or `±HH:MM`) — offset-less timestamps are rejected, because a local-time misparse feeds a future watermark into the `next_since` loop and silently hides every new turn. The response contains oldest-first `turn_ids`; fetch bodies with `get_atoms`. Always pass the returned `next_since` into the next call, including after an empty timeout. At most 20 IDs normally return per wake, with coded warnings for backlog, timestamp-tie, or storage-scan limits. `timeout` defaults to 30 seconds and is capped at 60. Client cancellation stops polling promptly.';
+  '`since` is exclusive and must carry an explicit UTC offset (`Z` or `±HH:MM`) — offset-less timestamps are rejected, because a local-time misparse feeds a future watermark into the `next_since` loop and silently hides every new turn. The response contains oldest-first `turn_ids`; fetch bodies with `get_atoms`. Always pass the returned `next_since` into the next call, including after an empty timeout. At most 20 IDs normally return per wake, with warnings for a backlog or a split timestamp tie. `timeout` defaults to 30 seconds and is capped at 60. Client cancellation stops polling promptly.';
 
 export interface WaitForNewTurnsParams {
   /** At least one of `sources` or `source_prefix` must be non-empty. */
@@ -89,13 +88,6 @@ interface PollPage {
   /** The lossy case: one same-timestamp group in one source exceeds the fetch window, so
    *  the page may carry part of it and the chained call may skip the rest. */
   tieGroupMayBeIncomplete?: boolean;
-  /** A sparse storage scan used every bounded window. Advisory, not an error. */
-  scanTruncated?: boolean;
-}
-
-interface SourcePollPage {
-  rows: WaitRow[];
-  scanTruncated: boolean;
 }
 
 type WaitRow = Pick<CaptureEvent, 'id' | 'timestamp'>;
@@ -181,70 +173,53 @@ async function queryWaitCandidatePage(
   }
 }
 
-/** Queries one source through a finite number of resumable scan windows. */
-async function queryPollSource(storage: Storage, filter: QueryFilter): Promise<SourcePollPage> {
+function compareWaitRows(left: WaitRow, right: WaitRow): number {
+  if (left.timestamp < right.timestamp) return -1;
+  if (left.timestamp > right.timestamp) return 1;
+  if (left.id < right.id) return -1;
+  if (left.id > right.id) return 1;
+  return 0;
+}
+
+/** Reads one source oldest first until its fetch window is full or the source ends. */
+async function queryPollSource(
+  storage: Storage,
+  filter: QueryFilter,
+  signal: AbortSignal | undefined,
+): Promise<WaitRow[]> {
   const requested = filter.limit ?? WAIT_PER_POLL_LIMIT_PER_SOURCE;
   const rows: WaitRow[] = [];
   let after = filter.after;
   let byteSafePageRows = requested;
 
-  for (let window = 0; window < WAIT_MAX_STORAGE_SCAN_WINDOWS; window += 1) {
-    const remaining = requested - rows.length;
-    if (remaining <= 0) return { rows: rows.slice(0, requested), scanTruncated: false };
-    let page: WaitCandidatePage;
+  for (;;) {
     try {
-      page = await queryWaitCandidatePage(
+      const page = await queryWaitCandidatePage(
         storage,
         filter,
         after,
-        Math.min(byteSafePageRows, remaining),
+        Math.min(byteSafePageRows, requested - rows.length),
       );
+      byteSafePageRows = Math.min(byteSafePageRows, page.rowLimit);
+      for (const candidate of page.rows) {
+        if (isWakeEligibleObservation(candidate)) rows.push(compactWakeRow(candidate));
+      }
+      // A short raw page means the source is exhausted. A full page of inherited copies
+      // does not: continue after its last row so a real turn behind them can still wake
+      // the caller.
+      const lastCandidate = page.rows[page.rows.length - 1];
+      if (lastCandidate === undefined || page.rows.length < page.rowLimit) {
+        return rows.sort(compareWaitRows).slice(0, requested);
+      }
+      after = { timestamp: lastCandidate.timestamp, id: lastCandidate.id };
     } catch (error) {
       if (!(error instanceof StorageScanBudgetExceededError)) throw error;
       rows.push(...(await hydrateScanMatches(storage, error.matched_ids)));
-      if (rows.length >= requested) {
-        return { rows: rows.slice(0, requested), scanTruncated: false };
-      }
       after = error.resume_cursor;
-      continue;
     }
-    byteSafePageRows = Math.min(byteSafePageRows, page.rowLimit);
-    const candidates = page.rows;
-
-    for (const candidate of candidates) {
-      if (isWakeEligibleObservation(candidate)) rows.push(compactWakeRow(candidate));
-    }
-    if (rows.length >= requested) {
-      return { rows: rows.slice(0, requested), scanTruncated: false };
-    }
-
-    // A short raw page means the source is exhausted. A full page of inherited copies does
-    // not: continue after its last row so a real turn behind them can still wake the caller.
-    if (candidates.length < page.rowLimit) {
-      rows.sort((left, right) => {
-        if (left.timestamp < right.timestamp) return -1;
-        if (left.timestamp > right.timestamp) return 1;
-        if (left.id < right.id) return -1;
-        if (left.id > right.id) return 1;
-        return 0;
-      });
-      return { rows: rows.slice(0, requested), scanTruncated: false };
-    }
-    const lastCandidate = candidates[candidates.length - 1];
-    if (lastCandidate === undefined) {
-      return { rows: rows.slice(0, requested), scanTruncated: false };
-    }
-    after = { timestamp: lastCandidate.timestamp, id: lastCandidate.id };
+    if (rows.length >= requested) return rows.slice(0, requested);
+    await yieldToEventLoop(signal);
   }
-
-  rows.sort((left, right) => {
-    if (left.timestamp < right.timestamp) return -1;
-    if (left.timestamp > right.timestamp) return 1;
-    if (left.id < right.id) return -1;
-    if (left.id > right.id) return 1;
-    return 0;
-  });
-  return { rows: rows.slice(0, requested), scanTruncated: rows.length < requested };
 }
 
 /** One poll pass: one oldest-first query per source, filtered to strictly after `since`
@@ -256,6 +231,7 @@ async function pollOnce(
   resolved: ResolvedSources,
   since: string,
   repoPath: ResolvedRepoPath | null,
+  signal: AbortSignal | undefined,
 ): Promise<PollPage> {
   const filterCommon: QueryFilter = withFsExclusion({
     since,
@@ -268,35 +244,28 @@ async function pollOnce(
       : {}),
   });
   const filterCommonAsc: QueryFilter = { ...filterCommon, order: 'asc' };
-  const queries: Promise<SourcePollPage>[] = [];
+  const queries: Promise<WaitRow[]>[] = [];
   for (const exact of resolved.exact) {
-    queries.push(queryPollSource(storage, { ...filterCommonAsc, source: exact }));
+    queries.push(queryPollSource(storage, { ...filterCommonAsc, source: exact }, signal));
   }
   for (const prefix of resolved.prefixes) {
-    queries.push(queryPollSource(storage, { ...filterCommonAsc, source_prefix: prefix }));
+    queries.push(queryPollSource(storage, { ...filterCommonAsc, source_prefix: prefix }, signal));
   }
   const results = await Promise.all(queries);
-  const scanTruncated = results.some((result) => result.scanTruncated);
 
   const merged = new Map<string, WaitRow>();
-  for (const result of results) {
-    for (const r of result.rows) {
+  for (const rows of results) {
+    for (const r of rows) {
       if (r.timestamp <= since) continue;
       merged.set(r.id, r);
     }
   }
   const all = [...merged.values()];
-  all.sort((a, b) => {
-    if (a.timestamp < b.timestamp) return -1;
-    if (a.timestamp > b.timestamp) return 1;
-    if (a.id < b.id) return -1;
-    if (a.id > b.id) return 1;
-    return 0;
-  });
+  all.sort(compareWaitRows);
   // A source that filled its window may hold more rows at its last timestamp, so a tie
   // group ending there cannot be proven complete.
   const fullWindowHorizons = new Set<string>();
-  for (const { rows } of results) {
+  for (const rows of results) {
     if (rows.length === WAIT_PER_POLL_LIMIT_PER_SOURCE) {
       fullWindowHorizons.add(rows[rows.length - 1]!.timestamp);
     }
@@ -319,17 +288,12 @@ async function pollOnce(
       let held = end;
       while (held > 0 && all[held - 1]!.timestamp === pageEndTs) held -= 1;
       if (held > 0) {
-        return { rows: all.slice(0, held), overflow: true, scanTruncated };
+        return { rows: all.slice(0, held), overflow: true };
       }
-      return {
-        rows: all.slice(0, end),
-        overflow: true,
-        tieGroupMayBeIncomplete: true,
-        scanTruncated,
-      };
+      return { rows: all.slice(0, end), overflow: true, tieGroupMayBeIncomplete: true };
     }
   }
-  return { rows: all.slice(0, end), overflow, scanTruncated };
+  return { rows: all.slice(0, end), overflow };
 }
 
 function abortReason(signal: AbortSignal): Error {
@@ -377,9 +341,6 @@ export async function waitForNewTurns(
     throw new Error(
       'wait_for_new_turns: at least one of sources[] (non-empty) or source_prefix (non-empty) must be present',
     );
-  }
-  if (hasSources && params.sources!.length > WAIT_MAX_SOURCES) {
-    throw new Error(`wait_for_new_turns: sources exceeds max ${WAIT_MAX_SOURCES} per call`);
   }
   if (params.since === undefined) {
     throw new Error('wait_for_new_turns: since must be a valid ISO 8601 timestamp');
@@ -437,23 +398,19 @@ export async function waitForNewTurns(
   const deadlineMs = startMs + timeoutSec * 1000;
 
   throwIfAborted(signal);
-  let page = await pollOnce(storage, resolved, since, repoPath);
-  while (
-    page.rows.length === 0 &&
-    page.scanTruncated !== true &&
-    now().getTime() < deadlineMs
-  ) {
+  let page = await pollOnce(storage, resolved, since, repoPath, signal);
+  while (page.rows.length === 0 && now().getTime() < deadlineMs) {
     const remaining = deadlineMs - now().getTime();
     if (remaining <= 0) break;
     await sleep(Math.min(pollIntervalMs, remaining), signal);
     throwIfAborted(signal);
-    page = await pollOnce(storage, resolved, since, repoPath);
+    page = await pollOnce(storage, resolved, since, repoPath, signal);
   }
 
   // next_since is never a fresh wall-clock read: event timestamps can be stored after
   // ingest lag, and a watermark ahead of delivered data would skip them. It is the last
   // returned turn's timestamp, or the caller's `since` when nothing was returned.
-  const { rows, overflow, tieGroupMayBeIncomplete, scanTruncated } = page;
+  const { rows, overflow, tieGroupMayBeIncomplete } = page;
   const next_since = clampNextSince(
     rows.length > 0 ? rows[rows.length - 1]!.timestamp : since,
   );
@@ -466,11 +423,6 @@ export async function waitForNewTurns(
   if (tieGroupMayBeIncomplete === true) {
     warnings.push(
       `wait_for_new_turns: a single same-timestamp group exceeded the per-source fetch window (${WAIT_PER_POLL_LIMIT_PER_SOURCE}); its unfetched members share next_since's timestamp and the chained strict-after call may skip them — recover the full set via search_memories with since just before next_since`,
-    );
-  }
-  if (scanTruncated === true) {
-    warnings.push(
-      `wait_for_new_turns: bounded storage scan exhausted after ${WAIT_MAX_STORAGE_SCAN_WINDOWS} windows; older matches may remain — narrow since/source scope and retry`,
     );
   }
 
@@ -501,7 +453,7 @@ export function registerWaitForNewTurns(server: McpServer, storage: Storage): vo
       inputSchema: strictInputSchema(
         'wait_for_new_turns',
         {
-          sources: z.array(z.string().min(1).max(4096)).max(WAIT_MAX_SOURCES).optional(),
+          sources: z.array(z.string().min(1).max(4096)).optional(),
           source_prefix: z
             .string()
             .min(1)

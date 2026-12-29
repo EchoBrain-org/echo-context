@@ -81,7 +81,6 @@ describe('echoResolveMru — logical-observation freshness', () => {
     const result = await echoResolveMru(store, { sources: ['codex'] });
 
     expect(result.sources['codex']?.source).toBe(genuineSource);
-    expect(result.warnings).toEqual([]);
   });
 
   it('continues a bounded MRU scan past an inherited-copy burst', async () => {
@@ -106,7 +105,6 @@ describe('echoResolveMru — logical-observation freshness', () => {
     const result = await echoResolveMru(store, { sources: ['codex'] });
 
     expect(result.sources['codex']?.source).toBe(genuineSource);
-    expect(result.warnings).toEqual([]);
   });
 
   it('keeps unknown observations eligible for legacy compatibility', async () => {
@@ -310,7 +308,6 @@ describe('echoResolveMru — git two-path OR (R3 Codex #2 port from 037 AC6 Note
       source,
       filter: { repo_path: REPO_A },
     });
-    expect(result.warnings).toEqual([]);
 
     const descriptor = result.sources['git']!;
     const search = await searchMemories(store, {

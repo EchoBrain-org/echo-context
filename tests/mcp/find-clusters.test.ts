@@ -482,8 +482,8 @@ describe('find_clusters — cluster engine contract', () => {
     expect(r.result_caps.source_breakdown).toEqual({ claude_code: 3, git: 1 });
   });
 
-  it('keeps raw file-watcher events from crowding turns out of the bounded scan', async () => {
-    // More newer raw events than the 16 x 500-row storage scan admits. If they were not
+  it('keeps raw file-watcher events from crowding turns out of the retained input', async () => {
+    // More newer raw events than the retained-observation cap admits. If they were not
     // excluded at the query, the three older turns would never be read.
     const store = new MemoryStorage();
     for (let i = 0; i < 3; i++) {

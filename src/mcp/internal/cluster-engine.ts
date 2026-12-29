@@ -20,6 +20,7 @@ import type {
   RecentWorkContextResponse,
   ResponseFormat,
 } from '../../trace/types.js';
+import { yieldToEventLoop } from '../util/event-loop.js';
 import { withFsExclusion } from '../util/fs-exclusion.js';
 import { assertIsoWithOffset } from '../util/iso8601.js';
 import {
@@ -30,9 +31,7 @@ import {
 import { WIRE_SHAPE_CAPS } from '../wire-shape/caps.js';
 
 export const STORAGE_OVERFETCH = 10;
-export const CLUSTER_MAX_STORAGE_SCAN_WINDOWS = 16;
-export const CLUSTER_MAX_DELAYED_STORAGE_SCAN_WINDOWS = 4;
-export const CLUSTER_STORAGE_PAGE_ROWS = 500;
+const CLUSTER_STORAGE_PAGE_ROWS = 500;
 export const CLUSTER_MAX_RAW_OBSERVATIONS = 4_000;
 export const CLUSTER_MAX_RAW_STORED_BYTES = 32 * 1024 * 1024;
 
@@ -205,8 +204,7 @@ async function queryClusterPage(
   }
 }
 
-type ClusterInputTruncationReason =
-  'storage_windows' | 'raw_observations' | 'raw_bytes';
+type ClusterInputTruncationReason = 'raw_observations' | 'raw_bytes';
 type ClusterRowConsumer = (
   rows: readonly CaptureEvent[],
 ) => ClusterInputTruncationReason | undefined;
@@ -261,17 +259,18 @@ function captureEventStoredBytes(event: CaptureEvent): number {
 
 interface ClusterLaneScan {
   filter: QueryFilter;
-  maxWindows: number;
   order: 'asc' | 'desc';
 }
 
-/** Reads cluster input through two bounded lanes: first the indexed `[since, until)`
- * observation window, then observations captured at or after `until` whose occurrence
- * time falls in the window. Both lanes share the retained row/byte ceilings. */
+/** Reads cluster input through two lanes: first the indexed `[since, until)` observation
+ * window, then observations captured at or after `until` whose occurrence time falls in
+ * the window. Each lane runs to the end of its range; both share the retained row/byte
+ * ceilings. */
 async function queryClusterEvents(
   storage: Storage,
   filter: QueryFilter,
   requested: number,
+  signal: AbortSignal | undefined,
 ): Promise<ClusterStoragePage> {
   const events: CaptureEvent[] = [];
   const seen = new Set<string>();
@@ -296,9 +295,9 @@ async function queryClusterEvents(
         filter.project_key,
       );
       const inspection = inspectLogicalCandidate(event, candidateWindow);
-      seen.add(event.id);
-      // Out-of-window rows are rejected before the retained-input ceilings are charged.
+      // Out-of-window rows are rejected before anything about them is retained.
       if (!inspection.inWindow) continue;
+      seen.add(event.id);
       if (events.length >= CLUSTER_MAX_RAW_OBSERVATIONS) {
         return 'raw_observations';
       }
@@ -322,7 +321,7 @@ async function queryClusterEvents(
     let byteSafePageRows = CLUSTER_STORAGE_PAGE_ROWS;
     const consume: ClusterRowConsumer = appendUnique;
 
-    for (let window = 0; window < lane.maxWindows; window += 1) {
+    for (;;) {
       const remaining = requested - logicalCandidates.size;
       if (remaining <= 0) return undefined;
       const pageLimit = Math.min(
@@ -369,9 +368,8 @@ async function queryClusterEvents(
         }
         cursor = error.resume_cursor;
       }
+      await yieldToEventLoop(signal);
     }
-
-    return logicalCandidates.size < requested ? 'storage_windows' : undefined;
   };
 
   const onTimeFilter: QueryFilter = {
@@ -381,7 +379,6 @@ async function queryClusterEvents(
   delete onTimeFilter.after;
   const onTimeTruncationReason = await scanLane({
     filter: onTimeFilter,
-    maxWindows: CLUSTER_MAX_STORAGE_SCAN_WINDOWS,
     order: 'desc',
   });
 
@@ -401,7 +398,6 @@ async function queryClusterEvents(
     delete delayedFilter.after;
     delayedTruncationReason = await scanLane({
       filter: delayedFilter,
-      maxWindows: CLUSTER_MAX_DELAYED_STORAGE_SCAN_WINDOWS,
       order: 'asc',
     });
   }
@@ -435,6 +431,7 @@ async function runRecentWorkContextPass(
   artifactHint: ArtifactHint | undefined,
   repoPath: ResolvedRepoPath | null,
   mode: ClusterMode,
+  signal: AbortSignal | undefined,
 ): Promise<RecentWorkContextResponse> {
   const storageCap = limit === undefined ? Infinity : limit * STORAGE_OVERFETCH;
   const storagePage = await queryClusterEvents(
@@ -450,6 +447,7 @@ async function runRecentWorkContextPass(
         : {}),
     }),
     storageCap,
+    signal,
   );
   const events = storagePage.events;
 
@@ -481,35 +479,23 @@ async function runRecentWorkContextPass(
   }
   if (storagePage.onTimeTruncationReason !== undefined) {
     response.truncation.truncated = true;
-    if (storagePage.onTimeTruncationReason === 'storage_windows') {
-      response.warnings.push(
-        `[STORAGE_SCAN_BUDGET] indexed on-time cluster input exhausted ${CLUSTER_MAX_STORAGE_SCAN_WINDOWS} bounded storage windows; clusters may omit older matching atoms. Narrow since/until/repo scope and retry.`,
-      );
-    } else {
-      const budget =
-        storagePage.onTimeTruncationReason === 'raw_bytes'
-          ? `${CLUSTER_MAX_RAW_STORED_BYTES} retained bytes`
-          : `${CLUSTER_MAX_RAW_OBSERVATIONS} raw observations`;
-      response.warnings.push(
-        `[STORAGE_INPUT_BUDGET] indexed on-time cluster input reached its bounded ${budget}; clusters may omit older matching atoms. Narrow since/until/repo scope and retry.`,
-      );
-    }
+    const budget =
+      storagePage.onTimeTruncationReason === 'raw_bytes'
+        ? `${CLUSTER_MAX_RAW_STORED_BYTES} retained bytes`
+        : `${CLUSTER_MAX_RAW_OBSERVATIONS} raw observations`;
+    response.warnings.push(
+      `[STORAGE_INPUT_BUDGET] indexed on-time cluster input reached its bounded ${budget}; clusters may omit older matching atoms. Narrow since/until/repo scope and retry.`,
+    );
   }
   if (storagePage.delayedTruncationReason !== undefined) {
     response.truncation.truncated = true;
-    if (storagePage.delayedTruncationReason === 'storage_windows') {
-      response.warnings.push(
-        `[DELAYED_OBSERVATION_SCAN_BUDGET] delayed-observation recovery exhausted ${CLUSTER_MAX_DELAYED_STORAGE_SCAN_WINDOWS} bounded storage windows captured at or after the requested until. Indexed on-time results are preserved, but later-captured observations whose occurrence belongs to this window may be omitted. Use repo_path where available or inspect later capture ranges for complete delayed coverage.`,
-      );
-    } else {
-      const budget =
-        storagePage.delayedTruncationReason === 'raw_bytes'
-          ? `${CLUSTER_MAX_RAW_STORED_BYTES} retained bytes`
-          : `${CLUSTER_MAX_RAW_OBSERVATIONS} raw observations`;
-      response.warnings.push(
-        `[DELAYED_OBSERVATION_INPUT_BUDGET] delayed-observation recovery reached the shared bounded ${budget}. Indexed on-time results are preserved, but later-captured observations whose occurrence belongs to this window may be omitted. Use repo_path where available or inspect later capture ranges for complete delayed coverage.`,
-      );
-    }
+    const budget =
+      storagePage.delayedTruncationReason === 'raw_bytes'
+        ? `${CLUSTER_MAX_RAW_STORED_BYTES} retained bytes`
+        : `${CLUSTER_MAX_RAW_OBSERVATIONS} raw observations`;
+    response.warnings.push(
+      `[DELAYED_OBSERVATION_INPUT_BUDGET] delayed-observation recovery reached the shared bounded ${budget}. Indexed on-time results are preserved, but later-captured observations whose occurrence belongs to this window may be omitted. Use repo_path where available or inspect later capture ranges for complete delayed coverage.`,
+    );
   }
 
   return response;
@@ -521,6 +507,7 @@ export async function getRecentWorkContext(
   params: RecentWorkContextParams,
   now: Date = new Date(),
   mode: ClusterMode = 'ranked',
+  signal?: AbortSignal,
 ): Promise<RecentWorkContextResponse> {
   assertIsoWithOffset('find_clusters', 'since', params.since);
   assertIsoWithOffset('find_clusters', 'until', params.until);
@@ -545,6 +532,7 @@ export async function getRecentWorkContext(
     params.artifact_hint,
     repoPath,
     mode,
+    signal,
   );
 
   if (format === 'minimal') {

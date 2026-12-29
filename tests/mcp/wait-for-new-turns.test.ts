@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import {
   resolveSources,
   waitForNewTurns,
-  WAIT_MAX_SOURCES,
   WAIT_PER_POLL_LIMIT_PER_SOURCE,
 } from '../../src/mcp/tools/wait-for-new-turns.js';
 import { MemoryStorage } from '../../src/storage/memory.js';
@@ -57,12 +56,25 @@ describe('wait_for_new_turns — validation', () => {
     ).rejects.toThrow(/non-empty/);
   });
 
-  it('rejects sources > WAIT_MAX_SOURCES', async () => {
+  it('watches as many sources as the caller names', async () => {
     const store = new MemoryStorage();
-    const sources = Array.from({ length: WAIT_MAX_SOURCES + 1 }, (_, i) => `fs:/x-${i}`);
-    await expect(
-      waitForNewTurns(store, { sources, since: '2026-05-09T00:00:00.000Z' }),
-    ).rejects.toThrow(/max/);
+    const sources = Array.from({ length: 12 }, (_, i) => `fs:/x-${i}`);
+    const ids: string[] = [];
+    for (const [i, source] of sources.entries()) {
+      ids.push(
+        await store.append({
+          source,
+          timestamp: `2026-05-09T00:00:${String(i + 1).padStart(2, '0')}.000Z`,
+          content: `turn ${i}`,
+        }),
+      );
+    }
+    const result = await waitForNewTurns(
+      store,
+      { sources, since: '2026-05-09T00:00:00.000Z', timeout: 0 },
+      { now: () => new Date('2026-05-09T01:00:00.000Z') },
+    );
+    expect(result.turn_ids).toEqual(ids);
   });
 
   it('rejects malformed since', async () => {

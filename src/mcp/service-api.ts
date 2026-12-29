@@ -243,9 +243,12 @@ export async function handleServiceApi(
     return true;
   }
 
+  // A scan still running at the deadline is stopped, not left to finish unobserved.
+  const scan = new AbortController();
   const deadline = setTimeout(() => {
     sendJson(response, 408, { error: 'request deadline exceeded' });
     request.destroy(new ServiceBodyDeadlineError('request deadline exceeded'));
+    scan.abort();
   }, API.limits.request_deadline_ms);
   deadline.unref();
   try {
@@ -299,7 +302,7 @@ export async function handleServiceApi(
       sendContractResponse(
         route,
         response,
-        await searchMemories(storage, input as unknown as SearchMemoriesParams),
+        await searchMemories(storage, input as unknown as SearchMemoriesParams, scan.signal),
       );
       return true;
     }
@@ -308,10 +311,13 @@ export async function handleServiceApi(
         route,
         response,
         projectServiceV1Clusters(
-          await getRecentWorkContext(storage, {
-            limit: 20,
-            ...input,
-          } as unknown as RecentWorkContextParams),
+          await getRecentWorkContext(
+            storage,
+            { limit: 20, ...input } as unknown as RecentWorkContextParams,
+            new Date(),
+            'ranked',
+            scan.signal,
+          ),
         ),
       );
       return true;
@@ -336,6 +342,7 @@ export async function handleServiceApi(
             ...input,
             timeout: input['timeout'] ?? API.limits.default_wait_seconds,
           } as unknown as WaitForNewTurnsParams,
+          { signal: scan.signal },
         ),
       );
       return true;

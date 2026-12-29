@@ -338,6 +338,7 @@ export async function findGroupedClusters(
   params: GroupedFindClustersParams,
   now: Date,
   responseByteCeiling: number,
+  signal?: AbortSignal,
 ): Promise<GroupedFindClustersResult> {
   let cursor: DiscoveryCursor | undefined;
   if (params.cursor !== undefined) {
@@ -346,7 +347,7 @@ export async function findGroupedClusters(
   }
 
   const request = groupedRecentWorkParams(params, cursor);
-  const response = await getRecentWorkContext(storage, request.recent, now, 'grouped');
+  const response = await getRecentWorkContext(storage, request.recent, now, 'grouped', signal);
   const models = buildDiscoveryGroups(
     response,
     request.group_by,

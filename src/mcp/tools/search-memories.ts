@@ -16,6 +16,7 @@ import {
   StorageBudgetExceededError,
   StorageScanBudgetExceededError,
 } from '../../storage/budgets.js';
+import { yieldToEventLoop } from '../util/event-loop.js';
 import { withFsExclusion } from '../util/fs-exclusion.js';
 import { assertIsoWithOffset, isoStringWithOffset } from '../util/iso8601.js';
 import {
@@ -35,16 +36,11 @@ export { CursorDecodeError, decodeCursor, encodeCursor, type DecodedCursor } fro
 export const SEARCH_MEMORIES_DESCRIPTION =
   "Search the user's captured ECHO memories with case-insensitive literal substring matching; this is NOT a semantic search. Use exact phrases, paths, SHAs, IDs, or error text. Results are newest first.\n\n" +
   'Choose at most one source selector: `source` (one exact captured source), `source_prefix` (all sources beginning with a prefix), or `source_app` (`cursor`, `claude_code`, `codex`, `git`, `granola`). `cursor` covers historical Cursor records; this runtime does not capture new ones. `repo_path` and `metadata_match` add AND filters.\n\n' +
-  'Pass `next_cursor` back unchanged as `cursor`. A non-null cursor can mean more matches, a bounded scan continuation, or response-budget trimming; inspect coded `warnings`. `next_cursor: null` means the scanned window ended, but a manifest-cap warning can still make older Granola coverage incomplete. `limit` defaults to 10; a page also ends when the result is full. Matches carry content and metadata as stored; a match larger than one result comes back as an ID with `truncations: ["content", "metadata"]` for `get_atoms`.';
+  'Each call scans back through the requested range until it has `limit` matches, the result is full, or the range ends. Pass `next_cursor` back unchanged as `cursor` for more; `next_cursor: null` means the range ended, but a manifest-cap warning can still make older Granola coverage incomplete. `limit` defaults to 10. Matches carry content and metadata as stored; a match larger than one result comes back as an ID with `truncations: ["content", "metadata"]` for `get_atoms`.';
 
 export const DEFAULT_LIMIT = 10;
 export const SEARCH_QUERY_ECHO_BYTE_CEILING = 4_096;
-// Scan budget for requests that filter after storage: at most PAGE_ROWS * MAX_PAGES rows,
-// stopping early at MAX_BYTES. Older history continues through next_cursor.
 export const SEARCH_SCAN_PAGE_ROWS = 128;
-export const SEARCH_SCAN_MAX_PAGES = 16;
-export const SEARCH_SCAN_MAX_ROWS = SEARCH_SCAN_PAGE_ROWS * SEARCH_SCAN_MAX_PAGES;
-export const SEARCH_SCAN_MAX_BYTES = 16 * 1024 * 1024;
 export const SEARCH_MANIFEST_PAGE_ROWS = 128;
 export const SEARCH_MANIFEST_MAX_PAGES = 8;
 export type MetadataMatchValue = string | string[];
@@ -204,13 +200,9 @@ function eventBytes(event: CaptureEvent): number {
   return bytes;
 }
 
-interface BoundedScanResult {
+interface ScanResult {
   matches: CaptureEvent[];
   next_cursor: string | null;
-  budgetExhausted: boolean;
-  rowsScanned: number;
-  bytesScanned: number;
-  pagesScanned: number;
 }
 
 interface ManifestWindow {
@@ -330,27 +322,25 @@ async function loadBoundedManifestWindow(storage: Storage): Promise<ManifestWind
   return { events, truncated: true };
 }
 
-async function scanFilteredPages(
+/** Scans keyset pages newest first until the result is full or the range ends. Only
+ * matching rows are retained: at most `limitApplied`, or one result's worth of bytes,
+ * plus the one further match that proves there is more. */
+async function scanPages(
   storage: Storage,
   baseFilter: QueryFilter,
   limitApplied: number,
+  pageRows: number,
   predicate: (event: CaptureEvent) => boolean,
-): Promise<BoundedScanResult> {
+  signal: AbortSignal | undefined,
+): Promise<ScanResult> {
   const matches: CaptureEvent[] = [];
+  let matchedBytes = 0;
+  let limit = limitApplied;
   let before = baseFilter.before;
-  let lastScanned: CaptureEvent | undefined;
-  let rowsScanned = 0;
-  let bytesScanned = 0;
-  let pagesScanned = 0;
-  let reachedEnd = false;
-  let byteSafePageRows = SEARCH_SCAN_PAGE_ROWS;
+  let byteSafePageRows = pageRows;
 
-  while (
-    pagesScanned < SEARCH_SCAN_MAX_PAGES &&
-    rowsScanned < SEARCH_SCAN_MAX_ROWS &&
-    bytesScanned < SEARCH_SCAN_MAX_BYTES
-  ) {
-    const storagePage = await queryStoragePage(
+  for (;;) {
+    const page = await queryStoragePage(
       storage,
       {
         ...baseFilter,
@@ -358,100 +348,29 @@ async function scanFilteredPages(
       },
       byteSafePageRows,
     );
-    byteSafePageRows = Math.min(byteSafePageRows, storagePage.rowLimit);
-    const rows = storagePage.rows;
-    pagesScanned += 1;
-    if (rows.length === 0) {
-      if (storagePage.scanBudgetExhausted) {
-        return {
-          matches,
-          next_cursor:
-            storagePage.resume === undefined ? null : encodeCursor(storagePage.resume),
-          budgetExhausted: true,
-          rowsScanned,
-          bytesScanned,
-          pagesScanned,
-        };
+    byteSafePageRows = Math.min(byteSafePageRows, page.rowLimit);
+    for (const row of page.rows) {
+      if (!predicate(row)) continue;
+      matches.push(row);
+      if (matches.length > limit) {
+        const { kept, next_cursor } = emitCursor(matches, limit);
+        return { matches: kept, next_cursor };
       }
-      reachedEnd = true;
-      break;
+      matchedBytes += eventBytes(row);
+      if (matchedBytes > RESULT_BYTE_CEILING) limit = matches.length;
     }
 
-    let rowsConsumedFromPage = 0;
-    for (const row of rows) {
-      const size = eventBytes(row);
-      // Always admit one row so a single large atom cannot pin the cursor.
-      if (rowsScanned > 0 && bytesScanned + size > SEARCH_SCAN_MAX_BYTES) {
-        break;
+    if (page.scanBudgetExhausted) {
+      before = page.resume;
+    } else {
+      const last = page.rows[page.rows.length - 1];
+      if (last === undefined || page.rows.length < page.rowLimit) {
+        return { matches, next_cursor: null };
       }
-      rowsScanned += 1;
-      bytesScanned += size;
-      lastScanned = row;
-      rowsConsumedFromPage += 1;
-      if (predicate(row)) matches.push(row);
-      if (matches.length > limitApplied) {
-        const { kept, next_cursor } = emitCursor(matches, limitApplied);
-        return {
-          matches: kept,
-          next_cursor,
-          budgetExhausted: false,
-          rowsScanned,
-          bytesScanned,
-          pagesScanned,
-        };
-      }
-      if (rowsScanned >= SEARCH_SCAN_MAX_ROWS || bytesScanned >= SEARCH_SCAN_MAX_BYTES) break;
+      before = { timestamp: last.timestamp, id: last.id };
     }
-
-    // A budget stop mid-page leaves a suffix that must stay reachable from `lastScanned`.
-    // This takes precedence over a deeper storage-scan resume cursor.
-    const pagePartiallyConsumed = rowsConsumedFromPage < rows.length;
-
-    if (storagePage.scanBudgetExhausted) {
-      const overflow = emitCursor(matches, limitApplied);
-      let continuationCursor = overflow.next_cursor;
-      if (matches.length <= limitApplied) {
-        if (pagePartiallyConsumed && lastScanned !== undefined) {
-          continuationCursor = encodeCursor({
-            timestamp: lastScanned.timestamp,
-            id: lastScanned.id,
-          });
-        } else if (storagePage.resume !== undefined) {
-          continuationCursor = encodeCursor(storagePage.resume);
-        }
-      }
-      return {
-        matches: overflow.kept,
-        next_cursor: continuationCursor,
-        budgetExhausted: true,
-        rowsScanned,
-        bytesScanned,
-        pagesScanned,
-      };
-    }
-
-    if (pagePartiallyConsumed) break;
-    if (rows.length < storagePage.rowLimit) {
-      reachedEnd = true;
-      break;
-    }
-    if (lastScanned === undefined) break;
-    before = { timestamp: lastScanned.timestamp, id: lastScanned.id };
+    await yieldToEventLoop(signal);
   }
-
-  const budgetExhausted = !reachedEnd && lastScanned !== undefined;
-  const nextCursor =
-    budgetExhausted && lastScanned !== undefined
-      ? encodeCursor({ timestamp: lastScanned.timestamp, id: lastScanned.id })
-      : null;
-  return {
-    matches,
-    next_cursor: nextCursor,
-    budgetExhausted,
-    rowsScanned,
-    bytesScanned,
-    pagesScanned,
-  };
 }
 
 function metadataMatchValuesContain(expected: MetadataMatchValue, actual: string): boolean {
@@ -525,6 +444,7 @@ function storageMetadataMatchFrom(
 export async function searchMemories(
   storage: Storage,
   params: SearchMemoriesParams,
+  signal?: AbortSignal,
 ): Promise<SearchResult> {
   const {
     query,
@@ -618,69 +538,42 @@ export async function searchMemories(
     metadata_match,
   );
 
-  // Recency-only requests overfetch one row. Requests needing a JS predicate scan bounded
-  // keyset pages; a budget stop returns a cursor at the last inspected row.
-  const requiresFullWindowFilter =
-    query !== undefined || metadata_match !== undefined || restrictToCurrentGranolaSignals;
-  let kept: CaptureEvent[];
-  let next_cursor: string | null;
-  let scanBudgetExhausted = false;
+  let currentGranolaSignalIds: Set<string> | null = null;
   let manifestWindowTruncated = false;
-
-  if (!requiresFullWindowFilter) {
-    const requestedRowLimit = limitApplied + 1;
-    filter.limit = Math.min(requestedRowLimit, SEARCH_SCAN_PAGE_ROWS);
-    const storagePage = await queryStoragePage(storage, filter);
-    ({ kept, next_cursor } = emitCursor(storagePage.rows, limitApplied));
-    if (
-      next_cursor === null &&
-      storagePage.scanBudgetExhausted &&
-      storagePage.resume !== undefined
-    ) {
-      next_cursor = encodeCursor(storagePage.resume);
-    } else if (
-      next_cursor === null &&
-      !storagePage.scanBudgetExhausted &&
-      storagePage.rowLimit < requestedRowLimit &&
-      storagePage.rows.length === storagePage.rowLimit
-    ) {
-      const last = storagePage.rows[storagePage.rows.length - 1];
-      if (last !== undefined) next_cursor = responseCursorAfter(last);
+  if (restrictToCurrentGranolaSignals) {
+    const window = await loadBoundedManifestWindow(storage);
+    manifestWindowTruncated = window.truncated;
+    currentGranolaSignalIds = new Set<string>();
+    for (const manifest of resolveCurrentGranolaSignalRuns(window.events).values()) {
+      for (const id of manifest.signal_atom_ids) currentGranolaSignalIds.add(id);
     }
-    scanBudgetExhausted = storagePage.scanBudgetExhausted;
-  } else {
-    let currentGranolaSignalIds: Set<string> | null = null;
-    if (restrictToCurrentGranolaSignals) {
-      const window = await loadBoundedManifestWindow(storage);
-      manifestWindowTruncated = window.truncated;
-      currentGranolaSignalIds = new Set<string>();
-      for (const manifest of resolveCurrentGranolaSignalRuns(window.events).values()) {
-        for (const id of manifest.signal_atom_ids) currentGranolaSignalIds.add(id);
-      }
-    }
-    const scan = await scanFilteredPages(storage, filter, limitApplied, (event) => {
+  }
+  // A recency-only request needs no predicate, so its page is sized to the limit plus one.
+  const filtersAfterStorage =
+    query !== undefined || metadata_match !== undefined || restrictToCurrentGranolaSignals;
+  const { matches: kept, next_cursor } = await scanPages(
+    storage,
+    filter,
+    limitApplied,
+    filtersAfterStorage
+      ? SEARCH_SCAN_PAGE_ROWS
+      : Math.min(limitApplied + 1, SEARCH_SCAN_PAGE_ROWS),
+    (event) => {
       if (query !== undefined && !queryMatches(event, query)) return false;
       if (metadata_match !== undefined && !matchesMetadata(event, metadata_match)) return false;
       if (
-        restrictToCurrentGranolaSignals &&
+        currentGranolaSignalIds !== null &&
         event.source === GRANOLA_SIGNAL_SOURCE &&
-        !currentGranolaSignalIds!.has(event.id)
+        !currentGranolaSignalIds.has(event.id)
       ) {
         return false;
       }
       return true;
-    });
-    kept = scan.matches;
-    next_cursor = scan.next_cursor;
-    scanBudgetExhausted = scan.budgetExhausted;
-  }
+    },
+    signal,
+  );
 
   const warnings: string[] = [];
-  if (scanBudgetExhausted) {
-    warnings.push(
-      `[SEARCH_SCAN_BUDGET] scan budget reached: ${SEARCH_SCAN_MAX_ROWS} rows / ${SEARCH_SCAN_MAX_BYTES} bytes / ${SEARCH_SCAN_MAX_PAGES} pages maximum; pass next_cursor to continue`,
-    );
-  }
   if (manifestWindowTruncated) {
     warnings.push(
       `[SEARCH_MANIFEST_CAP] Granola manifest lookup reached its bounded ${SEARCH_MANIFEST_PAGE_ROWS * SEARCH_MANIFEST_MAX_PAGES}-row window; older-note coverage may be incomplete`,
@@ -818,10 +711,10 @@ export function registerSearchMemories(server: McpServer, storage: Storage): voi
       outputSchema: searchMemoriesOutputSchema,
       annotations: { readOnlyHint: true },
     },
-    async (input) => {
+    async (input, extra) => {
       let result: SearchResult;
       try {
-        result = await searchMemories(storage, input as SearchMemoriesParams);
+        result = await searchMemories(storage, input as SearchMemoriesParams, extra.signal);
       } catch (err) {
         if (err instanceof CursorDecodeError) {
           // No structuredContent: the success outputSchema cannot represent the error variant.

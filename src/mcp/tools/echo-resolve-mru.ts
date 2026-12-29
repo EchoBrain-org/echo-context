@@ -8,6 +8,7 @@ import {
   StorageBudgetExceededError,
   StorageScanBudgetExceededError,
 } from '../../storage/budgets.js';
+import { yieldToEventLoop } from '../util/event-loop.js';
 import { withFsExclusion } from '../util/fs-exclusion.js';
 import {
   assertAbsoluteRepoPath,
@@ -17,9 +18,7 @@ import {
 import { buildSourceAppMap, SOURCE_APP_VALUES, type SourceApp } from '../util/source-app.js';
 import { strictInputSchema } from '../util/strict-input.js';
 
-export const ECHO_RESOLVE_MRU_MAX_SOURCES = 8;
-export const ECHO_RESOLVE_MRU_MAX_SCAN_WINDOWS = 4;
-const ECHO_RESOLVE_MRU_CANDIDATES_PER_WINDOW = 8;
+const ECHO_RESOLVE_MRU_PAGE_ROWS = 8;
 
 export const ECHO_RESOLVE_MRU_DESCRIPTION =
   'Resolve each requested app or exact source to one most-recently-active exact source; no bodies are fetched. App names (`cursor`, `claude_code`, `codex`, `git`, `granola`) search across that app, while other strings are exact-source lookups. Optional `repo_path` restricts eligible activity. Each non-null result is a `search_memories` descriptor: pass its `source` and spread its `filter`. This tool selects one newest source; use `wait_for_new_turns` when you need to watch all sessions for an app.';
@@ -37,7 +36,6 @@ export interface EchoResolveMruResult {
   sources: Record<string, ResolvedSourceDescriptor | null>;
   /** Normalized echo of the input. */
   repo_path?: string;
-  warnings: string[];
 }
 
 export interface EchoResolveMruParams {
@@ -49,10 +47,6 @@ const SOURCE_APP_SET = new Set<string>(SOURCE_APP_VALUES);
 
 function isSourceAppName(s: string): s is SourceApp {
   return SOURCE_APP_SET.has(s);
-}
-
-interface ScanState {
-  truncated: boolean;
 }
 
 /** Only rows explicitly marked inherited are ineligible for MRU; missing, `unknown` and
@@ -84,7 +78,7 @@ async function queryMruCandidatePage(
   storage: Storage,
   filter: QueryFilter,
   before: QueryFilter['before'],
-  rowLimit = ECHO_RESOLVE_MRU_CANDIDATES_PER_WINDOW,
+  rowLimit = ECHO_RESOLVE_MRU_PAGE_ROWS,
 ): Promise<MruCandidatePage> {
   try {
     return {
@@ -104,14 +98,14 @@ async function queryMruCandidatePage(
   }
 }
 
-// Newest non-fs row matching the filter, scanning a finite number of storage windows.
+// Newest non-fs eligible row matching the filter.
 async function newestMatching(
   storage: Storage,
   filter: QueryFilter,
-  scanState: ScanState,
+  signal: AbortSignal | undefined,
 ): Promise<CaptureEvent | null> {
   let before = filter.before;
-  for (let window = 0; window < ECHO_RESOLVE_MRU_MAX_SCAN_WINDOWS; window += 1) {
+  for (;;) {
     try {
       const page = await queryMruCandidatePage(storage, filter, before);
       const eligible = page.rows.find(isMruEligibleObservation);
@@ -126,16 +120,15 @@ async function newestMatching(
       if (admitted !== null) return admitted;
       before = error.resume_cursor;
     }
+    await yieldToEventLoop(signal);
   }
-  scanState.truncated = true;
-  return null;
 }
 
 async function resolveAppNameEntry(
   storage: Storage,
   app: SourceApp,
   repoPath: ResolvedRepoPath | null,
-  scanState: ScanState,
+  signal: AbortSignal | undefined,
 ): Promise<ResolvedSourceDescriptor | null> {
   const prefix = buildSourceAppMap()[app];
 
@@ -155,7 +148,7 @@ async function resolveAppNameEntry(
           project_key: repoPath.project_key,
           legacy_project_roots: repoPath.legacy_project_roots,
         }),
-        scanState,
+        signal,
       ),
       ...exactSources.map((source) =>
         newestMatching(
@@ -165,7 +158,7 @@ async function resolveAppNameEntry(
             project_key: repoPath.project_key,
             legacy_project_roots: repoPath.legacy_project_roots,
           }),
-          scanState,
+          signal,
         ),
       ),
     ]);
@@ -200,7 +193,7 @@ async function resolveAppNameEntry(
     filter.project_key = repoPath.project_key;
     filter.legacy_project_roots = repoPath.legacy_project_roots;
   }
-  const row = await newestMatching(storage, filter, scanState);
+  const row = await newestMatching(storage, filter, signal);
   if (row === null) return null;
   return {
     source: row.source,
@@ -212,14 +205,14 @@ async function resolveLiteralSourceEntry(
   storage: Storage,
   literal: string,
   repoPath: ResolvedRepoPath | null,
-  scanState: ScanState,
+  signal: AbortSignal | undefined,
 ): Promise<ResolvedSourceDescriptor | null> {
   const filter: QueryFilter = withFsExclusion({ source: literal });
   if (repoPath !== null) {
     filter.project_key = repoPath.project_key;
     filter.legacy_project_roots = repoPath.legacy_project_roots;
   }
-  const row = await newestMatching(storage, filter, scanState);
+  const row = await newestMatching(storage, filter, signal);
   if (row === null) return null;
   return {
     source: literal,
@@ -230,14 +223,10 @@ async function resolveLiteralSourceEntry(
 export async function echoResolveMru(
   storage: Storage,
   params: EchoResolveMruParams,
+  signal?: AbortSignal,
 ): Promise<EchoResolveMruResult> {
   if (!Array.isArray(params.sources) || params.sources.length === 0) {
     throw new Error('echo_resolve_mru: sources must be a non-empty array');
-  }
-  if (params.sources.length > ECHO_RESOLVE_MRU_MAX_SOURCES) {
-    throw new Error(
-      `echo_resolve_mru: sources exceeds max ${ECHO_RESOLVE_MRU_MAX_SOURCES} per call`,
-    );
   }
 
   let repoPath: ResolvedRepoPath | null = null;
@@ -247,36 +236,18 @@ export async function echoResolveMru(
   }
 
   const result: Record<string, ResolvedSourceDescriptor | null> = {};
-  const scanState: ScanState = { truncated: false };
   const uniqueSources = [...new Set(params.sources)];
   await Promise.all(
     uniqueSources.map(async (entry) => {
       if (isSourceAppName(entry)) {
-        result[entry] = await resolveAppNameEntry(
-          storage,
-          entry,
-          repoPath,
-          scanState,
-        );
+        result[entry] = await resolveAppNameEntry(storage, entry, repoPath, signal);
       } else {
-        result[entry] = await resolveLiteralSourceEntry(
-          storage,
-          entry,
-          repoPath,
-          scanState,
-        );
+        result[entry] = await resolveLiteralSourceEntry(storage, entry, repoPath, signal);
       }
     }),
   );
 
-  const out: EchoResolveMruResult = {
-    sources: result,
-    warnings: scanState.truncated
-      ? [
-          `echo_resolve_mru: bounded storage scan exhausted after ${ECHO_RESOLVE_MRU_MAX_SCAN_WINDOWS} windows; unresolved sources may have older matches — narrow repo/source scope and retry`,
-        ]
-      : [],
-  };
+  const out: EchoResolveMruResult = { sources: result };
   if (repoPath !== null) {
     out.repo_path = repoPath.normalized_path;
   }
@@ -294,7 +265,6 @@ const descriptorSchema = z.object({
 const echoResolveMruOutputSchema = {
   sources: z.record(z.string(), descriptorSchema.nullable()),
   repo_path: z.string().optional(),
-  warnings: z.array(z.string()),
 };
 
 export function registerEchoResolveMru(server: McpServer, storage: Storage): void {
@@ -303,10 +273,7 @@ export function registerEchoResolveMru(server: McpServer, storage: Storage): voi
     {
       description: ECHO_RESOLVE_MRU_DESCRIPTION,
       inputSchema: strictInputSchema('echo_resolve_mru', {
-        sources: z
-          .array(z.string().min(1).max(4096))
-          .min(1)
-          .max(ECHO_RESOLVE_MRU_MAX_SOURCES),
+        sources: z.array(z.string().min(1).max(4096)).min(1),
         repo_path: z
           .string()
           .max(4096)
@@ -318,12 +285,13 @@ export function registerEchoResolveMru(server: McpServer, storage: Storage): voi
       outputSchema: echoResolveMruOutputSchema,
       annotations: { readOnlyHint: true },
     },
-    async (input) => {
+    async (input, extra) => {
       const params = input as EchoResolveMruParams;
       let result: EchoResolveMruResult;
       try {
-        result = await echoResolveMru(storage, params);
+        result = await echoResolveMru(storage, params, extra.signal);
       } catch (err) {
+        if (extra.signal.aborted) throw err;
         return {
           isError: true,
           content: [{ type: 'text', text: (err as Error).message }],

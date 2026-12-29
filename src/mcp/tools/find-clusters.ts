@@ -115,6 +115,7 @@ export async function findClusters(
   storage: Storage,
   params: FindClustersParams,
   now: Date = new Date(),
+  signal?: AbortSignal,
 ): Promise<FindClustersResult> {
   if (params.group_by !== undefined || params.cursor !== undefined) {
     return findGroupedClusters(
@@ -122,6 +123,7 @@ export async function findClusters(
       params,
       now,
       RESULT_BYTE_CEILING,
+      signal,
     );
   }
   if (params.representative_limit !== undefined) {
@@ -137,6 +139,8 @@ export async function findClusters(
       format: 'skeleton',
     },
     now,
+    'ranked',
+    signal,
   );
 
   const projected = rwc.clusters.map(projectCluster);
@@ -291,10 +295,10 @@ export function registerFindClusters(server: McpServer, storage: Storage): void 
       outputSchema: findClustersOutputSchema,
       annotations: { readOnlyHint: true },
     },
-    async (input) => {
+    async (input, extra) => {
       const params = input as FindClustersParams;
       try {
-        const result = await findClusters(storage, params);
+        const result = await findClusters(storage, params, new Date(), extra.signal);
         return {
           content: [{ type: 'text', text: JSON.stringify(result) }],
           structuredContent: result as unknown as Record<string, unknown>,
