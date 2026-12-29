@@ -14,7 +14,7 @@ import { startClaudeCodeExtractor } from '../../src/capture/extractors/claude-co
 import { startCodexExtractor } from '../../src/capture/extractors/codex.js';
 import { readBranch } from '../../src/capture/git-state.js';
 import type { Logger } from '../../src/logging/index.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { SqliteStorage } from '../../src/storage/sqlite.js';
 import { captureOutput } from '../fixtures/output.js';
 import { seedClaudeSession, seedCodexSession } from '../fixtures/sessions.js';
 
@@ -27,6 +27,19 @@ const silentLog: Logger = {
   error: () => undefined,
 };
 
+/** How many Maps, Sets and Arrays alive in this process hold at least
+ * `entries` entries, read from the summary V8 gives of each. */
+function collectionsOfAtLeast(entries: number): Record<'Map' | 'Set' | 'Array', number> {
+  const count = (kind: typeof Map | typeof Set | typeof Array): number =>
+    (queryObjects(kind, { format: 'summary' }) as string[]).filter((summary) => {
+      // `Map(1064) {…`, or for an array `[ …100 items…, ... 964 more items ]`.
+      const sized = /^[\w$]+\((\d+)\)/.exec(summary)?.[1];
+      const more = /\.\.\. (\d+) more items?\n[\]}]$/.exec(summary)?.[1];
+      return Number(sized ?? (more === undefined ? 0 : 100 + Number(more))) >= entries;
+    }).length;
+  return { Map: count(Map), Set: count(Set), Array: count(Array) };
+}
+
 describe('capture memory stays bounded however many session files exist', () => {
   const roots: string[] = [];
   let handle: ExtractorHandle | null = null;
@@ -37,9 +50,19 @@ describe('capture memory stays bounded however many session files exist', () => 
     return root;
   };
 
+  let storage: SqliteStorage | null = null;
+  // On disk, as the daemon's is: a checkpoint for every file is stored, not
+  // held in memory.
+  const storageIn = (dir: string): SqliteStorage => {
+    storage = new SqliteStorage(join(dir, 'context.db'));
+    return storage;
+  };
+
   afterEach(async () => {
     await handle?.stop();
     handle = null;
+    storage?.close();
+    storage = null;
     output?.restore();
     output = null;
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -56,14 +79,14 @@ describe('capture memory stays bounded however many session files exist', () => 
       provider: 'Codex',
       seed: (dir: string, index: number) => seedCodexSession(dir, { id: sessionId(index), turns }),
       start: (dir: string) =>
-        startCodexExtractor(new MemoryStorage(), { sessionsPrefix: `${dir}/` }),
+        startCodexExtractor(storageIn(dir), { sessionsPrefix: `${dir}/` }),
     },
     {
       provider: 'Claude Code',
       seed: (dir: string, index: number) =>
         seedClaudeSession(dir, { id: sessionId(index), project: `p${index % 7}`, turns }),
       start: (dir: string) =>
-        startClaudeCodeExtractor(new MemoryStorage(), { projectsPrefix: `${dir}/` }),
+        startClaudeCodeExtractor(storageIn(dir), { projectsPrefix: `${dir}/` }),
     },
   ])(
     '$provider keeps at most the capped number of session files in memory',
@@ -72,13 +95,20 @@ describe('capture memory stays bounded however many session files exist', () => 
       for (let index = 0; index < sessionCount; index += 1) seed(dir, index);
       output = captureOutput();
 
+      const before = collectionsOfAtLeast(sessionCount);
+
       handle = await start(dir);
       await handle.initialCatchUp;
+      const after = collectionsOfAtLeast(sessionCount);
 
       expect(handle.getHealth().state).toBe('healthy');
       const tracked = (await handle.probeFreshness()).filesChecked;
       expect(tracked).toBeGreaterThan(0);
       expect(tracked).toBeLessThanOrEqual(MAX_EXTRACTOR_RESOURCE_CACHE_ENTRIES);
+      // Whatever else the adapter keeps, nothing has grown to one entry a file.
+      for (const kind of ['Map', 'Set', 'Array'] as const) {
+        expect([kind, after[kind]]).toEqual([kind, Math.min(after[kind], before[kind])]);
+      }
     },
     60_000,
   );

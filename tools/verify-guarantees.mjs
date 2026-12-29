@@ -426,6 +426,20 @@ export const GUARANTEES = [
     proof: 'keeps at most the capped number of session files in memory',
   },
   {
+    id: 'memory-every-file-kept',
+    rule: 'A capture adapter keeps nothing else that grows by one entry for every session file.',
+    where: AGENTS_MEMORY,
+    violation: [
+      atStart(
+        SHARED,
+        'createBoundedResourceCache',
+        `${ALWAYS} { const bounded = new BoundedLruMap<string, V>(MAX_EXTRACTOR_RESOURCE_CACHE_ENTRIES); const every = new Map<string, V>(); const set = bounded.set.bind(bounded); bounded.set = (key, value) => { every.set(key, value); return set(key, value); }; return bounded; }`,
+      ),
+    ],
+    tests: [MEMORY],
+    proof: 'keeps at most the capped number of session files in memory',
+  },
+  {
     id: 'memory-boot-scan',
     rule: 'Startup handles each session file as it is found; it does not list the tree first.',
     where: AGENTS_MEMORY,
