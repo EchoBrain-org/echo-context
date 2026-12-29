@@ -55,12 +55,6 @@ describe('startMcpServer', () => {
     expect(handle.url).toBe(`http://127.0.0.1:${handle.port}/mcp`);
   });
 
-  it('binds only to 127.0.0.1 (no 0.0.0.0)', async () => {
-    const storage = new MemoryStorage();
-    handle = await startMcpServer(storage, { port: 0 });
-    expect(handle.url.startsWith('http://127.0.0.1:')).toBe(true);
-  });
-
   it('lists echo_ping via tools/list', async () => {
     const storage = new MemoryStorage();
     handle = await startMcpServer(storage, { port: 0 });

@@ -44,7 +44,7 @@ function readPort(env: NodeJS.ProcessEnv): number {
   return port;
 }
 
-function assertLoopbackHost(host: string): void {
+export function assertLoopbackHost(host: string): void {
   if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') {
     throw new Error('ECHO Context only binds to a loopback host');
   }

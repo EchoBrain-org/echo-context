@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createServer, type Server as HttpServer } from 'node:http';
 import { createLogger } from '../logging/index.js';
+import { assertLoopbackHost } from '../runtime/config.js';
 import {
   HealthTracker,
   type HealthSnapshot,
@@ -181,6 +182,8 @@ export async function startMcpServer(
   options: StartMcpServerOptions = {},
 ): Promise<McpServerHandle> {
   const host = options.host ?? '127.0.0.1';
+  // Checked where the socket is opened, so no caller can listen elsewhere.
+  assertLoopbackHost(host);
   const requestedPort = options.port ?? 38478;
   const defaultHealthTracker = new HealthTracker({ initialStatus: 'healthy' });
   const healthSnapshotProvider =
