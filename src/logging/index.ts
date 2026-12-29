@@ -23,7 +23,7 @@ const LEVEL_ORDER: Record<LogLevel, number> = {
 };
 
 function resolveThreshold(): LogLevel {
-  const raw = process.env.ECHO_LOG_LEVEL;
+  const raw = process.env.ECHO_CONTEXT_LOG_LEVEL;
   if (raw && Object.prototype.hasOwnProperty.call(LEVEL_ORDER, raw)) {
     return raw as LogLevel;
   }

@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { realpath, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, parse, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -148,10 +149,8 @@ async function hasProjectAnchor(dir: string): Promise<boolean> {
 }
 
 async function resolvedHome(): Promise<string | null> {
-  const home = process.env['HOME'];
-  if (home === undefined || home.length === 0) return null;
   try {
-    return normalize(await realpath(home));
+    return normalize(await realpath(homedir()));
   } catch {
     return null;
   }
