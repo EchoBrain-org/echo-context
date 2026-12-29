@@ -7,8 +7,8 @@
       "path": "eslint.config.mjs"
     },
     {
-      "blob_oid": "aaf882fd6416ced29a6c7ba4a102029988a7f89d",
-      "content_sha256": "2a2240c0841f369b4c79547529b7fac16636902820c5462c48080014f0391b4c",
+      "blob_oid": "a11a5fd1ddba8bb6275aa0a52be06908d2861fac",
+      "content_sha256": "b82cc195069425a597fc98df2c05f2d1e0588460c8bc5a85c698e9d451c3f50b",
       "mode": "100644",
       "path": "tools/audit-pinned-extraction.mjs"
     },
@@ -37,8 +37,8 @@
       "path": "tools/canonical-json.mjs"
     },
     {
-      "blob_oid": "80a1897f6b20591a5b1d4f2b7366451ad4c8f51f",
-      "content_sha256": "e20e48806507d4658e52acc143e8adef1abb2c849dddf37e045af7ac0379cbb5",
+      "blob_oid": "1bbef4a8c8fe2856d1876e79475763bd58649c7e",
+      "content_sha256": "9baa65fa16d08592dc2dc7a8dacc153d55f1303c0381b22e01442622cff8edec",
       "mode": "100644",
       "path": "tools/check-parity.mjs"
     },
@@ -61,8 +61,8 @@
       "path": "tools/dogfooding/journal-client.mjs"
     },
     {
-      "blob_oid": "a4b68161d5a447b52c3e66cff4b325ed1bc459d2",
-      "content_sha256": "6b33c7f77f2dc36ccd60bd0c725307c37ddd67629b39b9ccc6b5624846abd41e",
+      "blob_oid": "6df1d26efc536aeb042d2fba9fccfdd421263aec",
+      "content_sha256": "7dadfdb0fa024a1d7155e0ac994d705b7d48830d439cd71ec9ea7304ba99a171",
       "mode": "100644",
       "path": "tools/emit-source-inventory.mjs"
     },
@@ -79,8 +79,8 @@
       "path": "tools/fresh-clone-cleanup.mjs"
     },
     {
-      "blob_oid": "2bc84e2af50da93f81a79eb95731dad6e49f179b",
-      "content_sha256": "146ec6213fc51e744eb262d2b03490a8056826c59d25e8179f08cce70a3255f0",
+      "blob_oid": "b4d6891858f4cf95da189471fb077bd89b4ad751",
+      "content_sha256": "6593d0ad7b474d6052e5609bd2a7f79c0ef5e3a11eea3321eff690e836c96852",
       "mode": "100644",
       "path": "tools/fresh-clone-verifier.mjs"
     },
@@ -91,8 +91,8 @@
       "path": "tools/generate-extraction-baseline.mjs"
     },
     {
-      "blob_oid": "afc002a8cc11557dc1b74a8b7d488987a4a09c5d",
-      "content_sha256": "8f4f53381689e1eabb334643e20ec7785245587fc00b8f73a65b3108ba4804e7",
+      "blob_oid": "20608b08d3b7693eb4f168d737e36498d9c7262c",
+      "content_sha256": "5de9928c0ae75f69c5e7c80a4e12eafef9d9c75dd9682285f64db3fa8d158316",
       "mode": "100755",
       "path": "tools/install-gitleaks.sh"
     },
@@ -109,8 +109,8 @@
       "path": "tools/prefetch-secret-scan-refs.mjs"
     },
     {
-      "blob_oid": "1c2cfed0f59a1ae9d99ea6f5e474a779439dfafd",
-      "content_sha256": "df6039237b098a3a2c39bc4ad015ac85230ec1dd0365a249eb61cc29c075d282",
+      "blob_oid": "0878a636da63092750cbce7eab8cafd6d70b6e43",
+      "content_sha256": "35950864c170e1107ad247bceed9e0f40a7be4d174cd2b60cefa0cd8ff785252",
       "mode": "100644",
       "path": "tools/repository-bootstrap-gate.mjs"
     },
@@ -151,8 +151,8 @@
       "path": "tools/sync-agent-instructions.mjs"
     },
     {
-      "blob_oid": "fc02e1441158fd9fbb64f4ca04eca160f0a25fe8",
-      "content_sha256": "6d49e01418832f99a7526a2f1f2442c462513caf1a51f89a79c0303b9a944e42",
+      "blob_oid": "cf7a5f28208cd5248a1b181a59780dac81f152e9",
+      "content_sha256": "a7a8a582b91fadb395fe383ae3a244e7022fe67a754b67d2ef94e58297f49400",
       "mode": "100644",
       "path": "tools/verify-context-tools.mjs"
     },
