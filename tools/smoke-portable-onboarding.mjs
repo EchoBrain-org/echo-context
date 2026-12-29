@@ -127,7 +127,7 @@ export function validatePackMetadata(value) {
   return result;
 }
 
-async function freePort() {
+export async function freePort() {
   const server = createServer();
   await new Promise((resolveListen, reject) => {
     server.once('error', reject);
@@ -188,7 +188,7 @@ async function waitForHealth(baseUrl, version, child, daemonError) {
   throw new Error(`daemon health timeout: ${last}; stderr=${daemonError()}`);
 }
 
-async function rpc(baseUrl, method, params) {
+export async function rpc(baseUrl, method, params) {
   const response = await fetch(`${baseUrl}/mcp`, {
     method: 'POST',
     headers: {
@@ -296,7 +296,7 @@ async function stopDaemon(child, { tolerateExited = false } = {}) {
   return windows ? 'forced-process-termination' : 'graceful-sigterm';
 }
 
-function codexFixture(marker, cwd) {
+export function codexFixture(marker, cwd) {
   return [
     {
       timestamp: '2026-08-03T20:00:00.000Z',
@@ -339,7 +339,7 @@ function codexFixture(marker, cwd) {
   ];
 }
 
-function claudeFixture(marker, cwd) {
+export function claudeFixture(marker, cwd) {
   const sessionId = '019f5f43-20f0-7000-8000-000000000002';
   return [
     {
