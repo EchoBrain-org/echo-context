@@ -67,8 +67,8 @@
       "path": "tools/emit-source-inventory.mjs"
     },
     {
-      "blob_oid": "f6c2aadd5254a82c9d4e507dfe260096d4b503db",
-      "content_sha256": "7181c2a7e64105ad36c08a74f1c58a5a5737b4630c389bb16b98398606183f6b",
+      "blob_oid": "e4fac62b39e41503bd7c4bf16ad68082483a42b0",
+      "content_sha256": "5d311b954ae612882af8964c7ef49bb8101c3e3d07604d9ddbcd32e3e56b1d06",
       "mode": "100644",
       "path": "tools/fake-launchctl.mjs"
     },
@@ -163,14 +163,14 @@
       "path": "tools/verify-context-tools.mjs"
     },
     {
-      "blob_oid": "6d66d7c4786805a6af0d4524a65a79d85b43d8ca",
-      "content_sha256": "8a42d6d0ef1a30ac36dd283296a2d861a71466e3189c8f586b9e8880c566e152",
+      "blob_oid": "e52c957c8b059911124dc150361da09745f4f244",
+      "content_sha256": "78941889af6ddc962048c1175df0affe9032ac59a4b7f9a71027a9bd1ece0b78",
       "mode": "100644",
       "path": "tools/verify-guarantees.mjs"
     },
     {
-      "blob_oid": "137945f30ddbc76c05711a7600fc8e7f13959ec2",
-      "content_sha256": "72478cf70a6f7cbcac6b756c50cc8710022cdad4e4d66a5cbb88e1c85634d17a",
+      "blob_oid": "88b5621f49013d749b81997282440d23881a1aa6",
+      "content_sha256": "ecb668d3c693c8ff054dce840b395adc1239d37bea830e2ed421f37573b470c4",
       "mode": "100644",
       "path": "tools/verify-operator-commands.mjs"
     },
