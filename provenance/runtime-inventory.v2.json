@@ -67,6 +67,12 @@
       "path": "tools/emit-source-inventory.mjs"
     },
     {
+      "blob_oid": "f6c2aadd5254a82c9d4e507dfe260096d4b503db",
+      "content_sha256": "7181c2a7e64105ad36c08a74f1c58a5a5737b4630c389bb16b98398606183f6b",
+      "mode": "100644",
+      "path": "tools/fake-launchctl.mjs"
+    },
+    {
       "blob_oid": "bda929d0e3a41656c286dd38521f387fc9806fb1",
       "content_sha256": "431fbcb6922466839abe0436594b98ce67e58030149944df0a9383c9ee57fcd4",
       "mode": "100755",
@@ -139,8 +145,8 @@
       "path": "tools/smoke-package.mjs"
     },
     {
-      "blob_oid": "6f708a52df1faf682526843d9b801a1c21047264",
-      "content_sha256": "4550a099abf172344b94d5807dc90e37c41e45aaa1a9a47693d9101aba6bdaa3",
+      "blob_oid": "95b10c0eba8dd4c2ca4efa654e44cc1499b70acd",
+      "content_sha256": "c413177065cbb3f775a8b7060a8f702d186f626e63384cfb9327b7fb14e4bfd8",
       "mode": "100644",
       "path": "tools/smoke-portable-onboarding.mjs"
     },
@@ -155,6 +161,18 @@
       "content_sha256": "6d49e01418832f99a7526a2f1f2442c462513caf1a51f89a79c0303b9a944e42",
       "mode": "100644",
       "path": "tools/verify-context-tools.mjs"
+    },
+    {
+      "blob_oid": "6d66d7c4786805a6af0d4524a65a79d85b43d8ca",
+      "content_sha256": "8a42d6d0ef1a30ac36dd283296a2d861a71466e3189c8f586b9e8880c566e152",
+      "mode": "100644",
+      "path": "tools/verify-guarantees.mjs"
+    },
+    {
+      "blob_oid": "137945f30ddbc76c05711a7600fc8e7f13959ec2",
+      "content_sha256": "72478cf70a6f7cbcac6b756c50cc8710022cdad4e4d66a5cbb88e1c85634d17a",
+      "mode": "100644",
+      "path": "tools/verify-operator-commands.mjs"
     },
     {
       "blob_oid": "65693f7c6d098ec68ebf10c6098ec83b23182f04",
@@ -6099,7 +6117,7 @@
       "version": "3.25.2"
     }
   ],
-  "package_json_sha256": "4dd3e1699f2132724d021c7fa43e26ced307a4ba4bffeafeeed19b04b9a7d296",
+  "package_json_sha256": "f2d01132dc531c333443b337b565414e640a4830ed619ad7f93a954d129a50f6",
   "schema": "runtime-inventory.v2",
   "scripts": [
     {
@@ -6279,6 +6297,14 @@
     },
     {
       "argv": [
+        "tools/verify-guarantees.mjs"
+      ],
+      "command": "node tools/verify-guarantees.mjs",
+      "executable": "node",
+      "name": "verify:guarantees"
+    },
+    {
+      "argv": [
         "tools/check-runtime-inventory.mjs",
         "--git-dir",
         ".git",
@@ -6290,6 +6316,14 @@
       "command": "node tools/check-runtime-inventory.mjs --git-dir .git --commit HEAD --manifest provenance/runtime-inventory.v2.json",
       "executable": "node",
       "name": "verify:inventory"
+    },
+    {
+      "argv": [
+        "tools/verify-operator-commands.mjs"
+      ],
+      "command": "node tools/verify-operator-commands.mjs",
+      "executable": "node",
+      "name": "verify:operator"
     }
   ],
   "system_helpers": [
