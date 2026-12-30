@@ -522,11 +522,13 @@ creates the database if there is none, writes the plist, starts the service and
 accepts it only when version, per-install nonce, artifact digest, receipt
 digest and database id all match for three consecutive probes, the launchd
 process owns the listening socket and the service reports `healthy` or
-`catching_up`. After that, every start re-hashes the
-package's own files against the digest in the plist and checks the database
-id; the receipt, the tarball, Node and the rest of the installed tree are
-verified by `install` and `upgrade`, not at each start, so a release's tarball
-may be tidied away once it is installed. A database an older version left is first
+`catching_up`. After that, every start verifies the
+release against the receipt its plist names (the package's own files, the Node
+executable's path and version, and every file of the installed prefix, the
+bundled dependencies and the native SQLite binary among them) and checks the
+database id; a changed file anywhere in the prefix keeps the service from
+starting. Only the tarball is left to `install` and `upgrade`, so it may be
+tidied away once the release is installed. A database an older version left is first
 backed up to `<home>/backup/context.before-install.db`, checked, and then
 migrated. Runtime options (`--home`, `--db`, `--port`) and capture options
 (`--no-capture-codex`, `--no-capture-claude`, the two session-folder options)

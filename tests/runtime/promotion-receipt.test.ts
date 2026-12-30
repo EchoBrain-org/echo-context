@@ -68,6 +68,9 @@ describe("promotion receipt", () => {
         digest: sha256(JSON.stringify(manifestBody)),
       })}\n`,
     );
+    // A bundled dependency: in the installed tree, not among the package's own files.
+    mkdirSync(join(packageRoot, "node_modules", "dependency"), { recursive: true });
+    writeFileSync(join(packageRoot, "node_modules", "dependency", "index.js"), "export {};\n");
     mkdirSync(join(prefix, "bin"), { recursive: true });
     symlinkSync(
       "../lib/node_modules/echo-context/dist/cli.js",
@@ -145,6 +148,31 @@ describe("promotion receipt", () => {
         expectedPromotionReceiptDigest: value.receiptDigest,
       }),
     ).toThrow(/tarball digest/);
+  });
+
+  describe("as a start checks it, without the tarball", () => {
+    const atStart = (value: ReturnType<typeof fixture>) => () =>
+      verifyPromotionReceipt({
+        startPath: value.cliPath,
+        expectedArtifactDigest: value.receipt.artifactDigest,
+        expectedPromotionReceiptDigest: value.receiptDigest,
+        tarball: false,
+      });
+
+    it("accepts a release whose tarball was tidied away", () => {
+      const value = fixture();
+      rmSync(value.receipt.artifact);
+      expect(atStart(value)).not.toThrow();
+    });
+
+    it("rejects a changed file of a bundled dependency", () => {
+      const value = fixture();
+      writeFileSync(
+        join(value.packageRoot, "node_modules", "dependency", "index.js"),
+        "export {};;\n",
+      );
+      expect(atStart(value)).toThrow(/installed tree/);
+    });
   });
 
   it("rejects unknown receipt fields under a newly supplied byte digest", () => {

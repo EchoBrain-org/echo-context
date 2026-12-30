@@ -337,11 +337,16 @@ function assertRealPath(
   }
 }
 
+/** Verify the release `startPath` belongs to against its promotion receipt:
+ * the package's own files, the Node it runs under, every file of the
+ * installed prefix and, unless `tarball` is false, the tarball it was
+ * installed from. A start leaves the tarball out, so it may be tidied away. */
 export function verifyPromotionReceipt(input: {
   startPath: string;
   cliPath?: string;
   expectedArtifactDigest: string;
   expectedPromotionReceiptDigest: string;
+  tarball?: boolean;
 }): VerifiedPromotionReceipt {
   if (!SHA256_RE.test(input.expectedArtifactDigest)) {
     throw new Error(
@@ -401,11 +406,13 @@ export function verifyPromotionReceipt(input: {
       "running Node version does not match the promotion receipt",
     );
   }
-  const artifactPath = realpathSync(receipt.artifact);
-  assertRealPath(receipt.artifact, artifactPath, "artifact");
-  const artifactFile = digestRegularFile(artifactPath);
-  if (artifactFile.digest !== receipt.artifactSha256) {
-    throw new Error("promotion receipt package tarball digest mismatch");
+  if (input.tarball !== false) {
+    const artifactPath = realpathSync(receipt.artifact);
+    assertRealPath(receipt.artifact, artifactPath, "artifact");
+    const artifactFile = digestRegularFile(artifactPath);
+    if (artifactFile.digest !== receipt.artifactSha256) {
+      throw new Error("promotion receipt package tarball digest mismatch");
+    }
   }
   const installedTree = digestPromotionInstalledTree(located.prefix);
   if (

@@ -10,9 +10,24 @@ import { readDatabaseId } from '../../src/storage/database-id.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 import { ECHO_CONTEXT_VERSION } from '../../src/version.js';
 
-// The package files here digest to 'a' repeated; their own test covers the hashing.
-vi.mock('../../src/runtime/artifact-identity.js', () => ({
-  verifyRuntimeArtifact: () => ({ digest: 'a'.repeat(64), packageVersion: ECHO_CONTEXT_VERSION }),
+// The release here digests to 'a' repeated; its own tests cover the hashing.
+const release = vi.hoisted(() => ({ treeChanged: false, checks: [] as unknown[] }));
+vi.mock('../../src/runtime/promotion-receipt.js', () => ({
+  verifyPromotionReceipt: (input: {
+    expectedArtifactDigest: string;
+    expectedPromotionReceiptDigest: string;
+    tarball?: boolean;
+  }) => {
+    release.checks.push(input.tarball);
+    if (input.expectedArtifactDigest !== 'a'.repeat(64)) {
+      throw new Error('promotion receipt artifact digest mismatch');
+    }
+    if (release.treeChanged) throw new Error('installed tree does not match the promotion receipt');
+    return {
+      receipt: { version: ECHO_CONTEXT_VERSION, artifactDigest: input.expectedArtifactDigest },
+      receiptDigest: input.expectedPromotionReceiptDigest,
+    };
+  },
 }));
 
 const fileDigest = (path: string): string =>
@@ -95,8 +110,22 @@ describe('database identity', () => {
     const installedWith = { ...config.identity, artifactDigest: 'b'.repeat(64) };
 
     await expect(startContextRuntime({ ...config, identity: installedWith })).rejects.toThrow(
-      /the package files are not the artifact this service was installed with/,
+      /this release is not the one this service was installed with.*artifact digest mismatch/,
     );
+  });
+
+  it('refuses to start when a file of the installed tree has changed, and needs no tarball', async () => {
+    const config = managedConfig();
+    release.checks.length = 0;
+    release.treeChanged = true;
+    try {
+      await expect(startContextRuntime(config)).rejects.toThrow(
+        /this release is not the one this service was installed with.*installed tree/,
+      );
+    } finally {
+      release.treeChanged = false;
+    }
+    expect(release.checks).toEqual([false]);
   });
 
   it('refuses a database from before the id without migrating it', async () => {

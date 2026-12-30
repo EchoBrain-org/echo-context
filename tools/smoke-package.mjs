@@ -366,8 +366,8 @@ try {
     expectedPromotionReceiptDigest: promotionReceiptDigest,
   });
 
-  // Restart once under the exact launch identity: the daemon re-hashes its
-  // own files against the artifact digest and checks the database id.
+  // Restart once under the exact launch identity: the daemon verifies the
+  // installed tree against the receipt and checks the database id.
   const exactNonce = randomUUID();
   const databaseId = imported.readDatabaseId(dbPath);
   stderr = '';

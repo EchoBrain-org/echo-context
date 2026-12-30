@@ -19,7 +19,7 @@ import {
   type DatabaseAuthorityLock,
 } from './database-authority.js';
 import { readDatabaseId } from '../storage/database-id.js';
-import { verifyRuntimeArtifact } from './artifact-identity.js';
+import { verifyPromotionReceipt } from './promotion-receipt.js';
 import { createCaptureAdapterRunner } from './capture-adapter-runner.js';
 
 const log = createLogger('runtime.context');
@@ -67,17 +67,27 @@ export async function startContextRuntime(
   }
   const { artifactDigest, promotionReceiptDigest } = config.identity;
   if (exactLaunch) {
-    // install and upgrade verified the receipt, the tarball, Node and the
-    // installed tree. A start re-hashes the package's own files, so the
-    // digest health reports is of the code that is running.
-    const running = verifyRuntimeArtifact(fileURLToPath(import.meta.url));
-    if (running.digest !== artifactDigest || running.packageVersion !== ECHO_CONTEXT_VERSION) {
+    // Every start re-hashes the package's own files and the whole installed
+    // tree, bundled dependencies and native binary included, against the
+    // receipt its plist names. Only the tarball is left to install and upgrade.
+    let version: string;
+    try {
+      version = verifyPromotionReceipt({
+        startPath: fileURLToPath(import.meta.url),
+        expectedArtifactDigest: artifactDigest as string,
+        expectedPromotionReceiptDigest: promotionReceiptDigest as string,
+        tarball: false,
+      }).receipt.version;
+    } catch (err) {
       throw new Error(
-        `the package files are not the artifact this service was installed with ` +
-          `(they digest to ${running.digest}, the service expects ${artifactDigest}); ` +
-          `install the reviewed release again: its install --replace with its two digests ` +
-          `(and --label for another label) keeps this service's port and database`,
+        `this release is not the one this service was installed with: ` +
+          `${(err as Error).message}; install the reviewed release again: its install ` +
+          `--replace with its two digests (and --label for another label) keeps this ` +
+          `service's port and database`,
       );
+    }
+    if (version !== ECHO_CONTEXT_VERSION) {
+      throw new Error('verified package version does not match runtime version');
     }
   }
   const databaseId = config.identity.databaseId;
