@@ -1,0 +1,114 @@
+import { createHash } from 'node:crypto';
+import {
+  closeSync,
+  existsSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import Database from 'better-sqlite3';
+import { leaveUnmergedLog } from '../fixtures/database-files.js';
+import { backupDatabase, readDatabaseState, restoreDatabase } from '../../src/storage/backup.js';
+import { SqliteStorage } from '../../src/storage/sqlite.js';
+
+describe('backing a database up and restoring it', () => {
+  const roots: string[] = [];
+  afterEach(() => {
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  async function database(events: number): Promise<{ db: string; backup: string }> {
+    const root = mkdtempSync(join(tmpdir(), 'echo-context-backup-'));
+    roots.push(root);
+    const db = join(root, 'context.db');
+    const store = new SqliteStorage(db);
+    for (let index = 0; index < events; index += 1) {
+      await store.append({
+        source: 'fs:/tmp/session.jsonl',
+        timestamp: `2026-07-20T12:00:${String(index).padStart(2, '0')}.000Z`,
+        content: `turn ${index} ${'x'.repeat(2_000)}`,
+      });
+    }
+    store.close();
+    return { db, backup: join(root, 'backup.db') };
+  }
+  const sha = (path: string): string =>
+    createHash('sha256').update(readFileSync(path)).digest('hex');
+
+  it('copies the database, checks the copy, and leaves nothing half-made beside it', async () => {
+    const { db, backup } = await database(5);
+
+    const held = await backupDatabase(db, backup);
+
+    expect(held).toEqual(readDatabaseState(db, { check: true }));
+    expect(readDatabaseState(backup, { check: true })).toEqual(held);
+    expect(held.events).toBe(5);
+    expect(existsSync(`${backup}.partial`)).toBe(false);
+  });
+
+  it('includes what a killed daemon left only in its write-ahead log', async () => {
+    const { db, backup } = await database(2);
+    leaveUnmergedLog(db, 'only-in-wal');
+
+    await backupDatabase(db, backup);
+
+    const copy = new Database(backup, { readonly: true });
+    expect(
+      copy.prepare("SELECT count(*) AS n FROM events WHERE id = 'only-in-wal'").get(),
+    ).toEqual({ n: 1 });
+    copy.close();
+  });
+
+  it('restores into the file that is there: the same inode, the backup\'s content', async () => {
+    const { db, backup } = await database(3);
+    const held = await backupDatabase(db, backup);
+    const inode = statSync(db).ino;
+    leaveUnmergedLog(db, 'written-after-the-backup');
+
+    const restored = await restoreDatabase(backup, db, held);
+
+    expect(restored).toEqual(held);
+    expect(statSync(db).ino).toBe(inode);
+    const after = new Database(db, { readonly: true });
+    expect(
+      after.prepare("SELECT count(*) AS n FROM events WHERE id = 'written-after-the-backup'").get(),
+    ).toEqual({ n: 0 });
+    after.close();
+  });
+
+  it('will not restore a backup that fails SQLite\'s check, and leaves the database as it was', async () => {
+    const { db, backup } = await database(40);
+    const held = await backupDatabase(db, backup);
+    // A block of the backup lost: zeros over the middle of the file.
+    const fd = openSync(backup, 'r+');
+    writeSync(fd, Buffer.alloc(8_192), 0, 8_192, Math.floor(statSync(backup).size / 2 / 4_096) * 4_096);
+    closeSync(fd);
+    const before = sha(db);
+
+    await expect(restoreDatabase(backup, db, held)).rejects.toThrow(/quick_check|malformed/);
+    expect(sha(db)).toBe(before);
+  });
+
+  it('will not restore a backup that is not the one that was recorded', async () => {
+    const { db, backup } = await database(3);
+    const held = await backupDatabase(db, backup);
+    const store = new SqliteStorage(db);
+    await store.append({
+      source: 'fs:/tmp/session.jsonl',
+      timestamp: '2026-07-21T12:00:00.000Z',
+      content: 'later',
+    });
+    store.close();
+    await backupDatabase(db, backup);
+    const before = sha(db);
+
+    await expect(restoreDatabase(backup, db, held)).rejects.toThrow(/is not the backup that was recorded/);
+    expect(sha(db)).toBe(before);
+  });
+});

@@ -71,13 +71,14 @@ const PROJECT = 'src/project-identity.ts';
 const SOURCE_APP = 'src/source-app.ts';
 const APP_MIGRATION = 'src/storage/migrations/0007_source_app.sql';
 const DATABASE_ID = 'src/storage/database-id.ts';
+const UPGRADE = 'src/runtime/upgrade.ts';
+const BACKUP = 'src/storage/backup.ts';
 
 const G = 'tests/guarantees/';
 const LOOPBACK = `${G}loopback-only.test.ts`;
 const LOGS = `${G}no-content-in-logs.test.ts`;
 const CONFIG = `${G}configuration-surface.test.ts`;
 const PLIST = `${G}plist-environment.test.ts`;
-const COPY = `${G}legacy-copy-read-only.test.ts`;
 const MEMORY = `${G}bounded-capture-memory.test.ts`;
 const LEDGER = `${G}ledger-append-only.test.ts`;
 const BUDGETS = 'tests/storage/sqlite-budgets.test.ts';
@@ -93,16 +94,13 @@ const SCANS = 'tests/mcp/sparse-storage-consumers.test.ts';
 const MATCH = 'tests/mcp/wire-shape/match.test.ts';
 const CLAUDE_CAPTURE = 'tests/capture/extractors/claude-code.test.ts';
 const SAME_TURN = 'tests/capture/extractors/same-turn.test.ts';
-const COMMANDS = 'tests/runtime/launchd-commands.test.ts';
-const REFUSALS = 'tests/runtime/launchd-refusals.test.ts';
-const FAILURES = 'tests/runtime/launchd-failures.test.ts';
-const CUTOVER_STEPS = 'tests/runtime/launchd-cutover-interruptions.test.ts';
-const ROLLBACK_STEPS = 'tests/runtime/launchd-rollback-interruptions.test.ts';
+const UPGRADES = 'tests/runtime/upgrade.test.ts';
+const INSTALLS = 'tests/runtime/install.test.ts';
+const BACKUPS = 'tests/storage/backup.test.ts';
 
 const AGENTS_LOOPBACK = 'AGENTS.md: "The runtime binds loopback only"';
 const AGENTS_LOGS = 'AGENTS.md: "Never put product credentials in this package, its plist, logs, or evidence"';
 const AGENTS_CONFIG = 'AGENTS.md: "reads only `ECHO_CONTEXT_*` configuration"';
-const AGENTS_COPY = 'AGENTS.md: "Copy legacy SQLite state read-only … preserve the old database and LaunchAgent"';
 const AGENTS_MEMORY = 'AGENTS.md: "Keep query/startup memory bounded regardless of database or source-history size"';
 const AGENTS_CHECKPOINT = 'AGENTS.md: "New capture adapters need durable checkpoints and capped/coalesced work"';
 const AGENTS_FAILBACK = 'AGENTS.md: "fail back automatically before claiming health"';
@@ -317,18 +315,18 @@ export const GUARANTEES = [
     proof: 'is exactly the document below',
   },
   {
-    id: 'receipt-credential',
-    rule: 'A cutover receipt records the failure, not the shell environment.',
+    id: 'record-credential',
+    rule: 'An upgrade record holds the failure, not the shell environment.',
     where: AGENTS_LOGS,
     violation: [
       text(
-        LAUNCHD,
-        "      status: acceptance === 'legacy' ? 'cutover_failed' : 'cutover_ambiguous',\n      updatedAt: new Date().toISOString(),\n      lastError: errorMessage(err),",
-        "      status: acceptance === 'legacy' ? 'cutover_failed' : 'cutover_ambiguous',\n      updatedAt: new Date().toISOString(),\n      lastError: `${errorMessage(err)} env=${JSON.stringify(process.env)}`,",
+        UPGRADE,
+        '      record.error = errorMessage(err);',
+        '      record.error = `${errorMessage(err)} env=${JSON.stringify(process.env)}`;',
       ),
     ],
-    tests: [FAILURES],
-    proof: 'stops a new service that never becomes healthy',
+    tests: [UPGRADES],
+    proof: 'writes no credential of the installing shell',
   },
   {
     id: 'codex-remote-token',
@@ -367,49 +365,7 @@ export const GUARANTEES = [
     proof: 'reads the process environment nowhere else',
   },
 
-  // The old database and the ledger.
-  {
-    id: 'copy-source-opened-read-write',
-    rule: 'Copying a legacy database leaves its files byte-identical, even after a crash left a write-ahead log.',
-    where: AGENTS_COPY,
-    violation: [
-      text(
-        'src/migration/copy-database.ts',
-        'new Database(source, { readonly: true, fileMustExist: true })',
-        'new Database(source, { fileMustExist: true })',
-      ),
-    ],
-    tests: [COPY],
-    proof: 'unmerged write-ahead log',
-  },
-  {
-    id: 'copy-writes-to-source',
-    rule: 'Copying a legacy database never changes its schema or rows.',
-    where: AGENTS_COPY,
-    violation: [
-      text(
-        'src/migration/copy-database.ts',
-        'sourceDb = new Database(source, { readonly: true, fileMustExist: true });',
-        "sourceDb = new Database(source, { fileMustExist: true });\n    sourceDb.exec('CREATE TABLE IF NOT EXISTS touched_by_copy (x)');",
-      ),
-    ],
-    tests: [COPY],
-    proof: 'cleanly closed source',
-  },
-  {
-    id: 'cutover-old-database',
-    rule: 'A cutover never writes to the old database, its write-ahead log included.',
-    where: AGENTS_COPY,
-    violation: [
-      atStart(
-        'src/runtime/authority-receipt.ts',
-        'readDatabaseWatermark',
-        "{ const writer = new Database($0, { fileMustExist: true }); writer.pragma('wal_checkpoint(TRUNCATE)'); writer.close(); }",
-      ),
-    ],
-    tests: [FAILURES],
-    proof: 'does not write to the old database during a cutover',
-  },
+  // The ledger.
   {
     id: 'ledger-replay-overwrites',
     rule: 'A replayed event never replaces its stored row: the first write wins.',
@@ -1356,11 +1312,11 @@ export const GUARANTEES = [
   },
   {
     id: 'same-port-agent-refused',
-    rule: 'Install and cutover are refused while another agent of this package that names the port is loaded.',
+    rule: 'Install and upgrade are refused while another agent of this package that names the port can start or is loaded.',
     where: OWNER_UPGRADE,
     violation: [atStart(LAUNCHD, 'assertNoOtherAgentOnPort', `${ALWAYS} return;`)],
-    tests: [REFUSALS],
-    proof: 'refuses a cutover while a third agent is disabled but still loaded',
+    tests: [UPGRADES],
+    proof: 'refuses while a third agent is disabled but still loaded',
   },
   {
     id: 'migration-race',
@@ -1378,142 +1334,188 @@ export const GUARANTEES = [
   },
   {
     id: 'one-agent-enabled',
-    rule: 'After authority moves, only the agent that holds it starts at login.',
+    rule: 'Wherever an upgrade stops, at most one agent of this package starts at the next login.',
     where: OWNER_UPGRADE,
     violation: [atStart(LAUNCHD, 'disableLaunchdAgent', `${ALWAYS} return;`)],
-    tests: [COMMANDS],
-    proof: 'leaves one agent able to start after a cutover',
+    tests: [UPGRADES],
+    proof: 'an upgrade adopting a versioned label is finished by running it again',
+  },
+  {
+    id: 'upgrade-backup-first',
+    rule: 'An upgrade does not write the database before a verified backup of it is on disk.',
+    where: OWNER_UPGRADE,
+    violation: [atStart(BACKUP, 'backupDatabase', `${ALWAYS} return readDatabaseState($0, { check: false });`)],
+    tests: [UPGRADES],
+    proof: 'takes the backup before it writes the database',
+  },
+  {
+    id: 'upgrade-needs-backup',
+    rule: 'An upgrade whose backup cannot be taken does not migrate.',
+    where: OWNER_UPGRADE,
+    violation: [
+      text(
+        UPGRADE,
+        'record.backup.holds = await backupDatabase(record.databasePath, record.backup.path);',
+        'record.backup.holds = await backupDatabase(record.databasePath, record.backup.path).catch(() =>\n        readDatabaseState(record.databasePath, { check: false }),\n      );',
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'does not migrate when the backup cannot be taken',
+  },
+  {
+    id: 'backup-writable-before-stop',
+    rule: 'An upgrade whose backup folder cannot be written is refused while the service still runs.',
+    where: OWNER_UPGRADE,
+    violation: [atStart(UPGRADE, 'assertBackupCanBeTaken', `${ALWAYS} return;`)],
+    tests: [UPGRADES],
+    proof: 'refuses, with the service still running, when the backup cannot be written',
+  },
+  {
+    id: 'backup-checked',
+    rule: 'A backup is restored only after it passes SQLite\'s check.',
+    where: OWNER_UPGRADE,
+    violation: [atStart(BACKUP, 'readDatabaseState', `${ALWAYS} $1 = { check: false };`)],
+    tests: [BACKUPS],
+    proof: 'will not restore a backup that fails SQLite',
+  },
+  {
+    id: 'backup-recorded',
+    rule: 'A restore uses only the backup the upgrade recorded.',
+    where: OWNER_UPGRADE,
+    violation: [atStart(BACKUP, 'sameState', `${ALWAYS} return true;`)],
+    tests: [UPGRADES],
+    proof: 'will not restore from a backup that is not the one the upgrade took',
+  },
+  {
+    id: 'restore-keeps-file',
+    rule: 'A restore writes into the database file that is there, which earlier releases are bound to by inode.',
+    where: OWNER_UPGRADE,
+    violation: [
+      text(BACKUP, "import { chmodSync, closeSync, fsyncSync, openSync, renameSync, rmSync } from 'node:fs';", "import { chmodSync, closeSync, copyFileSync, fsyncSync, openSync, renameSync, rmSync } from 'node:fs';"),
+      text(
+        BACKUP,
+        '    await source.backup(dbPath);',
+        "    rmSync(dbPath);\n    for (const suffix of ['-wal', '-shm']) rmSync(`${dbPath}${suffix}`, { force: true });\n    copyFileSync(backupPath, dbPath);",
+      ),
+    ],
+    tests: [BACKUPS],
+    proof: 'restores into the file that is there',
+  },
+  {
+    id: 'upgrade-failure-restores',
+    rule: 'An upgrade whose new version fails ends with the old version on the database as it was backed up.',
+    where: AGENTS_FAILBACK,
+    violation: [atStart(BACKUP, 'restoreDatabase', `${ALWAYS} return $2;`)],
+    tests: [UPGRADES],
+    proof: 'puts the old version back when the new one is not healthy by the deadline',
+  },
+  {
+    id: 'upgrade-killed-settles',
+    rule: 'An upgrade killed at any step is finished by running it again: one daemon, a database it opens, the backup intact.',
+    where: OWNER_UPGRADE,
+    // Every step taken again from the start, the backup included.
+    violation: [atStart(UPGRADE, 'reached', `${ALWAYS} return false;`)],
+    tests: [UPGRADES],
+    proof: 'an upgrade in place is finished by running it again',
+  },
+  {
+    id: 'restore-killed-settles',
+    rule: 'A return to the old version that is killed is finished as a return, never as the upgrade.',
+    where: OWNER_UPGRADE,
+    violation: [text(UPGRADE, "  if (record.step !== 'restoring') writeRecord(record, 'restoring');\n", '')],
+    tests: [UPGRADES],
+    proof: 'a return to the old version is finished by running restore or upgrade again',
+  },
+  {
+    id: 'upgrade-other-artifact-refused',
+    rule: 'An upgrade that is part-way is not continued with another artifact.',
+    where: OWNER_UPGRADE,
+    violation: [text(UPGRADE, '      if (!sameArtifact) {', '      if (!sameArtifact && Date.now() < 0) {')],
+    tests: [UPGRADES],
+    proof: 'refuses another artifact while an upgrade is part-way',
+  },
+  {
+    id: 'upgrade-repeat-keeps-backup',
+    rule: 'An upgrade run again after it succeeded changes nothing, so the backup that leads back is kept.',
+    where: OWNER_UPGRADE,
+    violation: [
+      text(
+        UPGRADE,
+        "if (record?.step === 'done' && sameArtifact && existsSync(plistPathForLabel(label))) {",
+        "if (record?.step === 'done' && sameArtifact && existsSync(plistPathForLabel(label)) && Date.now() < 0) {",
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'changes nothing when run again after it succeeded',
+  },
+  {
+    id: 'backup-names-no-writer',
+    rule: 'A backup does not name the upgrading process as the database\'s writer, which the old version would refuse.',
+    where: OWNER_UPGRADE,
+    violation: [
+      text(
+        UPGRADE,
+        '      acquireDatabaseAuthority(record.databasePath)?.release();\n',
+        '      acquireDatabaseAuthority(record.databasePath);\n',
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'upgrades in place behind a verified backup',
+  },
+  {
+    id: 'install-backs-up-before-migrating',
+    rule: 'Install backs an older database up before it migrates it.',
+    where: OWNER_UPGRADE,
+    violation: [
+      text(
+        LAUNCHD,
+        '  if (schemaVersion === latest) return;\n',
+        '  if (schemaVersion === latest) return;\n  if (Date.now() > 0) {\n    new SqliteStorage(config.dbPath).close();\n    return;\n  }\n',
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'install creates a missing database, and backs an older one up before migrating it',
+  },
+  {
+    id: 'dependencies-pinned',
+    rule: 'The dependency versions installed from the tarball are the ones the shrinkwrap pins.',
+    where: 'Owner decision 6: "Preserve exact-artifact verification"',
+    violation: [atStart('tools/pinned-dependencies.mjs', 'differencesFromShrinkwrap', `${ALWAYS} return [];`)],
+    tests: ['tests/governance/pinned-dependencies.test.ts'],
+    proof: 'names a package installed at another version than the one pinned',
+  },
+  {
+    id: 'dependencies-bundled',
+    rule: 'The tarball holds its dependencies, so an install resolves none.',
+    where: 'Owner decision 6: "Preserve exact-artifact verification"',
+    violation: [text('package.json', '  "bundleDependencies": true,\n', '')],
+    tests: ['tests/governance/pinned-dependencies.test.ts'],
+    proof: 'bundles every dependency',
   },
   // At every step: each violation leaves the command's end state as it is and
   // only moves the disabling of one agent to after the enabling of the other.
-  {
-    id: 'one-agent-cutover-steps',
-    rule: 'Wherever a cutover stops, at most one launch agent is enabled.',
-    where: OWNER_UPGRADE,
-    violation: [
-      text(
-        LAUNCHD,
-        '        disableLaunchdAgent(options.legacyLabel);\n      },\n      startNext: async () => {\n',
-        '      },\n      startNext: async () => {\n',
-      ),
-      text(
-        LAUNCHD,
-        '        receiptPath = writeAuthorityReceipt(options.config.home, receipt);\n',
-        '        receiptPath = writeAuthorityReceipt(options.config.home, receipt);\n        disableLaunchdAgent(options.legacyLabel);\n',
-      ),
-    ],
-    tests: [CUTOVER_STEPS],
-    proof: 'a cutover leaves at most one agent able to start at every step',
-  },
-  {
-    id: 'one-agent-rollback-steps',
-    rule: 'Wherever a rollback stops, at most one launch agent is enabled.',
-    where: OWNER_UPGRADE,
-    violation: [
-      text(
-        LAUNCHD,
-        '        disableLaunchdAgent(nextLabel);\n      },\n      startLegacy: () =>\n',
-        '      },\n      startLegacy: () =>\n',
-      ),
-      text(
-        LAUNCHD,
-        "  if (nextAtRollback === undefined) {\n    throw transactionError(\n      'rollback',\n",
-        "  disableLaunchdAgent(nextLabel);\n  if (nextAtRollback === undefined) {\n    throw transactionError(\n      'rollback',\n",
-      ),
-    ],
-    tests: [ROLLBACK_STEPS],
-    proof: 'a rollback leaves at most one agent able to start at every step',
-  },
-  {
-    id: 'one-agent-recover-steps',
-    rule: 'Wherever a recover stops, at most one launch agent is enabled.',
-    where: OWNER_UPGRADE,
-    violation: [
-      text(
-        LAUNCHD,
-        '  disableLaunchdAgent(receipt.nextLabel);\n  if (receipt.legacyInitiallyRunning) {\n',
-        '  if (receipt.legacyInitiallyRunning) {\n',
-      ),
-      text(
-        LAUNCHD,
-        '  } else if (receipt.legacyInitiallyEnabled === false) {\n    disableLaunchdAgent(label);\n  }\n',
-        '  } else if (receipt.legacyInitiallyEnabled === false) {\n    disableLaunchdAgent(label);\n  }\n  disableLaunchdAgent(receipt.nextLabel);\n',
-      ),
-    ],
-    tests: [ROLLBACK_STEPS],
-    proof: 'recover itself leaves at most one agent able to start at every step',
-  },
-  {
-    id: 'one-agent-install',
-    rule: 'An install of the new agent is refused while the old one it would share a port with can still start.',
-    where: OWNER_UPGRADE,
-    // The receipt's legacy agent and the scan of every agent on the port each
-    // refuse it, so the violation removes both.
-    violation: [
-      text(
-        LAUNCHD,
-        '      !launchdAgentIsDisabled(supersedes.legacyLabel)\n',
-        '      !launchdAgentIsDisabled(supersedes.legacyLabel) &&\n      Date.now() < 0\n',
-      ),
-      atStart(LAUNCHD, 'assertNoOtherAgentOnPort', `${ALWAYS} return;`),
-    ],
-    tests: [CUTOVER_STEPS],
-    proof: 'after a rollback whose old service no longer starts, the operator returns to the new one',
-  },
-  {
-    id: 'recover-converges',
-    rule: 'Recover finishes when the old service already holds the port.',
-    where: OWNER_UPGRADE,
-    violation: [
-      atStart(
-        LAUNCHD,
-        'recoveryStopAccepted',
-        `${ALWAYS} return !$0.nextLoaded && !$0.nextRunning && $0.nextPid === null && $0.listenerOwnerPids.size === 0 && !$0.endpointReachable;`,
-      ),
-    ],
-    tests: [COMMANDS],
-    proof: 'recovers onto an old service that was slow to come back',
-  },
   {
     id: 'service-restarts',
     rule: 'An installed service starts at login and again after a crash.',
     where: OWNER_UPGRADE,
     violation: [text(LAUNCHD, '    <key>RunAtLoad</key>\n    <true/>\n', '')],
-    tests: [FAILURES],
+    tests: [INSTALLS],
     proof: 'starts an installed agent again at login and after a crash',
   },
 
-  // Cutover, install, rollback: failing back.
-  {
-    id: 'cutover-fail-back',
-    rule: 'A cutover whose new service fails restores the old one.',
-    where: AGENTS_FAILBACK,
-    violation: [
-      atStart(LAUNCHD, 'executeAuthorityTransfer', `${ALWAYS} { await $0.stopLegacy(); await $0.startNext(); return; }`),
-    ],
-    tests: [FAILURES],
-    proof: 'stops a new service that never becomes healthy',
-  },
-  {
-    id: 'cutover-stops-new-service',
-    rule: 'A cutover that fails after the new service is healthy stops it.',
-    where: AGENTS_FAILBACK,
-    violation: [
-      text(
-        LAUNCHD,
-        '      stopNext: () =>\n        stopLaunchdAgentAndWait(nextLabel, options.config, authorityStopTimeoutMs),',
-        '      stopNext: () => undefined,',
-      ),
-    ],
-    tests: [FAILURES],
-    proof: 'stops a new service that was healthy when a later step of the cutover failed',
-  },
+  // Install and upgrade: failing back.
   {
     id: 'health-exact-identity',
     rule: 'A service is accepted as healthy only when it is the one that was installed.',
     where: AGENTS_FAILBACK,
-    violation: [text(LAUNCHD, '        details.instance_nonce === expected.instanceNonce &&\n', '')],
-    tests: [FAILURES],
+    violation: [
+      text(
+        LAUNCHD,
+        'const exact = Object.entries(expected).every(([key, value]) => details?.[key] === value);',
+        'const exact = Object.keys(expected).length >= 0;',
+      ),
+    ],
+    tests: [INSTALLS],
     proof: 'refuses to install a healthy service whose instance_nonce',
   },
   {
@@ -1521,8 +1523,8 @@ export const GUARANTEES = [
     rule: 'A service is started only once the one before it has let go of the port.',
     where: AGENTS_FAILBACK,
     violation: [atStart(LAUNCHD, 'waitForStoppedEndpoint', `${ALWAYS} return;`)],
-    tests: [FAILURES],
-    proof: 'starts the new service only once the old one has let go of the port',
+    tests: [UPGRADES],
+    proof: 'starts the new version only once the old one has let go of the port',
   },
   {
     id: 'replace-restores-plist',
@@ -1535,22 +1537,8 @@ export const GUARANTEES = [
         '        if (previousPlist !== null) {',
       ),
     ],
-    tests: [FAILURES],
+    tests: [INSTALLS],
     proof: 'puts the old plist back and restarts it',
-  },
-  {
-    id: 'rollback-recorded',
-    rule: 'A rollback that was interrupted is finished and recorded as a rollback.',
-    where: AGENTS_FAILBACK,
-    violation: [
-      text(
-        LAUNCHD,
-        "  if (receipt.status === 'rollback_ambiguous') {\n    let rollbackNotFinished",
-        "  if (receipt.status === 'rollback_ambiguous' && Date.now() < 0) {\n    let rollbackNotFinished",
-      ),
-    ],
-    tests: [FAILURES],
-    proof: 'finishes a rollback that died after its first write as rolled back',
   },
 ];
 

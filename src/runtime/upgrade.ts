@@ -164,8 +164,10 @@ export function readUpgradeRecord(label: string): UpgradeRecord | undefined {
   return record;
 }
 
-const reached = (record: UpgradeRecord, step: (typeof FORWARD)[number]): boolean =>
-  FORWARD.indexOf(record.step as (typeof FORWARD)[number]) >= FORWARD.indexOf(step);
+/** Whether the upgrade has finished `step`. False once it is going back. */
+function reached(record: UpgradeRecord, step: (typeof FORWARD)[number]): boolean {
+  return FORWARD.indexOf(record.step as (typeof FORWARD)[number]) >= FORWARD.indexOf(step);
+}
 
 const unfinished = (record: UpgradeRecord): boolean =>
   record.step !== 'done' && record.step !== 'restored';

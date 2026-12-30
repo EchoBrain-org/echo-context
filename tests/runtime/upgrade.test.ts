@@ -187,17 +187,33 @@ describe('upgrade and restore against a scratch home', () => {
     expect(fakeLaunchd.isHealthy(OLD)).toBe(true);
   }, 60_000);
 
-  it('writes no credential of the installing shell into the plist or the record', async () => {
+  it('writes no credential of the installing shell into the plist or the record of a failed upgrade', async () => {
     await oldVersionInstalled();
+    fakeLaunchd.behaviour.set(OLD, { neverHealthyOnStart: 2 });
     for (const [name, value] of Object.entries(SHELL_SECRETS)) vi.stubEnv(name, value);
     try {
-      await scratch.upgrade();
+      expect(await scratch.upgrade()).toMatchObject({ outcome: 'restored' });
     } finally {
       vi.unstubAllEnvs();
     }
+    expect(readUpgradeRecord(OLD)?.error).toMatch(/did not become exact-artifact healthy/);
     for (const value of Object.values(SHELL_SECRETS)) {
       expect(scratch.writtenText()).not.toContain(value);
     }
+  });
+
+  it('does not migrate when the backup cannot be taken, and puts the old version back', async () => {
+    const before = await oldVersionInstalled();
+    // The folder can be written, so the upgrade starts; the copy itself fails.
+    mkdirSync(`${backup()}.partial`, { recursive: true });
+
+    const result = await scratch.upgrade();
+
+    expect(result).toMatchObject({ outcome: 'restored' });
+    expect(result.did.join('\n')).toMatch(/left the database alone: it was never written/);
+    expect(state()).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events });
+    expect(scratch.plistOf(OLD)).toBe(before.plist);
+    await expectOneHealthyAgent(OLD);
   });
 
   it('puts the old version back on the backup when the migration fails', async () => {
@@ -351,10 +367,7 @@ describe('upgrade and restore against a scratch home', () => {
       });
     }
 
-    it.each([
-      { how: 'in place', label: OLD },
-      { how: 'adopting a versioned label', label: NEW },
-    ])('an upgrade $how is finished by running it again, or undone by restore', async ({ label }) => {
+    const finishedOrUndoneFromEveryStep = (label: string) => async (): Promise<void> => {
       const before = await oldVersionInstalled();
       const points = distinct(await pointsOf(label, () => scratch.upgrade({ label })));
       expect(points.map((point) => point.step)).toEqual(
@@ -385,14 +398,27 @@ describe('upgrade and restore against a scratch home', () => {
         expect(scratch.plistOf(OLD), where).toBe(before.plist);
         await expectOneHealthyAgent(OLD, where);
       }
-    }, 240_000);
+    };
+
+    it(
+      'an upgrade in place is finished by running it again, or undone by restore',
+      finishedOrUndoneFromEveryStep(OLD),
+      240_000,
+    );
+    it(
+      'an upgrade adopting a versioned label is finished by running it again, or undone by restore',
+      finishedOrUndoneFromEveryStep(NEW),
+      240_000,
+    );
 
     it('a return to the old version is finished by running restore or upgrade again', async () => {
       const before = await oldVersionInstalled();
       await scratch.upgrade();
       const points = distinct(await pointsOf(OLD, () => scratch.restore()));
 
-      for (const point of points.filter((candidate) => candidate.step === 'restoring')) {
+      const interrupted = points.filter((candidate) => candidate.step === 'restoring');
+      expect(interrupted.length).toBeGreaterThan(0);
+      for (const point of interrupted) {
         for (const finish of ['restore', 'upgrade'] as const) {
           const where = `killed after ${point.after}, then ${finish}`;
           await returnTo(point);
