@@ -191,6 +191,20 @@ describe('a write-ahead log left beside a database file', () => {
     expect(() => assertWalFitsDatabase(join(dir, 'absent.db'))).not.toThrow();
   });
 
+  it('accepts a log whose header names a page size SQLite cannot use, as SQLite ignores it', () => {
+    const path = join(dir, 'context.db');
+    const { db, add } = ledger(path);
+    add(10);
+    db.close();
+    // An intact header but for the page size, no power of two, and frames after it.
+    const log = Buffer.alloc(32 + 2 * (24 + 4_097));
+    log.writeUInt32BE(0x377f0682, 0);
+    log.writeUInt32BE(4_097, 8);
+    writeFileSync(`${path}-wal`, log);
+
+    expect(() => assertWalFitsDatabase(path)).not.toThrow();
+  });
+
   // SQLite never writes the page that holds its file locks, at the first
   // byte past one gibibyte, so no log has it.
   it('does not expect the lock page in the log when the database grows past one gibibyte', () => {

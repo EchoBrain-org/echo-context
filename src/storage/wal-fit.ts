@@ -40,7 +40,7 @@ export function assertWalFitsDatabase(path: string): void {
     if (readSync(wal, header, 0, WAL_HEADER_BYTES, 0) < WAL_HEADER_BYTES) return;
     if (!WAL_MAGIC.includes(header.readUInt32BE(0))) return;
     const pageSize = header.readUInt32BE(8);
-    if (pageSize < 512 || pageSize > 65_536) return;
+    if (pageSize < 512 || pageSize > 65_536 || (pageSize & (pageSize - 1)) !== 0) return;
     const salts = header.subarray(16, 24);
     const pagesInFile = Math.floor(statSync(dbPath).size / pageSize);
     const lockPage = Math.floor(LOCK_BYTE_OFFSET / pageSize) + 1;
