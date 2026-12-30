@@ -564,6 +564,39 @@ describe('SqliteStorage hard read budgets', () => {
     },
   );
 
+  it('returns ids, sources and times without reading a row when asked for headers only', async () => {
+    const { storage, inspected, loaded } = observed(':memory:');
+    const kinds = ['original', 'inherited', undefined, 7];
+    const ids: string[] = [];
+    for (const [second, observation_kind] of kinds.entries()) {
+      ids.push(
+        await storage.append({
+          source: 'git:headers',
+          timestamp: timestampAt(second),
+          content: 'x'.repeat(1_024),
+          metadata: { ...(observation_kind !== undefined ? { observation_kind } : {}) },
+        }),
+      );
+    }
+
+    const page = await storage.query({ headers_only: true, order: 'asc' });
+    expect(page.events).toEqual(
+      ids.map((id, second) => ({
+        id,
+        source: 'git:headers',
+        timestamp: timestampAt(second),
+        content: '',
+      })),
+    );
+    expect(inspected()).toBe(4);
+    expect(loaded()).toHaveLength(0);
+
+    // Only a row marked as a copy is left out.
+    const own = await storage.query({ exclude_inherited_copies: true, order: 'asc' });
+    expect(own.events.map((event) => event.id)).toEqual([ids[0], ids[2], ids[3]]);
+    storage.close();
+  });
+
   it('rejects oversized getByIds input before reading anything', async () => {
     const { storage, inspected } = observed(':memory:');
     await expect(

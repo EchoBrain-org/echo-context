@@ -97,6 +97,11 @@ export interface QueryFilter {
    * canonical_root (at most three). Ignored whenever a row has either field,
    * even if that field does not match. */
   legacy_project_roots?: readonly string[];
+  /** Exclude rows that are a fork's copy of a turn its parent already stored. */
+  exclude_inherited_copies?: boolean;
+  /** Return each row's id, source and timestamp only; content is empty and
+   * metadata absent. The row itself is not read. */
+  headers_only?: boolean;
   /** Only rows strictly past this position in the query's order: older for
    * a descending query, newer for an ascending one. */
   cursor?: StorageCursor;

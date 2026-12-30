@@ -252,6 +252,7 @@ export interface EventScan {
   sql: string;
   params: Record<string, unknown>;
   rowLimit: number;
+  headersOnly: boolean;
   /** Decided in JS on the row's source, after SQL. */
   sourcePrefix: string | undefined;
 }
@@ -421,6 +422,11 @@ export function buildEventScan(filter: QueryFilter = {}): EventScan {
       "json_extract(e.metadata, '$.capture_fragment') IS NULL",
     );
   }
+  if (filter.exclude_inherited_copies === true) {
+    postFilters.push(
+      "COALESCE(json_extract(e.metadata, '$.observation_kind'), '') != 'inherited'",
+    );
+  }
   const direction = descending ? "DESC" : "ASC";
   return {
     sql: `SELECT ${EVENT_DESCRIPTOR_COLUMNS_SQL},
@@ -430,6 +436,7 @@ export function buildEventScan(filter: QueryFilter = {}): EventScan {
           ORDER BY e.timestamp ${direction}, e.id ${direction}`,
     params,
     rowLimit,
+    headersOnly: filter.headers_only === true,
     sourcePrefix:
       filter.source_prefix !== undefined && filter.source_prefix.length > 0
         ? filter.source_prefix
@@ -634,7 +641,7 @@ export class SqliteStorage implements Storage {
 
     const events: CaptureEvent[] = [];
     const inspected = { rows: 0, stored_bytes: 0 };
-    let loadedBytes = 0;
+    const loaded = { rows: 0, stored_bytes: 0 };
     let next: StorageCursor | null = null;
     try {
       // Stepped a row at a time: leaving the loop ends the statement, so a
@@ -651,11 +658,16 @@ export class SqliteStorage implements Storage {
           (scan.sourcePrefix === undefined ||
             sourceHasPrefix(row.source, scan.sourcePrefix))
         ) {
-          if (!pageTakes(events.length, loadedBytes, row.stored_bytes)) {
+          if (!pageTakes(loaded.rows, loaded.stored_bytes, row.stored_bytes)) {
             return { events, next };
           }
-          events.push(this.loadEvent(row, "query"));
-          loadedBytes += row.stored_bytes;
+          if (scan.headersOnly) {
+            events.push({ id: row.id, source: row.source, timestamp: row.timestamp, content: "" });
+          } else {
+            events.push(this.loadEvent(row, "query"));
+            loaded.rows += 1;
+            loaded.stored_bytes += row.stored_bytes;
+          }
         }
         inspected.rows += 1;
         inspected.stored_bytes += row.stored_bytes;
@@ -663,10 +675,7 @@ export class SqliteStorage implements Storage {
       }
       return { events, next: null };
     } finally {
-      this.observeRead("query", inspected, {
-        rows: events.length,
-        stored_bytes: loadedBytes,
-      });
+      this.observeRead("query", inspected, loaded);
     }
   }
 

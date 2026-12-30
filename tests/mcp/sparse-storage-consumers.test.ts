@@ -10,6 +10,7 @@ import { getAtoms } from '../../src/mcp/tools/get-atoms.js';
 import { searchMemories } from '../../src/mcp/tools/search-memories.js';
 import { waitForNewTurns } from '../../src/mcp/tools/wait-for-new-turns.js';
 import type { CaptureEvent, EventPage, QueryFilter } from '../../src/storage/interface.js';
+import { SqliteStorage } from '../../src/storage/sqlite.js';
 import { TestStorage } from '../fixtures/storage.js';
 
 /** Answers its first reads as storage does after inspecting its fill of rows
@@ -782,6 +783,33 @@ describe('bounded sparse-scan MCP consumers', () => {
     expect(result.atoms.map((atom) => atom.id)).toEqual(ids);
     expect(result.atoms_deferred).toBe(0);
     expect(getByIds.mock.calls.map(([asked]) => asked.length)).toEqual([9, 1]);
+  });
+
+  it('wait_for_new_turns and echo_resolve_mru load no event body', async () => {
+    const loaded: string[] = [];
+    const storage = new SqliteStorage(':memory:', {
+      onSelectPage: (read) => {
+        if (read.phase === 'payload') loaded.push(read.operation);
+      },
+    });
+    const source = 'fs:/repo/.codex/sessions/2026/05/09/root-thread.jsonl';
+    const own = await storage.append(
+      codexTurn({ logicalId: 'own', timestamp: '2026-05-09T09:59:59.000Z', content: LARGE_TURN_CONTENT }),
+    );
+    // Newer than the caller's own turn, and copies of another session's.
+    await appendLargeInheritedTurns(storage, 3);
+
+    const woken = await waitForNewTurns(storage, {
+      sources: [source, 'codex'],
+      since: '2026-05-09T00:00:00.000Z',
+      timeout: 0,
+    });
+    expect(woken.turn_ids).toEqual([own]);
+    const resolved = await echoResolveMru(storage, { sources: ['codex', source] });
+    expect(resolved.sources['codex']?.source).toBe(source);
+    expect(resolved.sources[source]?.source).toBe(source);
+    expect(loaded).toEqual([]);
+    storage.close();
   });
 
   it('scopes a byte-capped cluster scan to the project the caller named', async () => {

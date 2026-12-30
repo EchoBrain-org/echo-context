@@ -4,7 +4,6 @@
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { isInheritedCopy } from '../../normalize/identity.js';
 import type { CaptureEvent, QueryFilter, Storage } from '../../storage/interface.js';
 import { readPages } from '../../storage/pages.js';
 import { canonicalizeTimestamp, compareTimestampInstants } from '../../util/timestamp.js';
@@ -104,7 +103,6 @@ async function queryPollSource(
   const rows: WaitRow[] = [];
   for await (const page of readPages(storage, filter, signal)) {
     for (const candidate of page.events) {
-      if (isInheritedCopy(candidate.metadata)) continue;
       rows.push({ id: candidate.id, timestamp: candidate.timestamp });
       if (rows.length === WAIT_PER_POLL_LIMIT_PER_SOURCE) return rows;
     }
@@ -124,6 +122,8 @@ async function pollOnce(
   signal: AbortSignal | undefined,
 ): Promise<PollPage> {
   const filterCommon: QueryFilter = withFsExclusion({
+    exclude_inherited_copies: true,
+    headers_only: true,
     since,
     limit: WAIT_PER_POLL_LIMIT_PER_SOURCE,
     ...(repoPath !== null
@@ -134,7 +134,7 @@ async function pollOnce(
       : {}),
   });
   const filterCommonAsc: QueryFilter = { ...filterCommon, order: 'asc' };
-  // One source at a time: each poll holds full rows until they are reduced to wake rows.
+  // One source at a time, so one scan runs at once.
   const filters: QueryFilter[] = [
     ...resolved.exact.map((source) => ({ ...filterCommonAsc, source })),
     ...resolved.apps.map((source_app) => ({ ...filterCommonAsc, source_app })),

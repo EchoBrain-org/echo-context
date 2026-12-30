@@ -3,7 +3,6 @@
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { isInheritedCopy } from '../../normalize/identity.js';
 import type { CaptureEvent, QueryFilter, Storage } from '../../storage/interface.js';
 import { readPages } from '../../storage/pages.js';
 import { withFsExclusion } from '../util/fs-exclusion.js';
@@ -14,8 +13,6 @@ import {
 } from '../util/repo-path.js';
 import { SOURCE_APP_NAMES, SOURCE_APPS_PROSE } from '../../context-adapters/registry.js';
 import { strictInputSchema } from '../util/strict-input.js';
-
-const ECHO_RESOLVE_MRU_PAGE_ROWS = 8;
 
 export const ECHO_RESOLVE_MRU_DESCRIPTION =
   'Resolve each requested app or exact source to one most-recently-active exact source; no bodies are fetched. App names (' +
@@ -50,10 +47,13 @@ async function newestMatching(
   filter: QueryFilter,
   signal: AbortSignal | undefined,
 ): Promise<CaptureEvent | null> {
-  const pages = readPages(storage, { ...filter, limit: ECHO_RESOLVE_MRU_PAGE_ROWS }, signal);
+  const pages = readPages(
+    storage,
+    { ...filter, exclude_inherited_copies: true, headers_only: true, limit: 1 },
+    signal,
+  );
   for await (const page of pages) {
-    const eligible = page.events.find((row) => !isInheritedCopy(row.metadata));
-    if (eligible !== undefined) return eligible;
+    if (page.events[0] !== undefined) return page.events[0];
   }
   return null;
 }
@@ -169,7 +169,7 @@ export async function echoResolveMru(
 
   const result: Record<string, ResolvedSourceDescriptor | null> = {};
   const uniqueSources = [...new Set(params.sources)];
-  // One source at a time: each scan holds a page of full rows.
+  // One source at a time, so one scan runs at once.
   for (const entry of uniqueSources) {
     result[entry] = SOURCE_APP_SET.has(entry)
       ? await resolveAppNameEntry(storage, entry, repoPath, signal)

@@ -679,6 +679,14 @@ export const GUARANTEES = [
     proof: 'echo_resolve_mru reads one source at a time',
   },
   {
+    id: 'scan-no-bodies',
+    rule: 'wait_for_new_turns and echo_resolve_mru load no event body: they return none.',
+    where: AGENTS_MEMORY,
+    violation: [atStart(SQLITE, 'buildEventScan', `${ALWAYS} $0 = { ...$0, headers_only: false };`)],
+    tests: [SCANS],
+    proof: 'wait_for_new_turns and echo_resolve_mru load no event body',
+  },
+  {
     id: 'cancel-search',
     rule: 'A cancelled search stops its scan at the next page.',
     where: AGENTS_MEMORY,
