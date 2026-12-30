@@ -75,7 +75,8 @@ export async function startContextRuntime(
       throw new Error(
         `the package files are not the artifact this service was installed with ` +
           `(they digest to ${running.digest}, the service expects ${artifactDigest}); ` +
-          `install the reviewed release again with install --replace`,
+          `install the reviewed release again: its install --replace with its two digests ` +
+          `(and --label for another label) keeps this service's port and database`,
       );
     }
   }
@@ -131,7 +132,9 @@ export async function startContextRuntime(
         throw new Error(
           `the database at ${config.dbPath} is not the one this service was installed on ` +
             `(its id is ${found ?? 'absent'}, the service expects ${databaseId}); ` +
-            `restore the right database, or run install --replace to accept this one`,
+            `restore the right database, or accept this one: install --replace with the ` +
+            `release's two digests (and --label for another label) keeps this service's ` +
+            `port and database path`,
         );
       }
     }

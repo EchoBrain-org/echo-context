@@ -530,7 +530,12 @@ may be tidied away once it is installed. A database an older version left is fir
 backed up to `<home>/backup/context.before-install.db`, checked, and then
 migrated. Runtime options (`--home`, `--db`, `--port`) and capture options
 (`--no-capture-codex`, `--no-capture-claude`, the two session-folder options)
-are written into the plist; `install --replace` changes them later.
+are written into the plist. `install --replace` with only the two digests
+keeps all of them, as the plist has them: the shell's environment and the
+defaults play no part, so an agent on another port or home stays there. It
+changes only the options it is given, and it refuses another `--home` or
+`--db`, which would start the agent on another database and leave its history
+behind, unless `--switch-database` is given too.
 `--health-timeout SECONDS` sets how long the service gets to start (default
 300). The deadline answers "did the right program start and open the
 database", not "has capture caught up": a service that is `catching_up` is

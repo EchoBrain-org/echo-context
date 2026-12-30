@@ -10,7 +10,9 @@ import {
 import { describe, expect, it } from 'vitest';
 import { eventually, OLD, useScratchHome } from '../fixtures/launchd-scratch-home.js';
 import { fakeLaunchd } from '../fixtures/fake-launchd.js';
+import { resolveContextRuntimeConfig } from '../../src/runtime/config.js';
 import { uninstallLaunchdAgent } from '../../src/runtime/launchd.js';
+import { replacementEnvironment } from '../../src/runtime/upgrade.js';
 
 const DEADLINE_MS = 1_500;
 const THIRD = 'test.echo.context.third';
@@ -26,6 +28,54 @@ describe('install against a scratch home', () => {
       readFileSync(scratch.plistPath(OLD), 'utf8').replaceAll(OLD, THIRD),
     );
   }
+
+  describe('install --replace', () => {
+    const replacing = (options: Record<string, string>, switchDatabase = false) =>
+      resolveContextRuntimeConfig(
+        replacementEnvironment(scratch.plistOf(OLD), options, switchDatabase),
+      );
+
+    it('keeps the installed agent\'s port, home, database and capture when given only digests', async () => {
+      await scratch.installOld();
+
+      // One launch's identity is not configuration, and is not carried over.
+      expect(replacing({})).toEqual(scratch.oldConfig);
+      expect(scratch.oldConfig.identity.instanceNonce).toBeNull();
+      expect(scratch.plistOf(OLD)).toContain('ECHO_CONTEXT_INSTANCE_NONCE');
+    });
+
+    it('changes only what the operator passes', async () => {
+      await scratch.installOld();
+
+      const changed = replacing({ ECHO_CONTEXT_PORT: '40123' });
+
+      expect(changed.port).toBe(40123);
+      expect(changed.dbPath).toBe(scratch.oldConfig.dbPath);
+      expect(changed.home).toBe(scratch.oldConfig.home);
+    });
+
+    it.each([
+      ['home', { ECHO_CONTEXT_HOME: '/tmp/another-home' }],
+      ['database', { ECHO_CONTEXT_DB_PATH: '/tmp/another.db' }],
+    ])('refuses another %s unless told to switch databases', async (_what, options) => {
+      await scratch.installOld();
+
+      expect(() => replacing(options)).toThrow(
+        new RegExp(`${scratch.oldConfig.dbPath}.*--switch-database`),
+      );
+      expect(replacing(options, true).dbPath).not.toBe(scratch.oldConfig.dbPath);
+    });
+
+    it('follows a new home to its database when told to switch', async () => {
+      await scratch.installOld();
+
+      expect(replacing({ ECHO_CONTEXT_HOME: '/tmp/another-home' }, true)).toMatchObject({
+        home: '/tmp/another-home',
+        dbPath: '/tmp/another-home/data/context.db',
+        port: scratch.oldConfig.port,
+      });
+    });
+  });
 
   it('installs an agent and waits for its exact health', async () => {
     await scratch.installOld();

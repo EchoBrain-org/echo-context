@@ -204,9 +204,17 @@ function unxml(value: string): string {
     .replaceAll('&amp;', '&');
 }
 
-/** The configuration a plist starts its daemon with, without its identity:
- * the plist is the one place an installation's configuration is kept. */
-export function configFromPlist(plist: string): ContextRuntimeConfig {
+const LAUNCH_IDENTITY_KEYS = [
+  'ECHO_CONTEXT_INSTANCE_NONCE',
+  'ECHO_CONTEXT_ARTIFACT_DIGEST',
+  'ECHO_CONTEXT_PROMOTION_RECEIPT_DIGEST',
+  'ECHO_CONTEXT_DATABASE_ID',
+];
+
+/** The configuration a plist gives its daemon, as environment entries,
+ * without the identity of one launch: the plist is the one place an
+ * installation's configuration is kept. */
+function plistEnvironment(plist: string): Record<string, string> {
   const block = /<key>EnvironmentVariables<\/key>\s*<dict>([\s\S]*?)<\/dict>/.exec(plist)?.[1];
   if (block === undefined) throw new Error('the launch agent plist has no environment');
   const env: Record<string, string> = {};
@@ -216,16 +224,41 @@ export function configFromPlist(plist: string): ContextRuntimeConfig {
   if (env['ECHO_CONTEXT_DB_PATH'] === undefined || env['ECHO_CONTEXT_PORT'] === undefined) {
     throw new Error('the launch agent plist names no database or port; it is not one of this package');
   }
-  const config = resolveContextRuntimeConfig(env);
-  return {
-    ...config,
-    identity: {
-      instanceNonce: null,
-      artifactDigest: null,
-      promotionReceiptDigest: null,
-      databaseId: null,
-    },
-  };
+  for (const key of LAUNCH_IDENTITY_KEYS) delete env[key];
+  return env;
+}
+
+export function configFromPlist(plist: string): ContextRuntimeConfig {
+  return resolveContextRuntimeConfig(plistEnvironment(plist));
+}
+
+/** What `install --replace` configures the agent with: what its plist says,
+ * changed only by the options the operator passed, given as environment
+ * entries. The shell's environment and the defaults play no part, so the
+ * agent stays on its port and its database unless told otherwise. */
+export function replacementEnvironment(
+  installedPlist: string,
+  options: Readonly<Record<string, string>>,
+  switchDatabase: boolean,
+): Record<string, string> {
+  const installed = plistEnvironment(installedPlist);
+  const env = { ...installed, ...options };
+  if (options['ECHO_CONTEXT_HOME'] !== undefined) {
+    // The data folder and the database follow a new home unless named.
+    for (const key of ['ECHO_CONTEXT_DATA_DIR', 'ECHO_CONTEXT_DB_PATH']) {
+      if (options[key] === undefined) delete env[key];
+    }
+  }
+  const before = resolveContextRuntimeConfig(installed);
+  const after = resolveContextRuntimeConfig(env);
+  if (!switchDatabase && (after.home !== before.home || after.dbPath !== before.dbPath)) {
+    throw new Error(
+      `the installed agent's history is in ${before.dbPath} (home ${before.home}); ` +
+        `install --replace would start it on ${after.dbPath} (home ${after.home}) and leave ` +
+        `that history behind. Pass --switch-database to do that.`,
+    );
+  }
+  return env;
 }
 
 function previousNonce(plist: string): string | undefined {

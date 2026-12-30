@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { CAPTURE_OPTIONS } from './context-adapters/registry.js';
 import { assertOptions } from './runtime/cli-options.js';
@@ -8,10 +9,12 @@ import { runContextDaemon } from './runtime/context-runtime.js';
 import {
   DEFAULT_LAUNCHD_LABEL,
   installLaunchdAgent,
+  plistPathForLabel,
   uninstallLaunchdAgent,
 } from './runtime/launchd.js';
 import {
   assertNoUnfinishedUpgrade,
+  replacementEnvironment,
   restoreLaunchdAgent,
   upgradeLaunchdAgent,
 } from './runtime/upgrade.js';
@@ -44,7 +47,7 @@ const CAPTURE_FLAG_OPTIONS = CAPTURE_OPTIONS.flatMap((capture) => [
 
 function applyToggle(
   args: readonly string[],
-  env: NodeJS.ProcessEnv,
+  env: Record<string, string>,
   enabledFlag: string,
   disabledFlag: string,
   envKey: string,
@@ -85,8 +88,9 @@ function digests(
   return { expectedArtifactDigest, expectedPromotionReceiptDigest };
 }
 
-function configEnvironment(args: readonly string[]): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
+/** The configuration the options name, as environment entries. */
+function optionEnvironment(args: readonly string[]): Record<string, string> {
+  const env: Record<string, string> = {};
   const home = option(args, '--home');
   const db = option(args, '--db');
   const host = option(args, '--host');
@@ -103,17 +107,25 @@ function configEnvironment(args: readonly string[]): NodeJS.ProcessEnv {
   return env;
 }
 
+function configEnvironment(args: readonly string[]): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  return Object.assign(env, optionEnvironment(args));
+}
+
 function help(): string {
   return `echo-context ${ECHO_CONTEXT_VERSION}
 
 Usage:
   echo-context daemon run [runtime and capture options]
   echo-context status [--host HOST] [--port PORT]
-  echo-context install --expected-artifact-digest SHA256 --expected-promotion-receipt-digest SHA256 [--label LABEL] [--replace] [--no-start] [--health-timeout SECONDS] [runtime options]
+  echo-context install --expected-artifact-digest SHA256 --expected-promotion-receipt-digest SHA256 [--label LABEL] [--replace [--switch-database]] [--no-start] [--health-timeout SECONDS] [runtime and capture options]
   echo-context upgrade --expected-artifact-digest SHA256 --expected-promotion-receipt-digest SHA256 [--label LABEL] [--from-label OLD_LABEL] [--backup-dir PATH] [--health-timeout SECONDS]
   echo-context restore [--label LABEL] [--health-timeout SECONDS]
   echo-context uninstall [--label LABEL]
   echo-context version
+
+install --replace keeps the installed agent's configuration and changes only the
+options given; another --home or --db needs --switch-database.
 
 Runtime options: --home PATH --db PATH --host LOOPBACK_HOST --port PORT
 Capture options: ${CAPTURE_OPTIONS.map((capture) => capture.enableFlag.replace('--', '--[no-]')).join(' ')}
@@ -181,10 +193,21 @@ async function main(): Promise<void> {
         '--expected-artifact-digest',
         '--expected-promotion-receipt-digest',
       ],
-      ['--replace', '--no-start', ...CAPTURE_FLAG_OPTIONS],
+      ['--replace', '--switch-database', '--no-start', ...CAPTURE_FLAG_OPTIONS],
     );
-    const config = resolveContextRuntimeConfig(configEnvironment(installArgs));
     const label = option(installArgs, '--label') ?? DEFAULT_LAUNCHD_LABEL;
+    const installedPlist = plistPathForLabel(label);
+    // A replacement keeps the installed agent's configuration; only a first
+    // installation takes the shell's and the defaults.
+    const config = resolveContextRuntimeConfig(
+      has(installArgs, '--replace') && existsSync(installedPlist)
+        ? replacementEnvironment(
+            readFileSync(installedPlist, 'utf8'),
+            optionEnvironment(installArgs),
+            has(installArgs, '--switch-database'),
+          )
+        : configEnvironment(installArgs),
+    );
     assertNoUnfinishedUpgrade(label);
     const result = await installLaunchdAgent({
       cliPath: fileURLToPath(import.meta.url),
