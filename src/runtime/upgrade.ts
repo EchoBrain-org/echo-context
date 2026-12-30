@@ -641,6 +641,18 @@ function putAside(record: UpgradeRecord): string {
   );
 }
 
+/** The other database the installed agent was moved to since the upgrade,
+ * with `install --replace --switch-database`, or null. Only for the telling:
+ * a plist that cannot be read says nothing. */
+function switchedTo(record: UpgradeRecord): string | null {
+  try {
+    const { dbPath } = configFromPlist(readFileSync(plistPathForLabel(record.label), 'utf8'));
+    return samePath(dbPath, record.databasePath) ? null : dbPath;
+  } catch {
+    return null;
+  }
+}
+
 /** Return to the previous version on the database as it was backed up. The
  * record says `restoring` first, so a kill here is finished as a restore, and
  * `returned` once the database is back, so that is done once. Every write of
@@ -658,13 +670,10 @@ async function goBack(
     existsSync(previousPlistPath) &&
     readFileSync(previousPlistPath, 'utf8') === record.previous.plist;
 
-  const installed = plistPathForLabel(record.label);
-  const servedNow = existsSync(installed)
-    ? configFromPlist(readFileSync(installed, 'utf8')).dbPath
-    : record.databasePath;
-  if (!samePath(servedNow, record.databasePath)) {
+  const elsewhere = switchedTo(record);
+  if (elsewhere !== null) {
     did.push(
-      `left ${servedNow} as it is: ${record.label} was switched to it after the upgrade, ` +
+      `left ${elsewhere} as it is: ${record.label} was switched to it after the upgrade, ` +
         `and the return is to ${record.databasePath}`,
     );
   }
