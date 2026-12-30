@@ -409,6 +409,7 @@ export const GUARANTEES = [
     where: AGENTS_MEMORY,
     violation: [text(SHARED, '      unreadLength,\n      MAX_JSONL_READ_BYTES,', '      unreadLength,')],
     tests: ['tests/capture/extractors/_shared.test.ts'],
+    proof: 'never materializes more than one JSONL byte page',
   },
   {
     id: 'memory-file-cache',
@@ -900,6 +901,7 @@ export const GUARANTEES = [
       ),
     ],
     tests: ['tests/capture/segment-design.test.ts'],
+    proof: 'tool-only stretches, repeated identical text, and one reply over the text budget',
   },
   {
     id: 'kill-no-turn-repeated',
@@ -2251,19 +2253,23 @@ function runTests(copy, tests, proof) {
     return { ran: 0, failed: [], broken: (run.stderr || run.stdout).trim().slice(-600) };
   }
   const failed = [];
+  const why = new Map();
   let broken;
   let ran = 0;
   for (const file of parsed.testResults) {
     const name = file.name.slice(copy.length + 1);
     ran += file.assertionResults.filter((test) => test.status !== 'pending' && test.status !== 'skipped').length;
     const failures = file.assertionResults.filter((test) => test.status === 'failed');
-    for (const test of failures) failed.push(`${name} > ${test.title}`);
+    for (const test of failures) {
+      failed.push(`${name} > ${test.title}`);
+      why.set(failed.at(-1), (test.failureMessages?.[0] ?? '').split('\n')[0]);
+    }
     if (failures.length === 0 && file.status === 'failed') {
       broken = `${name} did not load: ${(file.message ?? '').slice(0, 300)}`;
     }
   }
   if (ran === 0 && broken === undefined) broken = 'no test ran';
-  return { ran, failed, broken };
+  return { ran, failed, why, broken };
 }
 
 function judge(copy, entry, options) {
@@ -2291,7 +2297,7 @@ function judge(copy, entry, options) {
       return { verdict: 'NOT CAUGHT', detail: `${result.ran} tests passed with the violation in place`, failed: [] };
     }
     const named =
-      options.testsOverride !== undefined || entry.proof === undefined
+      options.testsOverride !== undefined
         ? result.failed[0]
         : result.failed.find((name) => name.includes(entry.proof));
     if (named === undefined) {
@@ -2302,7 +2308,11 @@ function judge(copy, entry, options) {
       };
     }
     const others = result.failed.length - 1;
-    return { verdict: 'caught', detail: named + (others > 0 ? ` (+${others} more)` : ''), failed: result.failed };
+    return {
+      verdict: 'caught',
+      detail: `${named}${others > 0 ? ` (+${others} more)` : ''}: ${result.why.get(named)}`,
+      failed: result.failed,
+    };
   } finally {
     restore();
   }
@@ -2323,7 +2333,7 @@ function main() {
     for (const entry of selected) {
       process.stdout.write(
         `${entry.id}\n  ${entry.rule}\n  ${entry.where}\n  ${entry.violation.map(describeChange).join(', ')}\n` +
-          `  ${entry.tests.join(', ')}${entry.proof === undefined ? '' : ` > ${entry.proof}`}\n`,
+          `  ${entry.tests.join(', ')} > ${entry.proof}\n`,
       );
     }
     return;

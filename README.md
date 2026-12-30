@@ -399,6 +399,40 @@ beta workflow remains a read-only hosted tag-and-source validator, while beta
 artifact construction, promotion smoke, tagging, draft creation, and
 publication remain explicit local operator actions.
 
+## Deeper checks before a release
+
+Two checks are not part of `npm run ci`. Run both, once, on the exact commit
+to be released, one at a time:
+
+```sh
+VITEST_MAX_FORKS=4 VITEST_MAX_THREADS=4 npm run verify:guarantees
+npm run verify:operator -- --previous "$PREVIOUS_RELEASE_PREFIX"
+```
+
+`verify:guarantees` breaks one rule at a time in a scratch copy of the tree
+and requires the test named for that rule to fail. Its last line must read
+`N of N violations caught`; the table above it gives, for each rule, the test
+that failed and the first line of its failure. Read that line: a named test
+that failed on a timeout or an error unrelated to the rule is not proof. One
+invocation runs each test file's unmodified baseline once (about 13 minutes
+on an 18-core Mac). Do not split it into batches, which repeat the slowest
+baseline in each; while editing, run the affected rules alone with
+`--only '<regex of ids>'`. `ANCHOR LOST` means a refactor moved the code a
+violation names: point the entry at the new code, do not delete it.
+
+`verify:operator` installs the package built from this commit into a scratch
+home and drives the real CLI through install, upgrade, interruption, restore
+and uninstall against a stand-in for `launchctl`, then runs every command
+block of "Install, upgrade and restore" below as printed. `--previous` names
+the prefix of the installed previous release, which is only read; without it
+the "previous" version is a second copy of this build and the step that needs
+an older schema is skipped, so that run does not prove a version transition.
+It exits 0 only when every step passed. It does not exercise the real
+`launchd`: `--real-launchd` does, and needs the owner's approval.
+
+`npm run replay:extraction` is neither: it replays the frozen item-135
+extraction evidence from Git history and says nothing about the current tree.
+
 ## Beta release gate
 
 The minimum beta gate publishes one GitHub prerelease from one reviewed,

@@ -41,7 +41,7 @@
     "lint": "eslint . --max-warnings 0",
     "test": "npm run test:ci",
     "test:ci": "vitest run --config vitest.ci.config.ts",
-    "test:operator": "vitest run --config vitest.operator.config.ts",
+    "replay:extraction": "vitest run --config vitest.operator.config.ts",
     "verify:guarantees": "node tools/verify-guarantees.mjs",
     "verify:operator": "node tools/verify-operator-commands.mjs",
     "sync:agents": "node tools/sync-agent-instructions.mjs",
