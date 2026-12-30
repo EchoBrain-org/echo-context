@@ -1,7 +1,7 @@
 import type { EventId, Storage } from '../storage/interface.js';
 import { createHash } from 'node:crypto';
 import { gate, type RejectionReason } from './gate.js';
-import { _isAllowedPathIn, normalizeRepoPath } from './sources.js';
+import { _isAllowedPathIn } from './sources.js';
 import {
   canonicalizeTimestamp,
   processCandidateWithPolicy,
@@ -21,8 +21,6 @@ export { canonicalizeTimestamp };
 export interface ExtractorFilesystemScope {
   /** Directory roots. Descendants and the root itself are accepted. */
   roots?: readonly string[];
-  /** Individual files. Only normalized exact equality is accepted. */
-  files?: readonly string[];
 }
 
 /**
@@ -34,17 +32,13 @@ export function createExtractorFilesystemPolicy(
   scope: ExtractorFilesystemScope,
 ): CaptureSourcePolicy<'unknown_path'> {
   const roots = [...(scope.roots ?? [])];
-  const exactFiles = new Set((scope.files ?? []).map(normalizeRepoPath));
   return Object.freeze({
     validateSource(source: string) {
       if (!source.startsWith('fs:') || source.length <= 'fs:'.length) {
         return { accepted: false, reason: 'unknown_path' } as const;
       }
       const path = source.slice('fs:'.length);
-      if (
-        exactFiles.has(normalizeRepoPath(path)) ||
-        _isAllowedPathIn(path, roots)
-      ) {
+      if (_isAllowedPathIn(path, roots)) {
         return { accepted: true, reason: 'allowlisted' } as const;
       }
       return { accepted: false, reason: 'unknown_path' } as const;
