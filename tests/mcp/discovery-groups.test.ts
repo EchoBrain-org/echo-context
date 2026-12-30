@@ -275,6 +275,17 @@ describe('the unanswered question of a thread', () => {
     expect(field([turn('text', 1, 'Shall I?'), turn('next', 2, '')])).toEqual([undefined]);
   });
 
+  it('is absent where the last turn is not known to be a person\'s', () => {
+    // Rows from earlier releases carry no initiator.
+    const unmarked = thread('claude_code', 'q');
+    delete unmarked.initiator;
+    for (const conversation of [unmarked, { ...T, initiator: 'unknown' as const }]) {
+      expect(
+        field([turn('done', 1, 'Done.'), turn('asked', 2, 'Need anything else?', conversation)]),
+      ).toEqual([undefined]);
+    }
+  });
+
   it('does not move the group', () => {
     const quiet = [turn('older', 1, 'Should I continue?'), turn('newer', 2, 'Done.', thread('claude_code', 'n'))];
     expect(members(buildDiscoveryGroups(quiet, 'thread', 1))).toEqual([['newer'], ['older']]);

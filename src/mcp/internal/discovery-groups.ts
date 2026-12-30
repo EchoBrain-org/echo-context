@@ -33,8 +33,9 @@ export interface DiscoveryGroup {
   time_range: { from: string; to: string };
   /** Project groups: the thread groups its rows form. */
   thread_count?: number;
-  /** Thread groups: the newest turn a person started, when the assistant's
-   * last text in it ends with a question mark. Nothing in the window answers it. */
+  /** Thread groups: the newest turn a person is known to have started, when
+   * the assistant's last text in it ends with a question mark. Nothing in the
+   * group answers it; an answer outside the window or project is not seen. */
   unanswered_question_atom_id?: string;
   /** Starts immediately after representative_atom_ids. Concatenating the
    * representatives with every member page yields complete membership once. */
@@ -229,17 +230,17 @@ function compareOldest(left: NormalizedContextEvent, right: NormalizedContextEve
   return compareNewest(right, left);
 }
 
-/** A fact about the rows, not a judgement of them: the last turn a person
- * started in this thread, if the last text the assistant wrote in it ends
- * with a question mark. A later turn by that person would be the last one
- * instead. */
+/** A fact about the rows, not a judgement of them: the last turn in this
+ * thread, sub-agents aside, if a person is known to have started it and the
+ * last text the assistant wrote in it ends with a question mark. A later turn
+ * by that person would be the last one instead. */
 function unansweredQuestion(oldestFirst: readonly NormalizedContextEvent[]): string | undefined {
   const newestFirst = [...oldestFirst].reverse();
   const last = newestFirst.find((atom) => {
     const initiator = atom.conversation?.initiator;
     return initiator !== 'agent' && initiator !== 'system';
   });
-  if (last === undefined) return undefined;
+  if (last?.conversation?.initiator !== 'human') return undefined;
   const turn = turnKey(last);
   const said = newestFirst.find(
     (atom) =>
