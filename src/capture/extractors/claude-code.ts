@@ -32,6 +32,7 @@ import {
   readJsonlOpenTurn,
   readJsonlRawFallback,
   segmentParts,
+  lastTimestampAt,
   storeJsonlTurn,
   storeOversizedRecordPage,
   withJsonlReadSnapshot,
@@ -1087,9 +1088,10 @@ export async function startClaudeCodeExtractor(
             inflightInspection,
             entry.source?.generation ?? 0,
           );
-    // Only a stored event moves this; every other checkpoint keeps it.
+    // Only a stored event moves this, and only a move back forgets it.
     const lastTimestamp =
-      entry.last_timestamp ?? offsetMap.get(path)?.last_timestamp;
+      entry.last_timestamp ??
+      lastTimestampAt(entry.offset, offsetMap.get(path));
     await storage.upsertCaptureCheckpoint({
       extractor: CLAUDE_CODE_CHECKPOINT_NAMESPACE,
       resource: path,
@@ -1218,6 +1220,7 @@ export async function startClaudeCodeExtractor(
       sourceAtResume = retryAtDurable
         ? resumeProof.inspection
         : await inspectJsonlSource(path, resetOffset);
+      const keptTimestamp = lastTimestampAt(resetOffset, cur);
       const reset: ClaudeCodeOffsetEntry = {
         offset: resetOffset,
         turn_index: retryAtDurable
@@ -1225,6 +1228,9 @@ export async function startClaudeCodeExtractor(
           : (boundedPageStart?.turn_index ?? cur.turn_index),
         source: makeJsonlCheckpointSource(sourceAtResume, generation),
         ...openState(retryAtDurable ? cur : boundedPageStart),
+        ...(keptTimestamp !== undefined
+          ? { last_timestamp: keptTimestamp }
+          : {}),
       };
       cur = reset;
       // Persist the new generation before emitting anything, so that an

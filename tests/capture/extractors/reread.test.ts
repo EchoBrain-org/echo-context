@@ -448,6 +448,77 @@ describe.each([claudeCode, codex])(
       expect(await handedToWaiter(since)).toEqual([text(THREE[0]!)]);
     });
 
+    // A process killed after the checkpoint that starts a re-read: from then
+    // on nothing it writes reaches the database.
+    async function killedAfterCheckpoint(nth: number): Promise<void> {
+      const upsert = storage.upsertCaptureCheckpoint.bind(storage);
+      const append = storage.append.bind(storage);
+      let checkpoints = 0;
+      const dead = (): never => {
+        throw new Error("killed");
+      };
+      storage.upsertCaptureCheckpoint = async (checkpoint) => {
+        if (checkpoints >= nth) dead();
+        checkpoints += 1;
+        return upsert(checkpoint);
+      };
+      storage.append = async (event, options) => {
+        if (checkpoints >= nth) dead();
+        return append(event, options);
+      };
+      handle = await provider.start(storage, root);
+      await handle.initialCatchUp.catch(() => undefined);
+      await handle.stop();
+      handle = null;
+      storage.upsertCaptureCheckpoint = upsert;
+      storage.append = append;
+      expect(checkpoints).toBe(nth);
+    }
+
+    it.each([1, 2, 3])(
+      "stores nothing when a re-read of turns without ids at one timestamp is killed after checkpoint %i",
+      async (nth) => {
+        const flat = (
+          records(THREE) as Array<{ timestamp: string; uuid?: string }>
+        ).map((record) => ({
+          ...Object.fromEntries(
+            Object.entries(record).filter(([key]) => key !== "uuid"),
+          ),
+          timestamp: "2026-05-01T10:01:00.000Z",
+        }));
+        writeJsonl(path, flat);
+        await pass();
+        const before = await storage.query({ order: "asc" });
+        expect(before).toHaveLength(3);
+        const since = before.at(-1)!.timestamp;
+
+        const copy = `${path}.copy`;
+        copyFileSync(path, copy);
+        renameSync(copy, path);
+        await killedAfterCheckpoint(nth);
+        await pass();
+
+        expect(
+          (await storage.query({ order: "asc" })).map((event) => event.id),
+        ).toEqual(before.map((event) => event.id));
+        expect(await handedToWaiter(since)).toEqual([]);
+      },
+    );
+
+    it("stores a changed early turn at its own time, and wakes no waiter, when the re-read is killed after its first checkpoint", async () => {
+      const since = await firstRead();
+      const corrected = { question: "Q2", answer: "a longer B2" };
+
+      writeJsonl(path, records([THREE[0]!, corrected, THREE[2]!]));
+      await killedAfterCheckpoint(1);
+      await pass();
+
+      expect((await stored()).sort()).toEqual(
+        [...THREE, corrected].map(text).sort(),
+      );
+      expect(await handedToWaiter(since)).toEqual([]);
+    });
+
     // State written by the installed 0.1.0-beta.11: a file it read, re-read
     // after a replacement, and then saw grow, so its last turn is stored
     // under a re-read key only. tests/fixtures/beta11-reread-state.json is

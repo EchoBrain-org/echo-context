@@ -121,6 +121,18 @@ export function nextEventTimestamp(
     : timestamp;
 }
 
+/** The time a file's next event must follow, for a checkpoint written at
+ *  `offset`. Moving a file back to an earlier offset forgets it: the turns
+ *  from there on are read again, each at its own time. */
+export function lastTimestampAt(
+  offset: number,
+  before: { offset: number; last_timestamp?: string } | undefined,
+): string | undefined {
+  return before === undefined || offset < before.offset
+    ? undefined
+    : before.last_timestamp;
+}
+
 /** What an event says of a turn: which part of a long turn it is, and the
  *  words, tool calls and thinking stored for it. */
 function saidKey(event: {
