@@ -110,7 +110,7 @@ export interface ScratchHome {
   /** Install the new version's agent under another label, same port. */
   installAs: (label: string, replace?: boolean) => Promise<unknown>;
   plistPath: (label: string) => string;
-  cutover: (replace?: boolean) => Promise<unknown>;
+  cutover: (replace?: boolean, legacyDbPath?: string) => Promise<unknown>;
   rollback: () => ReturnType<typeof rollbackLaunchdCutover>;
   recover: () => ReturnType<typeof recoverLaunchdAuthority>;
   backdateReceiptDigests: () => void;
@@ -188,14 +188,14 @@ export function useScratchHome(deadlineMs: number): ScratchHome {
     installNew: () => install(NEW, newConfig, true),
     installAs: (label, replace = false) => install(label, newConfig, replace),
     plistPath: (label) => join(home, 'Library', 'LaunchAgents', `${label}.plist`),
-    cutover: (replace = false) =>
+    cutover: (replace = false, legacyDbPath = oldConfig.dbPath) =>
       cutoverLaunchdAgent({
         ...ARTIFACT,
         cliPath,
         config: newConfig,
         label: NEW,
         legacyLabel: OLD,
-        legacyDbPath: oldConfig.dbPath,
+        legacyDbPath,
         healthTimeoutMs: deadlineMs,
         replace,
       }),

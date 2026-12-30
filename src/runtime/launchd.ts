@@ -392,6 +392,15 @@ function xml(value: string): string {
     .replaceAll("'", '&apos;');
 }
 
+function unxml(value: string): string {
+  return value
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll('&amp;', '&');
+}
+
 interface LaunchIdentity {
   instanceNonce: string;
   artifactDigest: string;
@@ -619,6 +628,27 @@ function assertNoOtherAgentOnPort(port: number, managed: readonly string[]): voi
           `stop and disable it first: launchctl bootout ${target}; launchctl disable ${target}`,
       );
     }
+  }
+}
+
+/** An agent of this package names its database in its plist. A cutover from
+ * any other ledger would leave behind what that agent has stored. */
+function assertLegacyDatabaseIsTheAgents(
+  legacyLabel: string,
+  legacyPlistPath: string,
+  legacyDbPath: string,
+): void {
+  const recorded = /<key>ECHO_CONTEXT_DB_PATH<\/key>\s*<string>([^<]+)<\/string>/.exec(
+    readFileSync(legacyPlistPath, 'utf8'),
+  )?.[1];
+  if (recorded === undefined) return;
+  const agentsDb = unxml(recorded);
+  const real = (path: string): string =>
+    existsSync(path) ? realpathSync(path) : resolve(path);
+  if (real(legacyDbPath) !== real(agentsDb)) {
+    throw new Error(
+      `--legacy-db ${legacyDbPath} is not the database ${legacyLabel} runs on: ${agentsDb}`,
+    );
   }
 }
 
@@ -1431,6 +1461,7 @@ async function cutoverLaunchdAgentUnlocked(
   if (resolve(options.legacyDbPath) === resolve(options.config.dbPath)) {
     throw new Error('legacy and next database paths must differ');
   }
+  assertLegacyDatabaseIsTheAgents(options.legacyLabel, legacyPlistPath, options.legacyDbPath);
   assertNoOtherAgentOnPort(options.config.port, [nextLabel, options.legacyLabel]);
   assertContextDatabase(options.config.dbPath);
   const artifact = verifyExpectedArtifact(

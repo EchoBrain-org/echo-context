@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { NEW, OLD, useScratchHome } from '../fixtures/launchd-scratch-home.js';
 import {
@@ -6,12 +7,13 @@ import {
   readAuthorityReceipt,
 } from '../../src/runtime/authority-receipt.js';
 import { fakeLaunchd } from '../fixtures/fake-launchd.js';
+import { copyDatabaseForContext } from '../../src/migration/copy-database.js';
 
 const DEADLINE_MS = 1_500;
 const THIRD = 'test.echo.context.third';
 const CANDIDATE = 'test.echo.context.candidate';
 
-describe('another launch agent that uses the same port', () => {
+describe('what install and cutover refuse before they change anything', () => {
   const scratch = useScratchHome(DEADLINE_MS);
 
   /** An agent left by an earlier version: its plist is in the folder, it is
@@ -92,5 +94,21 @@ describe('another launch agent that uses the same port', () => {
 
     await fakeLaunchd.rebootAndLogin();
     expect(fakeLaunchd.loaded()).toEqual([]);
+  }, 60_000);
+
+  it('refuses a cutover from a ledger that is not the one the legacy agent runs on', async () => {
+    await scratch.installOld();
+    // An older ledger, and a copy of it for the new version: the copy holds
+    // nothing the running agent has stored.
+    const older = join(scratch.home, 'older.db');
+    await copyDatabaseForContext(join(scratch.home, 'seed.db'), older);
+    rmSync(scratch.newConfig.dbPath);
+    await copyDatabaseForContext(older, scratch.newConfig.dbPath);
+
+    await expect(scratch.cutover(false, older)).rejects.toThrow(
+      `--legacy-db ${older} is not the database ${OLD} runs on: ${scratch.oldConfig.dbPath}`,
+    );
+    expect(fakeLaunchd.running()).toEqual([OLD]);
+    expect(existsSync(authorityReceiptPath(scratch.newConfig.home))).toBe(false);
   }, 60_000);
 });
