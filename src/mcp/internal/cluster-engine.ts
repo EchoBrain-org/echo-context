@@ -75,8 +75,13 @@ function applyMinimal(atom: NormalizedContextEvent): NormalizedContextEvent {
   return { ...atom, action: nextAction };
 }
 
+/** What normalization made of one stored row: an atom, nothing, or an error. */
+type Normalized = { atom: NormalizedContextEvent | null } | { error: unknown };
+
 interface ClusterStoragePage {
   events: CaptureEvent[];
+  /** Each retained row as read during the scan, so it is normalized once. */
+  normalized: Map<CaptureEvent, Normalized>;
   logicalCandidateCount: number;
   onTimeTruncationReason?: ClusterInputTruncationReason;
   delayedTruncationReason?: ClusterInputTruncationReason;
@@ -105,19 +110,26 @@ function timestampFallsWithinCandidateWindow(
   return true;
 }
 
+function normalizeStored(event: CaptureEvent): Normalized {
+  try {
+    return { atom: normalizeEvent(event) };
+  } catch (error) {
+    return { error };
+  }
+}
+
 function inspectLogicalCandidate(
   event: CaptureEvent,
+  normalized: Normalized,
   window: CandidateWindow,
 ): LogicalCandidateInspection {
-  let atom: NormalizedContextEvent | null;
-  try {
-    atom = normalizeEvent(event);
-  } catch {
+  if ('error' in normalized) {
     // Malformed observations get no logical key, so they cannot satisfy the early-stop target.
     return {
       inWindow: timestampFallsWithinCandidateWindow(event.timestamp, window),
     };
   }
+  const atom = normalized.atom;
   if (atom === null) return { inWindow: false };
 
   if (!timestampFallsWithinCandidateWindow(atom.time.occurred_at, window)) {
@@ -236,6 +248,7 @@ async function queryClusterEvents(
   signal: AbortSignal | undefined,
 ): Promise<ClusterStoragePage> {
   const events: CaptureEvent[] = [];
+  const normalized = new Map<CaptureEvent, Normalized>();
   const seen = new Set<string>();
   const logicalCandidates = new Set<string>();
   const candidateWindow: CandidateWindow = {
@@ -253,7 +266,8 @@ async function queryClusterEvents(
   ): ClusterInputTruncationReason | undefined => {
     for (const event of rows) {
       if (seen.has(event.id)) continue;
-      const inspection = inspectLogicalCandidate(event, candidateWindow);
+      const read = normalizeStored(event);
+      const inspection = inspectLogicalCandidate(event, read, candidateWindow);
       // Out-of-window rows are rejected before anything about them is retained.
       if (!inspection.inWindow) continue;
       seen.add(event.id);
@@ -265,6 +279,7 @@ async function queryClusterEvents(
         return 'raw_bytes';
       }
       events.push(event);
+      normalized.set(event, read);
       retainedBytes += storedBytes;
       if (inspection.logicalKey !== undefined) {
         logicalCandidates.add(inspection.logicalKey);
@@ -366,6 +381,7 @@ async function queryClusterEvents(
   events.sort(compareCaptureEventsNewestFirst);
   return {
     events,
+    normalized,
     logicalCandidateCount: logicalCandidates.size,
     ...(onTimeTruncationReason !== undefined ? { onTimeTruncationReason } : {}),
     ...(delayedTruncationReason !== undefined
@@ -428,7 +444,14 @@ async function runRecentWorkContextPass(
     query.repo_path = repoPath.normalized_path;
   }
 
-  const response = buildRecentWorkContext(withSessionStamps(events), query, normalizeEvent, mode);
+  // A row is read once, during the scan. Only a row its session gave a stamp
+  // to is a different row now, and is read again.
+  const asScanned = (event: CaptureEvent): NormalizedContextEvent | null => {
+    const read = storagePage.normalized.get(event) ?? normalizeStored(event);
+    if ('error' in read) throw read.error;
+    return read.atom;
+  };
+  const response = buildRecentWorkContext(withSessionStamps(events), query, asScanned, mode);
 
   if (storagePage.logicalCandidateCount >= storageCap) {
     response.truncation.truncated = true;
