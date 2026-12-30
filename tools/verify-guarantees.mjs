@@ -1770,6 +1770,30 @@ export const GUARANTEES = [
     proof: 'copies a database\'s files as they are, damaged or not, into a folder that is new',
   },
   {
+    id: 'symlinked-database-copied-with-its-log',
+    rule: 'A database whose path is a symlink is copied from where the file itself is, with the log SQLite keeps beside it.',
+    where: RESTORE_RULE,
+    violation: [
+      text(
+        BACKUP,
+        'export function copyDatabaseFiles(path: string, folder: string): void {\n  const dbPath = realDatabasePath(path);',
+        'export function copyDatabaseFiles(path: string, folder: string): void {\n  const dbPath = path;',
+      ),
+    ],
+    tests: [BACKUPS],
+    proof: 'copies the log from beside the file a symlink leads to',
+  },
+  {
+    id: 'symlinked-database-returned',
+    rule: 'A return of a database whose path is a symlink names, copies and counts the file itself.',
+    where: RESTORE_RULE,
+    violation: [
+      text(UPGRADE, '    of: realDatabasePath(record.databasePath),', '    of: record.databasePath,'),
+    ],
+    tests: [UPGRADES],
+    proof: 'copies a database whose path is a symlink with the log that is beside the file itself',
+  },
+  {
     id: 'damaged-database-returned',
     rule: 'A live database SQLite cannot read is copied aside as it is and returned to its backup.',
     where: RESTORE_RULE,

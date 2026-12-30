@@ -115,8 +115,17 @@ function commandLine(pid) {
   return spawnSync('/bin/ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).stdout ?? '';
 }
 
+/** The folder a process runs in. */
+function workingDirectory(pid) {
+  const listed = spawnSync('/usr/sbin/lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], {
+    encoding: 'utf8',
+  });
+  return (listed.stdout ?? '').split('\n').find((line) => line.startsWith('n'))?.slice(1) ?? '';
+}
+
 /** Kill the processes a run recorded in `dir`, if they are still its own:
- * a recorded pid may since have been given to an unrelated program. */
+ * a recorded pid may since have been given to an unrelated program. A job's
+ * daemon runs in its home, which is in `dir` even when its program is not. */
 function stopProcessesOf(dir) {
   const pids = [];
   const state = join(dir, 'fake-launchd');
@@ -129,7 +138,12 @@ function stopProcessesOf(dir) {
     pids.push(Number(readFileSync(join(dir, 'foreground.pid'), 'utf8')));
   }
   for (const pid of pids) {
-    if (Number.isInteger(pid) && pid > 0 && alive(pid) && commandLine(pid).includes(dir)) {
+    if (
+      Number.isInteger(pid) &&
+      pid > 0 &&
+      alive(pid) &&
+      (commandLine(pid).includes(dir) || workingDirectory(pid).startsWith(dir))
+    ) {
       process.kill(pid, 'SIGKILL');
     }
   }
@@ -863,7 +877,10 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
         env: { FAKE_LAUNCHD_FAULT: `starts-late:${one}` },
         expectFailure: true,
       });
-      check(/the return to .* is not finished/.test(failed.stderr), `unexpected failure: ${failed.stderr}`);
+      check(
+        /the return to .* is not finished/.test(failed.stderr),
+        `unexpected failure (status ${failed.status}, signal ${failed.signal}): ${failed.stderr}${failed.stdout}`,
+      );
       check(record(one).step === 'returned', `the record says ${record(one).step}`);
       await until('the previous release to become healthy by itself', () => servedBy(port, one), 240_000);
       check((await health(port)).version === previous.version, 'the release serving is not the previous one');
@@ -1247,9 +1264,10 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       // Removed by hand, a copy is no longer named.
       check((await run('/bin/rm', ['-r', firstCopy.path])).status === 0, 'rm -r failed');
       const after = printed(await cli(adopt));
+      // The copy the printed line made of what it replaced is the newest.
       check(
-        after.putAside.length === copiesAtTheKill.length &&
-          after.putAside.at(-1).path === kept.path &&
+        after.putAside.length === copiesAtTheKill.length + 1 &&
+          after.putAside.at(-2).path === kept.path &&
           after.putAside.every((each) => each.path !== firstCopy.path && existsSync(each.path)),
         `unexpected copies: ${JSON.stringify(after.putAside.map((each) => each.path))}`,
       );
@@ -1312,7 +1330,9 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       for (let file = 0; file < 1_500; file += 1) writeSession('claude', `unhealthy-claude-${file}`);
 
       const started = Date.now();
-      const failed = await cli(upgrade(one, ['--from-label', versioned, '--health-timeout', '20']), {
+      // Long enough for the previous release, put back, to have served for
+      // thirty seconds while it catches up.
+      const failed = await cli(upgrade(one, ['--from-label', versioned, '--health-timeout', '60']), {
         expectFailure: true,
         timeoutMs: 300_000,
       });
@@ -1322,7 +1342,7 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
         /did not start as the expected artifact.*unhealthy=[a-z_,]*(codex|claude_code)/.test(result.error),
         `the upgrade was not undone for an unhealthy provider: ${result.error}`,
       );
-      check(Date.now() - started >= 20_000, 'the upgrade was undone before its deadline');
+      check(Date.now() - started >= 60_000, 'the upgrade was undone before its deadline');
       steps.push({ step: `  (at the deadline: ${/status=.*$/.exec(result.error)?.[0]})`, seconds: 0 });
       await expectServing(versioned, homeKilled, previous.version, 300_000);
       const returned = new Database(database(homeKilled), { readonly: true });
@@ -1574,13 +1594,13 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
 
   for (const [what, harm] of [
     ['the daemon killed with a turn in its log', () => undefined],
-    ['one wrong byte in the header, which makes SQLite refuse every write,', () => {
+    ['one wrong byte in the header, which makes SQLite refuse every write', () => {
       const fd = openSync(walk.db, 'r+');
       writeSync(fd, Buffer.from([9]), 0, 1, 18);
       closeSync(fd);
     }],
   ]) {
-    await step(`README: a backup restored by hand, after ${what} begins with a copy and ends with the service running`, async () => {
+    await step(`README: a backup restored by hand after ${what}: the lines begin with a copy and end with the service running`, async () => {
       const backup = join(scratch, 'by-hand', `${steps.length}`, 'context.db');
       mkdirSync(dirname(backup), { recursive: true });
       const taken = await sh('sqlite3 "$DB" ".backup \'$MY_BACKUP\'"', { env: { ...variables, MY_BACKUP: backup } });
