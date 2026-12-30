@@ -9,6 +9,7 @@ import {
   openSync,
   renameSync,
   rmSync,
+  truncateSync,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -151,10 +152,16 @@ export function copyDatabaseFiles(dbPath: string, folder: string): void {
   }
 }
 
+/** Whether SQLite failed because the file it was given is damaged. */
+export function isDamage(err: unknown): boolean {
+  return /^SQLITE_(CORRUPT|NOTADB|IOERR_SHORT_READ)/.test((err as { code?: string }).code ?? '');
+}
+
 /** Put a backup's content into the database file that is there. The file
  * keeps its inode, which releases through 0.1.0-beta.11 are bound to, and
- * SQLite deals with whatever log is beside it. `holds` is what the backup
- * held when it was taken. */
+ * SQLite deals with whatever log is beside it. A file too damaged for SQLite
+ * to write into is emptied first, in place, and its log removed. `holds` is
+ * what the backup held when it was taken. */
 export async function restoreDatabase(
   backupPath: string,
   dbPath: string,
@@ -164,11 +171,21 @@ export async function restoreDatabase(
   if (!sameState(expected, holds)) {
     throw new Error(`${backupPath} is not the backup that was recorded; it was replaced`);
   }
-  const source = new Database(backupPath, { readonly: true, fileMustExist: true });
+  const write = async (): Promise<void> => {
+    const source = new Database(backupPath, { readonly: true, fileMustExist: true });
+    try {
+      await source.backup(dbPath);
+    } finally {
+      source.close();
+    }
+  };
   try {
-    await source.backup(dbPath);
-  } finally {
-    source.close();
+    await write();
+  } catch (err) {
+    if (!isDamage(err)) throw err;
+    truncateSync(dbPath, 0);
+    for (const suffix of ['-wal', '-shm']) rmSync(`${dbPath}${suffix}`, { force: true });
+    await write();
   }
   const restored = readDatabaseState(dbPath, { check: true });
   if (!sameState(restored, expected)) {

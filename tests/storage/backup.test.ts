@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
-import { leaveUnmergedLog } from '../fixtures/database-files.js';
+import { damage, leaveUnmergedLog } from '../fixtures/database-files.js';
 import {
   backupDatabase,
   copyDatabaseFiles,
@@ -137,6 +137,24 @@ describe('backing a database up and restoring it', () => {
     expect(() => copyDatabaseFiles(db, folder)).toThrow(/exists already/);
     expect(sha(join(folder, 'context.db'))).toBe(copy);
     expect(readdirSync(join(db, '..')).filter((name) => name.includes('.partial'))).toEqual([]);
+  });
+
+  it.each([
+    ['whose pages are damaged', 'pages', false],
+    ['SQLite no longer takes for a database', 'header', false],
+    ['SQLite no longer takes for a database, with a log beside it', 'header', true],
+  ] as const)('restores a backup into a file %s, and the file keeps its inode', async (_what, where, log) => {
+    const { db, backup } = await database(40);
+    const held = await backupDatabase(db, backup);
+    if (log) leaveUnmergedLog(db, 'written-after-the-backup');
+    damage(db, where);
+    const inode = statSync(db).ino;
+
+    const restored = await restoreDatabase(backup, db, held);
+
+    expect(restored).toEqual(held);
+    expect(statSync(db).ino).toBe(inode);
+    expect(readDatabaseState(db, { check: true })).toEqual(held);
   });
 
   it('will not restore a backup that fails SQLite\'s check, and leaves the database as it was', async () => {

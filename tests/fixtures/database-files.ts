@@ -1,5 +1,15 @@
 import { createHash } from 'node:crypto';
-import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import {
+  closeSync,
+  copyFileSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -37,4 +47,17 @@ export function leaveUnmergedLog(dbPath: string, id: string): void {
   writer.close();
   for (const name of names) copyFileSync(join(held, name), join(dir, name));
   rmSync(held, { recursive: true, force: true });
+}
+
+/** Damage a database file as a failing disk does: `pages` overwrites two
+ * blocks in its middle, `header` the start of the file, after which SQLite
+ * no longer takes it for a database. */
+export function damage(dbPath: string, what: 'pages' | 'header'): void {
+  const fd = openSync(dbPath, 'r+');
+  try {
+    const at = what === 'header' ? 0 : Math.floor(statSync(dbPath).size / 2 / 4_096) * 4_096;
+    writeSync(fd, Buffer.alloc(8_192, 0x5a), 0, 8_192, at);
+  } finally {
+    closeSync(fd);
+  }
 }

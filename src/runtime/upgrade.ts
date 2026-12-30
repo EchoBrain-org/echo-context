@@ -29,7 +29,7 @@ import { assertWalFitsDatabase } from '../storage/wal-fit.js';
 import { ECHO_CONTEXT_VERSION } from '../version.js';
 import { verifyRuntimeArtifact } from './artifact-identity.js';
 import { resolveContextRuntimeConfig, type ContextRuntimeConfig } from './config.js';
-import { acquireDatabaseAuthority } from './database-authority.js';
+import { acquireDatabaseAuthority, LiveWriterError } from './database-authority.js';
 import {
   acquireAuthorityOperationLock,
   assertNoOtherAgentOnPort,
@@ -585,18 +585,30 @@ async function goForward(
   writeRecord(record, 'done');
 }
 
-/** Copy the database's files aside and record where, as the last thing
- * before a return writes over them. Refused while another process is the
- * database's writer. What only the database holds is counted when it can be
- * read; the copy does not wait on that. */
-function putAside(record: UpgradeRecord): string {
-  acquireDatabaseAuthority(record.databasePath)?.release();
-  let notInBackup: number | null;
+/** How many events the database about to be replaced holds that its backup
+ * does not, or null when the database cannot be read. Refused while another
+ * process is the database's writer or holds it locked; a database that
+ * cannot be read has no writer to ask after, and is not opened for writing. */
+function onlyInDatabase(record: UpgradeRecord): number | null {
   try {
-    notInBackup = eventsMissingFrom(record.databasePath, record.backup.path);
-  } catch {
-    notInBackup = null;
+    // Opening a file beside another file's log would write that log into it.
+    assertWalFitsDatabase(record.databasePath);
+    acquireDatabaseAuthority(record.databasePath)?.release();
+    return eventsMissingFrom(record.databasePath, record.backup.path);
+  } catch (err) {
+    const code = (err as { code?: string }).code;
+    if (err instanceof LiveWriterError || code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED') {
+      throw err;
+    }
+    return null;
   }
+}
+
+/** Copy the database's files aside and record where, as the last thing
+ * before a return writes over them. What only the database holds is counted
+ * first, when it can be read; the copy and the return do not depend on it. */
+function putAside(record: UpgradeRecord): string {
+  const notInBackup = onlyInDatabase(record);
   const at = new Date().toISOString();
   const path = join(
     dirname(record.backup.path),
@@ -771,8 +783,17 @@ async function restoreInterrupted(
 function goForwardInstead(
   record: UpgradeRecord,
   artifact: ReturnType<typeof verifyExpectedArtifact>,
+  noWayBack: string,
 ): void {
-  const { schemaVersion } = readDatabaseState(record.databasePath, { check: false });
+  let schemaVersion: number;
+  try {
+    ({ schemaVersion } = readDatabaseState(record.databasePath, { check: true }));
+  } catch (err) {
+    throw new Error(
+      `cannot go forward to ${ECHO_CONTEXT_VERSION}: the database does not pass SQLite's ` +
+        `check (${errorMessage(err)}), and ${noWayBack}`,
+    );
+  }
   if (schemaVersion > latestSchemaVersion()) {
     throw new Error(
       `the database is at schema ${schemaVersion}, newer than the ${latestSchemaVersion()} ` +
@@ -820,7 +841,7 @@ export async function upgradeLaunchdAgent(options: UpgradeOptions): Promise<Upgr
     const sameArtifact =
       record?.next.promotionReceiptDigest === artifact.verifiedPromotionReceiptDigest;
     if (record !== undefined && noWayBack !== undefined) {
-      goForwardInstead(record, artifact);
+      goForwardInstead(record, artifact, noWayBack);
       did.length = 0;
       did.push(`could not return to ${record.previous.label} (${noWayBack}); going forward instead`);
     } else if (record !== undefined && unfinished(record)) {

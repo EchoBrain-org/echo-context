@@ -3,6 +3,9 @@ import { existsSync, statSync } from 'node:fs';
 import Database from 'better-sqlite3';
 import { processIdentity, sameLiveProcess } from './pid-lock.js';
 
+/** The database's writer row names a process that is still running. */
+export class LiveWriterError extends Error {}
+
 export interface DatabaseAuthorityLock {
   dbPath: string;
   release: () => void;
@@ -22,12 +25,18 @@ export function acquireDatabaseAuthority(
 ): DatabaseAuthorityLock | null {
   if (!existsSync(dbPath)) return null;
   const db = new Database(dbPath, { fileMustExist: true });
-  const hasWriterRow =
-    db
-      .prepare(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'context_authority'",
-      )
-      .get() !== undefined;
+  let hasWriterRow: boolean;
+  try {
+    hasWriterRow =
+      db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'context_authority'",
+        )
+        .get() !== undefined;
+  } catch (err) {
+    db.close();
+    throw err;
+  }
   if (!hasWriterRow) {
     db.close();
     return null;
@@ -52,7 +61,7 @@ export function acquireDatabaseAuthority(
           existing.database_identity === databaseIdentity &&
           sameLiveProcess(existing.owner_pid, existing.owner_identity)
         ) {
-          throw new Error(
+          throw new LiveWriterError(
             `context database already has a live writer (pid ${existing.owner_pid})`,
           );
         }

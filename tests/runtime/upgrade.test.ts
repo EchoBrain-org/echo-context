@@ -16,7 +16,7 @@ import Database from 'better-sqlite3';
 import { eventually, NEW, OLD, useScratchHome } from '../fixtures/launchd-scratch-home.js';
 import { fakeLaunchd, type LaunchdState } from '../fixtures/fake-launchd.js';
 import { SHELL_SECRETS } from '../fixtures/secret-shell.js';
-import { leaveUnmergedLog } from '../fixtures/database-files.js';
+import { damage, leaveUnmergedLog } from '../fixtures/database-files.js';
 import { acquireDatabaseAuthority } from '../../src/runtime/database-authority.js';
 import {
   assertNoUnfinishedUpgrade,
@@ -401,6 +401,32 @@ describe('upgrade and restore against a scratch home', () => {
     held.close();
     // What the first run reported is still there to be read.
     expect((await scratch.restore()).putAside).toEqual(restored.putAside);
+  });
+
+  describe.each(['pages', 'header'] as const)('a live database with its %s damaged', (where) => {
+    it('is copied aside as it is and returned to its backup, and the previous version runs', async () => {
+      const before = await oldVersionInstalled();
+      await scratch.upgrade();
+      storeOneMoreEvent();
+      damage(db(), where);
+      const damaged = bytesOf(db());
+      const inode = statSync(db()).ino;
+
+      const restored = await scratch.restore();
+
+      expect(restored).toMatchObject({ outcome: 'restored', label: OLD });
+      expect(state()).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events, id: null });
+      expect(statSync(db()).ino).toBe(inode);
+      expect(recorded()).toHaveLength(1);
+      // The damaged file is kept, byte for byte.
+      expect(bytesOf(copied(recorded()[0]!))[0]).toBe(damaged[0]);
+      if (where === 'header') {
+        expect(restored.putAside).toMatchObject([{ notInBackup: null }]);
+        expect(restored.did.join('\n')).toMatch(/could not be read, so what only it holds is not known/);
+      }
+      expect(scratch.plistOf(OLD)).toBe(before.plist);
+      await expectOneHealthyAgent(OLD);
+    });
   });
 
   it('does not replace the database when its files cannot be copied aside', async () => {
@@ -864,6 +890,38 @@ describe('upgrade and restore against a scratch home', () => {
         }
       }
     }, 240_000);
+
+    it.each(['pages', 'header'] as const)('upgrade does not go forward onto a database with its %s damaged when the return cannot be made', async (where) => {
+      const before = await oldVersionInstalled();
+      await scratch.upgrade();
+      storeOneMoreEvent();
+      const points = await pointsOf(OLD, () => scratch.restore());
+      // The return was begun: the service is stopped and the database not yet replaced.
+      await returnTo(
+        points.find(
+          (point) =>
+            point.step === 'restoring' &&
+            point.launchd.jobs.length === 0 &&
+            readDatabaseState(join(point.files, '2', 'data', 'context.db'), { check: false })
+              .schemaVersion === latestSchemaVersion(),
+        )!,
+      );
+      damage(db(), where);
+      const damaged = bytesOf(db())[0];
+      rmSync(scratch.installedRelease);
+
+      await expect(scratch.upgrade()).rejects.toThrow(/cannot go forward/);
+
+      expect(fakeLaunchd.running()).toEqual([]);
+      expect(readUpgradeRecord(OLD)?.step).toBe('restoring');
+      expect(bytesOf(db())[0]).toBe(damaged);
+
+      // With the previous release back, the same command returns to the backup.
+      writeFileSync(scratch.installedRelease, 'a'.repeat(64));
+      expect(await scratch.upgrade()).toMatchObject({ outcome: 'restored', label: OLD });
+      expect(state()).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events });
+      await expectOneHealthyAgent(OLD);
+    }, 60_000);
 
     it('install is refused under a label, in a home or on a database that an unfinished upgrade names', async () => {
       await oldVersionInstalled();
