@@ -584,10 +584,14 @@ start a service on a database that `restore` or `upgrade` is still to write.
 The message names the record and the two commands that finish it.
 
 To bring in a database from elsewhere (an old `echo.db`, a copy for a
-rehearsal), copy it with SQLite and install on the copy:
+rehearsal), copy it with SQLite to where no database is yet, and install on
+the copy. The first command stops the line when a database is already there,
+so nothing is written over:
 
 ```sh
-sqlite3 "$SOURCE_DB" ".backup '$HOME/.echo-context/data/context.db'"
+test ! -e "$HOME/.echo-context/data/context.db" &&
+  mkdir -p "$HOME/.echo-context/data" &&
+  sqlite3 "$SOURCE_DB" ".backup '$HOME/.echo-context/data/context.db'"
 ```
 
 Capture is enabled by default for Codex and Claude Code. A missing source is
@@ -706,15 +710,16 @@ otherwise:
 | What | Name | Remove it |
 | --- | --- | --- |
 | The backup the upgrade took | `context.db` | not by hand; the next upgrade replaces it once its own is verified |
-| The database's files as they were, one folder for each time the backup was written over them | `context.before-restore.<time>.<random>/` | by hand, once you are sure nothing in it is wanted: `rm -r "$COPY"` |
+| The database's files as they were, one folder for each time the database was written over | `context.before-restore.<time>.<random>/` | by hand, once you are sure nothing in it is wanted: `rm -r "$COPY"` |
 | A copy a killed run did not finish | the same name ending `.partial` | by hand, at any time |
 
 A folder is as large as the database it copies, and a restore that is killed
 and run again makes another. Every result of `upgrade` and `restore` lists,
 under `putAside`, each folder that is still on disk: its `path`, the database
-it is a copy `of`, when it was taken (`at`), how many events it held that the
-backup did not (`notInBackup`, `null` when the copy could not be read as a
-database: a damaged file, or an empty one), and two commands. The path is
+it is a copy `of`, when it was taken (`at`), how many events it held that
+what replaced it did not (`notInReplacement`, `null` when the copy could not
+be read as a database: a damaged file, or an empty one), and two commands.
+The path is
 recorded before the folder is made, so a folder that is on disk is always
 listed. To look inside one (reading a copy rewrites its `-shm`, an index that
 holds no rows, and can leave an empty `-wal`; its file and log stay as they
@@ -727,21 +732,26 @@ sqlite3 -readonly "$COPY/context.db" "SELECT count(*) FROM events"
 To put the new version on what it holds:
 
 ```sh
-"$EXACT_CLI" upgrade \
-  --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
-  --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST"
-launchctl bootout gui/$(id -u)/com.echo.context
-sqlite3 "$DB" ".restore '$COPY/context.db'"
-"$EXACT_CLI" install --replace \
-  --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
-  --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST"
+"$EXACT_CLI" restore --from-copy "$COPY"
 ```
 
-The upgrade backs up what the previous version has stored since, so that is
-not lost either; the last command has the service accept the restored
-database on the same port and path, and migrates it first if the copy was
-made under the previous version. A copy of a damaged database is kept for
-SQLite's own recovery tools, not for these commands.
+This is the same write path as `restore`, with the copy in place of the
+backup, so there is nothing to paste that writes a database by hand. With
+the service still running it checks that the folder is one the record names,
+that the copy passes SQLite's check, that the installed release is the one
+running the command and that there is room. Then it stops the service, copies
+the database's files as they are into a new folder that the record names,
+writes the copy into the database file, migrates it if the copy was made
+under the previous version, gives the service the database's id and starts
+it. What the database held, the turns the previous version stored since
+among it, is in the new folder. If it is killed, run it again. If it refuses
+before it writes, the database is as it was and the service is started
+again.
+
+It needs the new version installed. After a `restore` the result prints the
+two commands joined by `&&`, the upgrade first, so that nothing follows an
+upgrade that was refused. A copy of a damaged database is refused; it is kept
+for SQLite's own recovery tools.
 
 Why a copy can matter: turns captured since the upgrade are not in the
 backup. The previous version resumes from the capture checkpoints in the
@@ -765,14 +775,15 @@ home and database. If neither works, set the record aside and install the new
 release over the plist that is in `~/Library/LaunchAgents` (add `--label` when
 that is an adopted agent's old label): it keeps that agent's port and database
 path, backs the database up to `context.before-install.db` if it has to
-migrate it, and starts it.
+migrate it, and starts it. It does not write the backup or a copy over the
+database.
 
 ```sh
 mv ~/.echo-context-authority/com.echo.context.upgrade.json \
-   ~/.echo-context-authority/com.echo.context.upgrade.failed.json
-"$EXACT_CLI" install --replace \
-  --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
-  --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST"
+   ~/.echo-context-authority/com.echo.context.upgrade.failed.json &&
+  "$EXACT_CLI" install --replace \
+    --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
+    --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST"
 ```
 
 A return to 0.1.0-beta.11 or an earlier release lasts only until the disk's
@@ -780,16 +791,44 @@ device number changes, which a reboot can do: those releases then refuse their
 own database, and the agent's output is discarded, so nothing shows. `upgrade`
 again rather than stay on one.
 
-### Restoring the database by hand
+### Restoring a backup by hand
 
-The upgrade prints the backup's path and these commands. Stop the service,
-restore into the file that is there, start the service:
+`restore` is the way back, and `restore --from-copy` the way to a copy. The
+upgrade prints both and no command that writes the database. Write a backup
+over the database by hand only when neither can run, and then with these
+lines, which keep the same rule: they stop at the first command that fails,
+and the database's files are copied before anything is written over them.
+Set `DB`, `BACKUP` (the backup to restore), `PORT` and the three variables of
+the release first.
 
 ```sh
-launchctl bootout gui/$(id -u)/com.echo.context
-sqlite3 "$DB" ".restore '$BACKUP'"
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.echo.context.plist
+launchctl bootout gui/$(id -u)/com.echo.context   # "No such process" is fine
+RECORD=~/.echo-context-authority/com.echo.context.upgrade.json
+DB=$(realpath "$DB") &&
+  COPY="$(dirname "$BACKUP")/context.by-hand.$(date -u +%Y%m%dT%H%M%SZ)" &&
+  [ "$(sqlite3 -readonly "$BACKUP" 'PRAGMA quick_check')" = ok ] &&
+  ! lsof -nP -iTCP:"$PORT" -sTCP:LISTEN &&
+  mkdir "$COPY" &&
+  cp -p "$DB"* "$COPY"/ &&
+  : > "$DB" &&
+  rm -f "$DB-wal" "$DB-shm" &&
+  sqlite3 "$DB" ".restore '$BACKUP'" &&
+  { [ ! -e "$RECORD" ] || mv "$RECORD" "$RECORD.by-hand"; } &&
+  "$EXACT_CLI" install --replace \
+    --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
+    --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST"
 ```
+
+In order: the path of the file itself, since SQLite keeps the log beside it
+and not beside a symlink; a new folder beside the backup; the backup must be
+a sound database (`.restore` from a file that is not there would write an
+empty database); nothing may listen on the port; the database's file, log and
+index are copied as they are; the file is emptied in place, so it stays the
+same file and SQLite accepts it whatever damage it had; the backup is written
+into it; the record of the upgrade, if there is one, is set aside, since
+`install` refuses beside an unfinished one; and the new release takes the
+database, migrating it and recording its id. The folder `$COPY` is yours to
+keep or remove.
 
 Take a backup of your own at any time, with the service running, into a file
 of your own: `sqlite3 "$DB" ".backup '$MY_BACKUP'"`. Never write to the
@@ -802,23 +841,16 @@ another database at its path, without touching it, with `the database at …
 is not the one this service was installed on`. The agent's output is
 discarded, so run `"$EXACT_CLI" status` after a restore.
 
-Two cases need one more step:
-
-- The backup was taken before the id existed (the one made when
-  0.1.0-beta.11 was upgraded), and you want the *new* version on it. Restore
-  it as above, then run `install --replace` with the usual digests instead of
-  `launchctl bootstrap`: it migrates the database and records its id.
-  `restore` needs nothing extra: it returns that backup to the version that
-  made it.
-- Do not copy a backup over the database with `cp`. After a crash the old
-  write-ahead log (`context.db-wal`) is still beside it, and SQLite would write
-  that log into the copied file and damage it. The daemon checks for this
-  before it opens the database and refuses to start, leaving the file as it
-  is, with `context.db-wal does not belong to this database file`. If the file
-  was copied from a backup, delete `context.db-wal` and `context.db-shm` and
-  start the service again. The check cannot see a log that was restarted after
-  the backup was taken while the database did not grow in between, so
-  `.restore` remains the way to restore.
+Do not copy a backup over the database with `cp`. After a crash the old
+write-ahead log (`context.db-wal`) is still beside it, and SQLite would write
+that log into the copied file and damage it. The daemon checks for this
+before it opens the database and refuses to start, leaving the file as it
+is, with `context.db-wal does not belong to this database file`. If the file
+was copied from a backup, move `context.db-wal` and `context.db-shm` out of
+that folder, keeping them until the history is seen to be whole, and start
+the service again. The check cannot see a log that was restarted after the
+backup was taken while the database did not grow in between, so the lines
+above remain the way to restore by hand.
 
 ### Coming from a versioned label
 
@@ -844,20 +876,20 @@ Do not run `install` there: it would make a second, empty installation beside
 the one that holds the history.
 
 The adopted agent keeps its port, and `status` asks the default port, 38478,
-unless told otherwise. For an agent adopted on 39478:
+unless told otherwise. For an agent adopted on another port, such as 39478:
 
 ```sh
-"$EXACT_CLI" status --port 39478
+"$EXACT_CLI" status --port "$PORT"
 ```
 
 ### Uninstall
 
 ```sh
-"$EXACT_CLI" uninstall [--label LABEL]
+"$EXACT_CLI" uninstall
 ```
 
-stops the service and removes its plist. The home, the database and the
-backup are left.
+stops the service and removes its plist (`--label` names another agent). The
+home, the database and the backup are left.
 
 ## Authority and provenance
 

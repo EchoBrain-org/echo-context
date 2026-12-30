@@ -187,6 +187,15 @@ describe('upgrade and restore against a scratch home', () => {
     live.close();
   }
 
+  /** One more event, stored while a command runs. */
+  function storeOneMoreEventLater(): void {
+    const live = new Database(db());
+    live
+      .prepare('INSERT INTO events (id, source, timestamp, content, metadata) VALUES (?, ?, ?, ?, ?)')
+      .run('during-the-command', 'fs:/tmp/session.jsonl', '2026-09-21T12:00:00.000Z', 'during', '{}');
+    live.close();
+  }
+
   /** A turn the returned old version stored whose session file is gone: it
    * is in the database and nowhere else. */
   function storeATurnNothingElseHolds(): void {
@@ -206,6 +215,26 @@ describe('upgrade and restore against a scratch home', () => {
       live.close();
     }
   }
+
+  /** The new version running on the backup's rows and one turn stored
+   * since, and a copy that holds what the first upgrade's version stored. */
+  async function copyToBringBack(): Promise<{ copy: string; events: number }> {
+    const before = await oldVersionInstalled();
+    await scratch.upgrade();
+    storeOneMoreEvent();
+    await scratch.restore();
+    await scratch.upgrade();
+    storeATurnNothingElseHolds();
+    return { copy: recorded()[0]!, events: before.events };
+  }
+  const holdsAfterUpgrade = (path = db()): boolean => {
+    const held = new Database(path, { readonly: true });
+    try {
+      return held.prepare("SELECT 1 FROM events WHERE id = 'after-upgrade'").get() !== undefined;
+    } finally {
+      held.close();
+    }
+  };
 
   async function expectOneHealthyAgent(label: string, where = ''): Promise<void> {
     expect(fakeLaunchd.running(), where).toEqual([label]);
@@ -531,9 +560,9 @@ describe('upgrade and restore against a scratch home', () => {
     expect(overwrites).toMatchObject([{ copy, identical: true, touched: 'copy' }]);
     expect(bytesOf(copied(copy!)).slice(0, 2)).toEqual([file, log]);
     expect(recorded()).toEqual([copy]);
-    expect(restored.putAside).toMatchObject([{ path: copy, of: db(), notInBackup: 2 }]);
+    expect(restored.putAside).toMatchObject([{ path: copy, of: db(), notInReplacement: 2 }]);
     expect(Date.parse(restored.putAside![0]!.at)).toBeLessThanOrEqual(Date.now());
-    expect(restored.putAside![0]!.bringBack).toContain(`.restore '${copied(copy!)}'`);
+    expect(restored.putAside![0]!.bringBack).toContain(`restore --from-copy '${copy}'`);
     expect(restored.putAside![0]!.lookInside).toContain(copied(copy!));
     expect(restored.did.join('\n')).toMatch(/it holds 2 events that the backup does not/);
     expect(state(copied(copy!))).toMatchObject({
@@ -566,7 +595,7 @@ describe('upgrade and restore against a scratch home', () => {
     const [copy] = recorded();
     const kept = join(copy!, 'history.db');
     expect(bytesOf(kept).slice(0, 2)).toEqual([file, log]);
-    expect(restored.putAside).toMatchObject([{ path: copy, of: real, notInBackup: 1 }]);
+    expect(restored.putAside).toMatchObject([{ path: copy, of: real, notInReplacement: 1 }]);
     expect(restored.putAside![0]!.lookInside).toContain(kept);
     const held = new Database(kept, { readonly: true });
     expect(held.prepare("SELECT count(*) AS n FROM events WHERE id = 'only-in-the-log'").get()).toEqual({ n: 1 });
@@ -590,7 +619,7 @@ describe('upgrade and restore against a scratch home', () => {
     const [copy] = recorded();
     expect(statSync(copied(copy!)).size).toBe(0);
     expect(bytesOf(copied(copy!))[1]).toBe(log);
-    expect(restored.putAside).toMatchObject([{ path: copy, notInBackup: null }]);
+    expect(restored.putAside).toMatchObject([{ path: copy, notInReplacement: null }]);
     expect(state()).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events });
     await expectOneHealthyAgent(OLD);
   });
@@ -639,7 +668,7 @@ describe('upgrade and restore against a scratch home', () => {
       // The damaged file is kept, byte for byte.
       expect(bytesOf(copied(recorded()[0]!))[0]).toBe(damaged[0]);
       if (where === 'header') {
-        expect(restored.putAside).toMatchObject([{ notInBackup: null }]);
+        expect(restored.putAside).toMatchObject([{ notInReplacement: null }]);
         expect(restored.did.join('\n')).toMatch(/could not be read as a database, so what only it holds is not known/);
       }
       expect(scratch.plistOf(OLD)).toBe(before.plist);
@@ -657,7 +686,7 @@ describe('upgrade and restore against a scratch home', () => {
     // A new upgrade begins a new record, and the copy is still an operator's to know of.
     const upgraded = await scratch.upgrade();
     expect(upgraded).toMatchObject({ outcome: 'upgraded' });
-    expect(upgraded.putAside).toMatchObject([{ path: first, of: db(), notInBackup: 1 }]);
+    expect(upgraded.putAside).toMatchObject([{ path: first, of: db(), notInReplacement: 1 }]);
     expect(upgraded.putAside![0]!.lookInside).toBe(
       `sqlite3 -readonly '${copied(first!)}' "SELECT count(*) FROM events"`,
     );
@@ -729,6 +758,99 @@ describe('upgrade and restore against a scratch home', () => {
     expect(sha(backup())).toBe(backupBefore);
     expect(scratch.plistOf(OLD)).toBe(plistBefore);
     expect(fakeLaunchd.running()).toEqual([OLD]);
+  });
+
+  it('prints no command line that writes a database, a plist or launchd by hand', async () => {
+    await oldVersionInstalled();
+    const upgraded = await scratch.upgrade();
+    storeOneMoreEvent();
+    const restored = await scratch.restore();
+    const again = await scratch.upgrade();
+    const [copy] = recorded();
+    const broughtBack = await scratch.bringBack(copy!);
+
+    for (const result of [upgraded, restored, again, broughtBack]) {
+      // Reading a copy is the one thing an operator is given to paste.
+      expect(JSON.stringify(result).replaceAll('sqlite3 -readonly', '')).not.toMatch(
+        /sqlite3|\.restore|launchctl|byHand/i,
+      );
+    }
+    expect(upgraded.undo).toBe('echo-context restore --label test.echo.context.old');
+    const fromCopy = `echo-context restore --from-copy '${copy}' --label ${OLD}`;
+    // The previous version has no such command, so the new one is installed first.
+    expect(restored.putAside![0]!.bringBack).toMatch(
+      new RegExp(`^echo-context upgrade --label ${OLD} --expected-artifact-digest e{64} --expected-promotion-receipt-digest f{64} && `),
+    );
+    expect(restored.putAside![0]!.bringBack.endsWith(` && ${fromCopy}`)).toBe(true);
+    expect(again.putAside![0]!.bringBack).toBe(fromCopy);
+  });
+
+  describe('bringing a copy back', () => {
+    it('goes through the one write path: what is there is copied aside first, then replaced, and the service accepts the database', async () => {
+      const { copy, events } = await copyToBringBack();
+      const copyBytes = bytesOf(copied(copy)).slice(0, 2);
+      const inode = statSync(db()).ino;
+      const overwrites = watchOverwrites();
+
+      const result = await scratch.bringBack(copy);
+
+      expect(result).toMatchObject({ outcome: 'brought_back', label: OLD });
+      expect(overwrites).toMatchObject([{ identical: true, touched: 'copy' }]);
+      expect(recorded()).toEqual([copy, overwrites[0]!.copy]);
+      // The turn stored since is in the new copy, and the database holds the old one's rows.
+      expect(turnsNothingElseHolds(copied(recorded()[1]!))).toBe(1);
+      expect(turnsNothingElseHolds()).toBe(0);
+      expect(holdsAfterUpgrade()).toBe(true);
+      expect(state()).toMatchObject({ schemaVersion: latestSchemaVersion(), events: events + 1 });
+      expect(statSync(db()).ino).toBe(inode);
+      expect(bytesOf(copied(copy)).slice(0, 2)).toEqual(copyBytes);
+      expect(result.putAside?.map((each) => each.path)).toEqual(recorded());
+      expect(result.putAside![1]).toMatchObject({ notInReplacement: 1 });
+      expect(scratch.plistOf(OLD)).toContain(`<string>${state().id}</string>`);
+      expect(readUpgradeRecord(OLD)?.step).toBe('done');
+      await expectOneHealthyAgent(OLD);
+    });
+
+    it('is refused, with the service still running, for a folder the record does not name, a damaged copy, and under the previous version', async () => {
+      const { copy } = await copyToBringBack();
+      const calls: string[] = [];
+      fakeLaunchd.onChange = (call) => calls.push(call);
+      const asLeft = state();
+
+      await expect(scratch.bringBack(join(scratch.home, 'elsewhere'))).rejects.toThrow(
+        /is not a copy that the record of .* names/,
+      );
+      damage(copied(copy), 'pages');
+      await expect(scratch.bringBack(copy)).rejects.toThrow(/cannot be brought back: .*(quick_check|malformed)/);
+      expect(calls).toEqual([]);
+      expect(state()).toEqual(asLeft);
+      expect(fakeLaunchd.running()).toEqual([OLD]);
+
+      fakeLaunchd.onChange = null;
+      await scratch.restore();
+      await expect(scratch.bringBack(recorded()[1]!)).rejects.toThrow(
+        /is on the version the upgrade replaced; run upgrade first/,
+      );
+      expect(fakeLaunchd.running()).toEqual([OLD]);
+    });
+
+    it('does not write over a database another process is writing, and starts the service again', async () => {
+      const { copy } = await copyToBringBack();
+      const asLeft = state();
+      overwrite.copied = () => {
+        overwrite.copied = null;
+        storeOneMoreEventLater();
+      };
+
+      await expect(scratch.bringBack(copy)).rejects.toThrow(
+        /was not brought back: .* was written after it was copied.*was not replaced, and .* was started again/,
+      );
+
+      expect(state().events).toBe(asLeft.events + 1);
+      expect(turnsNothingElseHolds()).toBe(1);
+      await eventually(() => fakeLaunchd.isHealthy(OLD));
+      expect(fakeLaunchd.running()).toEqual([OLD]);
+    });
   });
 
   describe('what a return needs is checked before anything is stopped', () => {
@@ -1097,7 +1219,7 @@ describe('upgrade and restore against a scratch home', () => {
         expect(result.putAside?.map((copy) => copy.path), finish).toEqual(
           recorded().filter((copy) => existsSync(copy)),
         );
-        expect(result.putAside?.at(-1), finish).toMatchObject({ notInBackup: 1 });
+        expect(result.putAside?.at(-1), finish).toMatchObject({ notInReplacement: 1 });
         if (existsSync(first!)) expect(bytesOf(copied(first!)), finish).toEqual(firstBytes);
         await expectOneHealthyAgent(OLD, finish);
       }
@@ -1210,6 +1332,46 @@ describe('upgrade and restore against a scratch home', () => {
       writeFileSync(scratch.installedRelease, 'a'.repeat(64));
       expect(await scratch.upgrade()).toMatchObject({ outcome: 'restored', label: OLD });
       expect(state()).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events });
+      await expectOneHealthyAgent(OLD);
+    }, 60_000);
+
+    it('killed at any point, is finished by running it again, and what was in the database is in a copy', async () => {
+      const { copy } = await copyToBringBack();
+      const points = distinct(await pointsOf(OLD, () => scratch.bringBack(copy)));
+      expect(points.length).toBeGreaterThan(3);
+
+      for (const point of points) {
+        const where = `killed after ${point.after}`;
+        await returnTo(point);
+
+        expect(await scratch.bringBack(copy), where).toMatchObject({ outcome: 'brought_back' });
+
+        expect(holdsAfterUpgrade(), where).toBe(true);
+        expect(turnsNothingElseHolds(), where).toBe(0);
+        expect(
+          recorded().filter((each) => existsSync(copied(each)) && turnsNothingElseHolds(copied(each)) === 1).length,
+          where,
+        ).toBeGreaterThan(0);
+        await expectOneHealthyAgent(OLD, where);
+      }
+    }, 120_000);
+
+    it('a copy made under the previous version is brought back and migrated', async () => {
+      await returnTo(await killedWithTheDatabaseBack());
+      // The old version, started by hand, stores a turn; the next run keeps it in a copy.
+      storeATurnNothingElseHolds();
+      await scratch.restore();
+      const copy = recorded()[1]!;
+      expect(state(copied(copy)).schemaVersion).toBe(OLD_SCHEMA);
+      await scratch.upgrade();
+
+      expect(await scratch.bringBack(copy)).toMatchObject({ outcome: 'brought_back' });
+
+      expect(turnsNothingElseHolds()).toBe(1);
+      expect(state()).toMatchObject({
+        schemaVersion: latestSchemaVersion(),
+        events: state(backup()).events + 1,
+      });
       await expectOneHealthyAgent(OLD);
     }, 60_000);
 

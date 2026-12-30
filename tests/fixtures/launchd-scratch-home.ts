@@ -15,7 +15,11 @@ import {
   type ContextRuntimeConfig,
 } from '../../src/runtime/config.js';
 import { installLaunchdAgent } from '../../src/runtime/launchd.js';
-import { restoreLaunchdAgent, upgradeLaunchdAgent } from '../../src/runtime/upgrade.js';
+import {
+  restoreFromCopy,
+  restoreLaunchdAgent,
+  upgradeLaunchdAgent,
+} from '../../src/runtime/upgrade.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 import { fakeLaunchd } from './fake-launchd.js';
 
@@ -156,6 +160,8 @@ export interface ScratchHome {
   }) => ReturnType<typeof upgradeLaunchdAgent>;
   /** Go back from the upgrade of `label`. */
   restore: (label?: string) => ReturnType<typeof restoreLaunchdAgent>;
+  /** Put the installed version on what a copy kept by a restore holds. */
+  bringBack: (folder: string, label?: string) => ReturnType<typeof restoreFromCopy>;
   plistOf: (label: string) => string;
   /** Every file the commands wrote, except the databases. */
   writtenText: () => string;
@@ -241,6 +247,8 @@ export function useScratchHome(deadlineMs: number): ScratchHome {
         healthTimeoutMs: options.deadlineMs ?? deadlineMs,
       }),
     restore: (label = OLD) => restoreLaunchdAgent({ label, healthTimeoutMs: deadlineMs }),
+    bringBack: (folder, label = OLD) =>
+      restoreFromCopy({ label, folder, cliPath, healthTimeoutMs: deadlineMs }),
     plistOf: (label) =>
       readFileSync(join(home, 'Library', 'LaunchAgents', `${label}.plist`), 'utf8'),
     writtenText: () => textUnder(home),

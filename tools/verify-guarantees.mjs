@@ -1493,8 +1493,8 @@ export const GUARANTEES = [
     violation: [
       text(
         UPGRADE,
-        '  copy.notInBackup = onlyInCopy(copy, record.backup.path);',
-        '  copy.notInBackup = onlyInCopy(copy, record.backup.path);\n  readDatabaseState(dbPath, { check: false });',
+        '  copy.notInReplacement = onlyInCopy(copy, record.backup.path);',
+        '  copy.notInReplacement = onlyInCopy(copy, record.backup.path);\n  readDatabaseState(dbPath, { check: false });',
       ),
     ],
     tests: [UPGRADES],
@@ -1542,6 +1542,42 @@ export const GUARANTEES = [
     violation: [atStart(BACKUP, 'isInUse', `${ALWAYS} return ['SQLITE_BUSY', 'SQLITE_LOCKED'].includes($0.code);`)],
     tests: [BACKUPS],
     proof: 'SQLITE_BUSY_RECOVERY means another connection has the database open',
+  },
+  {
+    id: 'no-printed-overwrite',
+    rule: 'No result of upgrade or restore prints a command line that writes a database, a plist or launchd by hand.',
+    where: RESTORE_RULE,
+    violation: [
+      text(
+        UPGRADE,
+        "  if (record.step !== 'restored') return fromCopy;",
+        "  if (record.step !== 'restored') return `sqlite3 '${copy.of}' \".restore '${copy.path}'\"`;",
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'prints no command line that writes a database',
+  },
+  {
+    id: 'printed-line-stops-at-a-refusal',
+    rule: 'The line printed after a return runs nothing more when its upgrade is refused.',
+    where: RESTORE_RULE,
+    violation: [text(UPGRADE, '    ` && ${fromCopy}`', '    `; ${fromCopy}`')],
+    tests: [UPGRADES],
+    proof: 'prints no command line that writes a database',
+  },
+  {
+    id: 'bring-back-copies-first',
+    rule: 'Bringing a copy back goes through the one write path: what the database holds is copied aside first.',
+    where: RESTORE_RULE,
+    violation: [
+      text(
+        UPGRADE,
+        "      const restored = await replaceDatabase(\n        record,\n        { path: source!, holds, name: 'the copy brought back' },\n        did,\n        () => {\n          replaced = true;\n        },\n      );",
+        '      const restored = await restoreDatabase(source!, dbPath, holds);\n      replaced = true;',
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'goes through the one write path',
   },
   {
     id: 'restore-needs-copy',

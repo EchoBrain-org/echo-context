@@ -827,9 +827,9 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       check(ledger(database(homeOne)).holding('undo-only-here') === 0, 'the previous release holds a turn it never saw');
       const kept = undone.putAside.at(-1);
       const keptDatabase = join(kept.path, 'context.db');
-      check(kept.of === database(homeOne) && kept.notInBackup >= 1, `unexpected copy: ${JSON.stringify(kept)}`);
+      check(kept.of === database(homeOne) && kept.notInReplacement >= 1, `unexpected copy: ${JSON.stringify(kept)}`);
       check(
-        undone.did.some((line) => line.includes(`it holds ${kept.notInBackup} events that the backup does not`)),
+        undone.did.some((line) => line.includes(`it holds ${kept.notInReplacement} events that the backup does not`)),
         `the count is not among what the command did: ${undone.did.join('; ')}`,
       );
       const copy = ledger(keptDatabase);
@@ -1160,7 +1160,7 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       );
       check(sha256(keptDatabaseOf(firstCopy)) === firstBytes, 'the first copy was changed');
       const kept = result.putAside.at(-1);
-      check(kept.of === database(homeKilled) && kept.notInBackup >= 1, `unexpected copy: ${JSON.stringify(kept)}`);
+      check(kept.of === database(homeKilled) && kept.notInReplacement >= 1, `unexpected copy: ${JSON.stringify(kept)}`);
       const copy = ledger(keptDatabaseOf(kept));
       check(copy.holding('killed-weeks-later') > 0, 'the turn that was in no backup and no session file is in no copy');
       check((await lookInside(kept)) === copy.events, 'the documented command did not count the copy\'s events');
@@ -1223,7 +1223,7 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
         const kept = result.putAside.at(-1);
         check(sha256(keptDatabaseOf(kept)) === damaged, 'the copy is not the damaged file, byte for byte');
         if (at === 0) {
-          check(kept.notInBackup === null, `notInBackup ${kept.notInBackup}`);
+          check(kept.notInReplacement === null, `notInReplacement ${kept.notInReplacement}`);
           check(result.did.some((line) => line.includes('could not be read')), `unexpected steps: ${result.did.join('; ')}`);
         }
       });

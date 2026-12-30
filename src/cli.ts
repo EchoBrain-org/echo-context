@@ -15,6 +15,7 @@ import {
 import {
   assertNoUnfinishedUpgrade,
   replacementEnvironment,
+  restoreFromCopy,
   restoreLaunchdAgent,
   upgradeLaunchdAgent,
 } from './runtime/upgrade.js';
@@ -120,12 +121,15 @@ Usage:
   echo-context status [--host HOST] [--port PORT]
   echo-context install --expected-artifact-digest SHA256 --expected-promotion-receipt-digest SHA256 [--label LABEL] [--replace [--switch-database]] [--no-start] [--health-timeout SECONDS] [runtime and capture options]
   echo-context upgrade --expected-artifact-digest SHA256 --expected-promotion-receipt-digest SHA256 [--label LABEL] [--from-label OLD_LABEL] [--backup-dir PATH] [--health-timeout SECONDS]
-  echo-context restore [--label LABEL] [--health-timeout SECONDS]
+  echo-context restore [--label LABEL] [--from-copy FOLDER] [--health-timeout SECONDS]
   echo-context uninstall [--label LABEL]
   echo-context version
 
 install --replace keeps the installed agent's configuration and changes only the
 options given; another --home or --db needs --switch-database.
+restore returns to the version and database the last upgrade replaced. With
+--from-copy it puts the installed version on a copy an earlier restore kept;
+either way, what the database holds is first copied aside.
 
 Runtime options: --home PATH --db PATH --host LOOPBACK_HOST --port PORT
 Capture options: ${CAPTURE_OPTIONS.map((capture) => capture.enableFlag.replace('--', '--[no-]')).join(' ')}
@@ -255,12 +259,16 @@ async function main(): Promise<void> {
 
   if (command === 'restore') {
     const restoreArgs = args.slice(1);
-    assertOptions(restoreArgs, ['--label', '--health-timeout']);
+    assertOptions(restoreArgs, ['--label', '--from-copy', '--health-timeout']);
+    const folder = option(restoreArgs, '--from-copy');
+    const common = {
+      label: option(restoreArgs, '--label'),
+      healthTimeoutMs: healthTimeoutMs(restoreArgs),
+    };
     print(
-      await restoreLaunchdAgent({
-        label: option(restoreArgs, '--label'),
-        healthTimeoutMs: healthTimeoutMs(restoreArgs),
-      }),
+      folder === undefined
+        ? await restoreLaunchdAgent(common)
+        : await restoreFromCopy({ ...common, folder, cliPath: fileURLToPath(import.meta.url) }),
     );
     return;
   }

@@ -78,8 +78,8 @@ export function assertWalFitsDatabase(path: string): void {
         `${basename(walPath)} does not belong to this database file: ${dbPath} has ` +
           `${pagesInFile} pages, the log's last commit counts ${pagesAfterLastCommit}, and ` +
           `page ${page} is in neither. The file was replaced while the log of a killed ` +
-          `process was left beside it. If it was restored from a backup, delete ` +
-          `${walPath} and ${dbPath}-shm, then start again.`,
+          `process was left beside it. If it was restored from a backup, move ` +
+          `${walPath} and ${dbPath}-shm out of that folder, then start again.`,
       );
     }
   } finally {

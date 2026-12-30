@@ -107,9 +107,9 @@ export interface PutAside {
   /** The database file they are a copy of, with any symlink followed. */
   of: string;
   at: string;
-  /** Events the copy holds that the backup does not; null when the copy
-   * could not be read as a database. */
-  notInBackup: number | null;
+  /** Events the copy holds that what was written over the database does
+   * not; null when the copy could not be read as a database. */
+  notInReplacement: number | null;
 }
 
 export interface UpgradeOptions {
@@ -124,7 +124,7 @@ export interface UpgradeOptions {
 }
 
 export interface UpgradeResult {
-  outcome: 'upgraded' | 'restored' | 'unchanged';
+  outcome: 'upgraded' | 'restored' | 'unchanged' | 'brought_back';
   label: string;
   version: string | null;
   previousVersion: string | null;
@@ -135,11 +135,10 @@ export interface UpgradeResult {
   did: string[];
   /** Why an upgrade went back, when it did. */
   error?: string;
-  /** The copies kept of the database a return replaced and still on disk,
-   * with the commands that read one and that put the new version on it. */
+  /** The copies kept of a database that was replaced and still on disk, with
+   * the commands that read one and that put the new version on it. */
   putAside?: Array<PutAside & { lookInside: string; bringBack: string }>;
   undo?: string;
-  restoreByHand?: string;
 }
 
 const DEFAULT_HEALTH_TIMEOUT_MS = 300_000;
@@ -315,14 +314,17 @@ function installedAgents(): string[] {
     .sort();
 }
 
+/** The Node and the CLI a plist runs. */
+function programOf(plist: string): Array<string | undefined> {
+  const block = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(plist)?.[1] ?? '';
+  return [...block.matchAll(/<string>([^<]*)<\/string>/g)].map((match) => unxml(match[1]!));
+}
+
 /** Why the version a plist runs would not start again, or null: its program
  * must be there and pass the check that release makes of itself at every
  * start, against the receipt its plist names. */
 export function programObstacle(label: string, plist: string): string | null {
-  const block = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(plist)?.[1] ?? '';
-  const [node, cli] = [...block.matchAll(/<string>([^<]*)<\/string>/g)].map((match) =>
-    unxml(match[1]!),
-  );
+  const [node, cli] = programOf(plist);
   if (node === undefined || cli === undefined) return `the plist of ${label} names no program`;
   for (const path of [node, cli]) {
     if (!existsSync(path)) return `${path}, which ${label} runs, is gone`;
@@ -628,12 +630,19 @@ function putAside(record: UpgradeRecord): PutAside {
     ),
     of: realDatabasePath(record.databasePath),
     at,
-    notInBackup: null,
+    notInReplacement: null,
   };
   record.putAside = [...(record.putAside ?? []), copy];
   writeRecord(record, record.step);
   copyDatabaseFiles(copy.of, copy.path);
   return copy;
+}
+
+/** The database file in a copy, or null when there is none to open: SQLite
+ * makes a file that is not there and deletes the log of an empty one. */
+function copiedDatabase(copy: PutAside): string | null {
+  const file = join(copy.path, basename(copy.of));
+  return existsSync(file) && statSync(file).size > 0 ? file : null;
 }
 
 /** How many events a copy holds that the database at `otherPath` does not,
@@ -643,9 +652,8 @@ function putAside(record: UpgradeRecord): PutAside {
  * an error of reading the copy, whose bytes are on disk whatever SQLite
  * makes of them, and the database itself has not been opened. */
 function onlyInCopy(copy: PutAside, otherPath: string): number | null {
-  const file = join(copy.path, basename(copy.of));
-  // SQLite makes a file that is not there and deletes the log of an empty one.
-  if (!existsSync(file) || statSync(file).size === 0) return null;
+  const file = copiedDatabase(copy);
+  if (file === null) return null;
   try {
     assertNoLiveWriter(file, copy.of);
     return eventsMissingFrom(file, otherPath);
@@ -655,35 +663,38 @@ function onlyInCopy(copy: PutAside, otherPath: string): number | null {
   }
 }
 
-/** Write the backup over the database, whose service is proven stopped. The
- * copy of the database's files is the first thing that touches them: nothing
+/** The one way a database is written over, with its service proven stopped:
+ * `source`, a database file that held `holds`, is written into it. The copy
+ * of the database's files is the first thing that touches them: nothing
  * opens the database before it, and what is known of the database is read
  * from the copy. The database is written only if no running process is its
- * writer and, looked at once more after the backup is checked, its file and
- * log are as they were when they were copied. */
+ * writer and, looked at once more after the source is checked, its file and
+ * log are as they were when they were copied; `writing` is called then. */
 async function replaceDatabase(
   record: UpgradeRecord,
-  holds: DatabaseState,
+  source: { path: string; holds: DatabaseState; name: string },
   did: string[],
+  writing?: () => void,
 ): Promise<DatabaseState> {
   const dbPath = realDatabasePath(record.databasePath);
   const asCopied = writeMarks(dbPath);
   const copy = putAside(record);
-  copy.notInBackup = onlyInCopy(copy, record.backup.path);
+  copy.notInReplacement = onlyInCopy(copy, source.path);
   writeRecord(record, record.step);
   did.push(
     `kept the files of the database being replaced, as they were, in ${copy.path}: ` +
-      (copy.notInBackup === null
+      (copy.notInReplacement === null
         ? 'the copy could not be read as a database, so what only it holds is not known'
-        : `it holds ${copy.notInBackup} events that the backup does not`),
+        : `it holds ${copy.notInReplacement} events that ${source.name} does not`),
   );
-  return restoreDatabase(record.backup.path, dbPath, holds, () => {
+  return restoreDatabase(source.path, dbPath, source.holds, () => {
     if (writeMarks(dbPath) !== asCopied) {
       throw new Error(
         `${dbPath} was written after it was copied: another process has it open, ` +
           `so it was left as it is`,
       );
     }
+    writing?.();
   });
 }
 
@@ -735,7 +746,11 @@ async function goBack(
 
   if (record.step === 'restoring') {
     if (record.backup.holds !== null) {
-      const restored = await replaceDatabase(record, record.backup.holds, did);
+      const restored = await replaceDatabase(
+        record,
+        { path: record.backup.path, holds: record.backup.holds, name: 'the backup' },
+        did,
+      );
       did.push(
         `restored the database from ${record.backup.path}: schema ${restored.schemaVersion}, ` +
           `${restored.events} events, quick_check ok`,
@@ -785,20 +800,19 @@ function copiesKept(record: UpgradeRecord): string {
   return copies.length === 0 ? '' : `; kept, and never removed by a command: ${copies.join(', ')}`;
 }
 
-/** The commands that put the new version on a copy of the database: upgrade,
- * which backs up what the previous version has, then restore the copy by hand
- * and have the service accept it. */
+/** The command that puts the new version on what a copy holds. After a
+ * return the new version is installed first: the previous one has no such
+ * command, and may not read the copy. */
 function bringBack(record: UpgradeRecord, copy: PutAside): string {
   const label = record.label === DEFAULT_LAUNCHD_LABEL ? '' : ` --label ${record.label}`;
+  const fromCopy = `echo-context restore --from-copy '${copy.path}'${label}`;
+  if (record.step !== 'restored') return fromCopy;
   const from = record.previous.label === record.label ? '' : ` --from-label ${record.previous.label}`;
-  const digests =
-    ` --expected-artifact-digest ${record.next.artifactDigest}` +
-    ` --expected-promotion-receipt-digest ${record.next.promotionReceiptDigest}`;
   return (
-    `echo-context upgrade${label}${from}${digests}; ` +
-    `launchctl bootout gui/${process.getuid?.() ?? ''}/${record.label}; ` +
-    `sqlite3 '${copy.of}' ".restore '${join(copy.path, basename(copy.of))}'"; ` +
-    `echo-context install --replace${label}${digests}`
+    `echo-context upgrade${label}${from}` +
+    ` --expected-artifact-digest ${record.next.artifactDigest}` +
+    ` --expected-promotion-receipt-digest ${record.next.promotionReceiptDigest}` +
+    ` && ${fromCopy}`
   );
 }
 
@@ -808,7 +822,6 @@ function result(
   did: string[],
 ): UpgradeResult {
   const upgraded = outcome !== 'restored';
-  const service = `gui/${process.getuid?.() ?? ''}/${record.label}`;
   return {
     outcome,
     label: upgraded ? record.label : record.previous.label,
@@ -833,10 +846,6 @@ function result(
     ...(upgraded
       ? {
           undo: `echo-context restore${record.label === DEFAULT_LAUNCHD_LABEL ? '' : ` --label ${record.label}`}`,
-          restoreByHand:
-            `launchctl bootout ${service}; ` +
-            `sqlite3 '${record.databasePath}' ".restore '${record.backup.path}'"; ` +
-            `launchctl bootstrap gui/${process.getuid?.() ?? ''} '${plistPathForLabel(record.label)}'`,
         }
       : {}),
   };
@@ -997,6 +1006,142 @@ export async function restoreLaunchdAgent(options: {
       options.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS,
       [],
     );
+  } finally {
+    operationLock.release();
+  }
+}
+
+/** Put the installed version on what a copy kept of the database holds,
+ * through the one write path: what the database holds now is copied aside
+ * first. Run again after a kill, it does the same from the start. */
+export async function restoreFromCopy(options: {
+  label?: string;
+  folder: string;
+  cliPath: string;
+  healthTimeoutMs?: number;
+}): Promise<UpgradeResult> {
+  const operationLock = acquireAuthorityOperationLock();
+  try {
+    const label = options.label ?? DEFAULT_LAUNCHD_LABEL;
+    const healthTimeoutMs = options.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS;
+    const record = readUpgradeRecord(label);
+    const copy = outstanding(record).find((each) => samePath(each.path, options.folder));
+    if (record === undefined || copy === undefined) {
+      throw new Error(
+        `${options.folder} is not a copy that the record of ${label} names ` +
+          `(${upgradeRecordPath(label)})`,
+      );
+    }
+    if (record.step !== 'done') {
+      throw new Error(
+        record.step === 'restored'
+          ? `${record.previous.label} is on the version the upgrade replaced; run upgrade ` +
+            `first, then this command: a copy is brought back onto the new version`
+          : `an upgrade of ${record.previous.label} was interrupted at "${record.step}"; ` +
+            `finish it first with restore or upgrade`,
+      );
+    }
+    const plistPath = plistPathForLabel(label);
+    const plist = readFileSync(plistPath, 'utf8');
+    const [, cli] = programOf(plist);
+    if (cli !== realpathSync(options.cliPath)) {
+      throw new Error(`${label} runs ${cli}; bring a copy back with that release's CLI`);
+    }
+    const config = configFromPlist(plist);
+    const dbPath = realDatabasePath(config.dbPath);
+    if (copy.of !== dbPath || !samePath(record.databasePath, dbPath)) {
+      throw new Error(`${copy.path} is a copy of ${copy.of}, and ${label} serves ${dbPath}`);
+    }
+    // Everything that can be checked is, while the service still runs.
+    const source = copiedDatabase(copy);
+    let holds: DatabaseState;
+    try {
+      if (source === null) throw new Error('it holds no database file');
+      holds = readDatabaseState(source, { check: true });
+    } catch (err) {
+      throw new Error(
+        `the copy in ${copy.path} cannot be brought back: ${errorMessage(err)}; a copy of a ` +
+          `damaged database is kept for SQLite's own recovery tools`,
+      );
+    }
+    if (holds.schemaVersion > latestSchemaVersion()) {
+      throw new Error(
+        `the copy is at schema ${holds.schemaVersion}, newer than the ` +
+          `${latestSchemaVersion()} this version supports`,
+      );
+    }
+    const backupFolder = dirname(record.backup.path);
+    const room =
+      unwritable(backupFolder) ??
+      roomObstacle(
+        [
+          { folder: backupFolder, bytes: sizeOfFiles(dbPath) },
+          { folder: dirname(dbPath), bytes: sizeOfFiles(source!) },
+        ],
+        'bringing the copy back needs',
+      );
+    if (room !== null) throw new Error(room);
+
+    const did: string[] = [];
+    let stopped = false;
+    let replaced = false;
+    try {
+      await stopLaunchdAgentsAndWait([label], config, stopTimeoutMs(healthTimeoutMs));
+      // A login must not start the service on a database that is being replaced.
+      disableLaunchdAgent(label);
+      did.push(`stopped ${label} and proved the port free`);
+      stopped = true;
+      const restored = await replaceDatabase(
+        record,
+        { path: source!, holds, name: 'the copy brought back' },
+        did,
+        () => {
+          replaced = true;
+        },
+      );
+      did.push(
+        `wrote ${source} over the database: schema ${restored.schemaVersion}, ` +
+          `${restored.events} events, quick_check ok`,
+      );
+      if (restored.schemaVersion < latestSchemaVersion()) {
+        const writer = acquireDatabaseAuthority(dbPath);
+        try {
+          new SqliteStorage(dbPath).close();
+          did.push(`migrated the database from schema ${restored.schemaVersion} to ${latestSchemaVersion()}`);
+        } finally {
+          writer?.release();
+        }
+      }
+      const databaseId = readDatabaseState(dbPath, { check: false }).id;
+      if (databaseId === null) throw new Error(`the database has no id: ${dbPath}`);
+      const launchConfig = withLaunchIdentity(config, {
+        ...readLaunchIdentity(plistPath),
+        instanceNonce: randomUUID(),
+        databaseId,
+      });
+      const next = renderLaunchdPlist(label, options.cliPath, launchConfig);
+      assertPlistValid(next);
+      atomicWrite({ filePath: plistPath, content: next, secretSensitive: true });
+      did.push(`wrote ${plistPath} with the database's id`);
+      await ensureLaunchdAgentStarted(label, plistPath, config, stopTimeoutMs(healthTimeoutMs));
+      const status = await waitForExactStart(label, launchConfig, healthTimeoutMs);
+      did.push(`started ${label} and found it ${describeServing(status)}`);
+      return result(record, 'brought_back', did);
+    } catch (err) {
+      let left = 'run the same command again once the cause is fixed';
+      if (stopped && !replaced) {
+        left = `the database was not replaced, and ${label} was started again`;
+        try {
+          await ensureLaunchdAgentStarted(label, plistPath, config, stopTimeoutMs(healthTimeoutMs));
+        } catch (startErr) {
+          left = `the database was not replaced; ${label} could not be started again: ${errorMessage(startErr)}`;
+        }
+      }
+      throw new Error(
+        `the copy in ${copy.path} was not brought back: ${errorMessage(err)}; ` +
+          `what was done: ${did.join('; ') || 'nothing'}; ${left}${copiesKept(record)}`,
+      );
+    }
   } finally {
     operationLock.release();
   }
