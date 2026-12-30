@@ -423,7 +423,7 @@ export type ServingStatus = 'healthy' | 'catching_up';
 
 /** Wait until the service launchd started for `label` owns the port and
  * reports that it serves, with every value in `expected` among its runtime
- * details, three times running. */
+ * details and no component unhealthy, three times running. */
 export async function waitForStarted(
   label: string,
   config: ContextRuntimeConfig,
@@ -440,20 +440,27 @@ export async function waitForStarted(
       const response = await fetch(url, { signal: AbortSignal.timeout(2_000) });
       const body = (await response.json()) as {
         status?: unknown;
-        components?: { runtime?: { details?: Record<string, unknown> } };
+        components?: Record<string, { status?: unknown; details?: Record<string, unknown> }>;
       };
-      const details = body.components?.runtime?.details;
+      const details = body.components?.['runtime']?.details;
       const exact = Object.entries(expected).every(([key, value]) => details?.[key] === value);
       const process = launchdProcess(label);
       const launchdAccepted =
         process.running &&
         process.pid !== null &&
         pidOwnsListeningSocket(process.pid, config.port);
-      const serving = body.status === 'healthy' || body.status === 'catching_up';
+      // While it catches up a daemon reports `catching_up` even when a
+      // component has already failed.
+      const unhealthy = Object.entries(body.components ?? {})
+        .filter(([, component]) => component?.status === 'unhealthy')
+        .map(([name]) => name);
+      const serving =
+        (body.status === 'healthy' || body.status === 'catching_up') && unhealthy.length === 0;
       consecutive = advanceAuthorityAcceptanceWindow(consecutive, serving && exact && launchdAccepted);
       if (consecutive >= REQUIRED_AUTHORITY_SAMPLES) return body.status as ServingStatus;
       last =
         `HTTP ${response.status}, status=${String(body.status)}, ` +
+        `unhealthy=${unhealthy.join(',') || 'none'}, ` +
         `version=${String(details?.['version'])}, exact_identity=${String(exact)}, ` +
         `launchd_socket_owner=${String(launchdAccepted)}`;
     } catch (err) {

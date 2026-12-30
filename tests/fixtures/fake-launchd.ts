@@ -32,6 +32,9 @@ export interface DaemonBehaviour {
   neverHealthyOnStart?: number;
   /** What /healthz reports until the daemon is healthy; `starting` if unset. */
   untilHealthy?: 'catching_up' | 'unhealthy';
+  /** The one start, counted from 1, whose capture reports itself unhealthy
+   * while the daemon as a whole reports `untilHealthy`. */
+  captureFailsOnStart?: number;
   /** Identity fields /healthz reports in place of the plist's: a healthy
    * daemon that is not the one that was installed. */
   reports?: Record<string, string>;
@@ -162,6 +165,9 @@ class FakeLaunchd {
         JSON.stringify({
           status: healthy ? 'healthy' : (this.behaviour.get(label)?.untilHealthy ?? 'starting'),
           components: {
+            ...(this.behaviour.get(label)?.captureFailsOnStart === job.start
+              ? { claude_code: { status: 'unhealthy', message: 'capture cannot be stored' } }
+              : {}),
             runtime: {
               details: {
                 version: ECHO_CONTEXT_VERSION,

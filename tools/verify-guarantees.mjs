@@ -1553,8 +1553,8 @@ export const GUARANTEES = [
     violation: [
       text(
         LAUNCHD,
-        "const serving = body.status === 'healthy' || body.status === 'catching_up';",
-        "const serving = body.status === 'healthy';",
+        "(body.status === 'healthy' || body.status === 'catching_up') && unhealthy.length === 0;",
+        "body.status === 'healthy' && unhealthy.length === 0;",
       ),
     ],
     tests: [UPGRADES],
@@ -1567,8 +1567,8 @@ export const GUARANTEES = [
     violation: [
       text(
         LAUNCHD,
-        "const serving = body.status === 'healthy' || body.status === 'catching_up';",
-        "const serving = body.status === 'healthy';",
+        "(body.status === 'healthy' || body.status === 'catching_up') && unhealthy.length === 0;",
+        "body.status === 'healthy' && unhealthy.length === 0;",
       ),
     ],
     tests: [UPGRADES],
@@ -1581,8 +1581,8 @@ export const GUARANTEES = [
     violation: [
       text(
         LAUNCHD,
-        "const serving = body.status === 'healthy' || body.status === 'catching_up';",
-        "const serving = body.status !== 'starting';",
+        "(body.status === 'healthy' || body.status === 'catching_up') && unhealthy.length === 0;",
+        "body.status !== 'starting' && unhealthy.length === 0;",
       ),
     ],
     tests: [UPGRADES],
