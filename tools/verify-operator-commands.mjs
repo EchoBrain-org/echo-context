@@ -756,7 +756,8 @@ async function upgradeSteps({ tarball, digests, port, label }) {
     check(!existsSync(plistPath(one)), 'the restore left the new plist');
     check(ledger(database(homeAdopted)).digest === adopted.digest, 'the restore changed the stored events');
 
-    for (const name of [versioned, stale]) await cli(['uninstall', '--label', name]);
+    // The stopped agent first, while the other still serves the port.
+    for (const name of [stale, versioned]) await cli(['uninstall', '--label', name]);
     check((await health(port)) === undefined, 'a service is still answering');
   });
 }
@@ -945,9 +946,7 @@ async function main() {
   }
 
   await step('uninstall: stops the service and removes its plist', async () => {
-    // The running service goes first: uninstall refuses a label while
-    // another service holds its port.
-    for (const name of [...labels].sort((a, b) => Number(loaded(b)) - Number(loaded(a)))) {
+    for (const name of labels) {
       if (!existsSync(plistPath(name))) continue;
       await cli(['uninstall', '--label', name]);
       check(!existsSync(plistPath(name)), `uninstall left ${name}.plist`);

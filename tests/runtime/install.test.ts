@@ -10,6 +10,7 @@ import {
 import { describe, expect, it } from 'vitest';
 import { eventually, OLD, useScratchHome } from '../fixtures/launchd-scratch-home.js';
 import { fakeLaunchd } from '../fixtures/fake-launchd.js';
+import { uninstallLaunchdAgent } from '../../src/runtime/launchd.js';
 
 const DEADLINE_MS = 1_500;
 const THIRD = 'test.echo.context.third';
@@ -133,6 +134,18 @@ describe('install against a scratch home', () => {
     await fakeLaunchd.rebootAndLogin();
     expect(fakeLaunchd.loaded()).toEqual([]);
   }, 60_000);
+
+  it('uninstalls a stopped agent while another agent serves its port, and leaves that one running', async () => {
+    await scratch.installOld();
+    leaveThirdAgent();
+    fakeLaunchd.disabled.add(THIRD);
+
+    expect(uninstallLaunchdAgent(THIRD)).toBe(scratch.plistPath(THIRD));
+
+    expect(existsSync(scratch.plistPath(THIRD))).toBe(false);
+    expect(fakeLaunchd.running()).toEqual([OLD]);
+    expect(fakeLaunchd.isHealthy(OLD)).toBe(true);
+  });
 
   it('says so when the database it is asked to install on has a log that is not its own', async () => {
     // A log whose only commit counts pages the file does not have.

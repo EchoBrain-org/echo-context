@@ -680,8 +680,12 @@ function readLaunchdEndpoint(plistPath: string): { host: string; port: number } 
   return { host, port };
 }
 
-function waitForStoppedEndpointSync(
+/** Wait until launchd no longer runs `label` and the process it ran no
+ * longer listens on the port. Another agent serving that port is no reason
+ * to keep a stopped agent's plist. */
+function waitForAgentGoneSync(
   label: string,
+  pid: number | null,
   endpoint: { host: string; port: number },
   timeoutMs: number,
 ): void {
@@ -689,18 +693,17 @@ function waitForStoppedEndpointSync(
   let consecutive = 0;
   while (Date.now() < deadline) {
     const process = launchdProcess(label);
-    const stoppedAndUnowned =
+    const gone =
       !process.running &&
       process.pid === null &&
-      listeningSocketOwnerPids(endpoint.port).size === 0;
-    consecutive = advanceAuthorityAcceptanceWindow(consecutive, stoppedAndUnowned);
+      (pid === null || !listeningSocketOwnerPids(endpoint.port).has(pid));
+    consecutive = advanceAuthorityAcceptanceWindow(consecutive, gone);
     if (consecutive >= REQUIRED_AUTHORITY_SAMPLES) return;
     const wait = spawnSync('/bin/sleep', ['0.5'], { encoding: 'utf8' });
     if (wait.status !== 0) throw new Error('could not wait for launchd stop confirmation');
   }
   throw new Error(
-    `launch agent ${label} did not remain stopped with an unowned endpoint at ` +
-      `${endpoint.host}:${endpoint.port}`,
+    `launch agent ${label} did not stop and let go of ${endpoint.host}:${endpoint.port}`,
   );
 }
 
@@ -709,8 +712,9 @@ function uninstallLaunchdAgentUnlocked(label = DEFAULT_LAUNCHD_LABEL): string {
   const plistPath = join(homedir(), 'Library', 'LaunchAgents', `${label}.plist`);
   if (existsSync(plistPath)) {
     const endpoint = readLaunchdEndpoint(plistPath);
+    const { pid } = launchdProcess(label);
     requestLaunchdStop(label);
-    waitForStoppedEndpointSync(label, endpoint, 30_000);
+    waitForAgentGoneSync(label, pid, endpoint, 30_000);
     unlinkSync(plistPath);
   }
   return plistPath;
