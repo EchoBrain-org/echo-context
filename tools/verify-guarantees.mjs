@@ -1589,6 +1589,150 @@ export const GUARANTEES = [
     proof: 'undoes an upgrade whose new version reports itself unhealthy',
   },
   {
+    id: 'unhealthy-component-is-not-started',
+    rule: 'A daemon that is catching up while one of its components reports unhealthy has not started: the upgrade is undone.',
+    where: AGENTS_FAILBACK,
+    violation: [
+      text(
+        LAUNCHD,
+        "(body.status === 'healthy' || body.status === 'catching_up') && unhealthy.length === 0;",
+        "(body.status === 'healthy' || body.status === 'catching_up') && unhealthy.length >= 0;",
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'undoes an upgrade whose new version is catching up while its capture reports unhealthy',
+  },
+  {
+    id: 'restore-copy-is-what-is-replaced',
+    rule: 'Wherever a kill leaves a return, the copy recorded before each write over the database is, byte for byte, the files that write replaces.',
+    where: RESTORE_RULE,
+    violation: [
+      text(
+        UPGRADE,
+        '  copyDatabaseFiles(record.databasePath, path);',
+        '  copyDatabaseFiles(record.backup.path, path);',
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'a fresh copy before every overwrite, and none once the database is back',
+  },
+  {
+    id: 'restore-copy-fresh-after-kill',
+    rule: 'Wherever a kill leaves a return, a run that writes over the database again takes a new copy first.',
+    where: RESTORE_RULE,
+    violation: [
+      text(
+        UPGRADE,
+        '      did.push(putAside(record));',
+        '      if (record.putAside === undefined) did.push(putAside(record));',
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'a fresh copy before every overwrite, and none once the database is back',
+  },
+  {
+    id: 'copy-is-raw',
+    rule: 'The copy kept of a database is of its files as they are, the log and its index included, and is never written into a folder that exists.',
+    where: RESTORE_RULE,
+    violation: [text(BACKUP, "    for (const suffix of ['', '-wal', '-shm']) {\n      if (!existsSync(`${dbPath}${suffix}`)) continue;", "    for (const suffix of ['']) {\n      if (!existsSync(`${dbPath}${suffix}`)) continue;")],
+    tests: [BACKUPS],
+    proof: 'copies a database\'s files as they are, damaged or not, into a folder that is new',
+  },
+  {
+    id: 'damaged-database-returned',
+    rule: 'A live database SQLite cannot read is copied aside as it is and returned to its backup.',
+    where: RESTORE_RULE,
+    violation: [
+      text(
+        UPGRADE,
+        "    if (err instanceof LiveWriterError || code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED') {",
+        "    if (err instanceof LiveWriterError || code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED' || Date.now() > 0) {",
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'is copied aside as it is and returned to its backup',
+  },
+  {
+    id: 'damaged-file-restored-into',
+    rule: 'A backup is restored into a file SQLite no longer takes for a database, in place.',
+    where: RESTORE_RULE,
+    violation: [
+      text(BACKUP, '    if (!isDamage(err)) throw err;', '    if (!isDamage(err) || Date.now() > 0) throw err;'),
+    ],
+    tests: [BACKUPS],
+    proof: 'restores a backup into a file SQLite no longer takes for a database',
+  },
+  {
+    id: 'upgrade-not-onto-damage',
+    rule: 'An upgrade does not go forward from a failed return onto a database that does not pass SQLite\'s check.',
+    where: RESTORE_RULE,
+    violation: [
+      text(
+        UPGRADE,
+        '    ({ schemaVersion } = readDatabaseState(record.databasePath, { check: true }));',
+        '    ({ schemaVersion } = readDatabaseState(record.databasePath, { check: false }));',
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'upgrade does not go forward onto a database with its pages damaged',
+  },
+  {
+    id: 'install-refuses-unfinished',
+    rule: 'install is refused under a label, in a home or on a database that an unfinished upgrade names.',
+    where: RESTORE_RULE,
+    violation: [
+      text(
+        UPGRADE,
+        '      label === record.label || label === record.previous.label',
+        '      label === record.label',
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'install is refused under a label, in a home or on a database that an unfinished upgrade names',
+  },
+  {
+    id: 'copies-named-by-every-command',
+    rule: 'Every copy kept and still on disk is named by every result, whatever its outcome, and carried into the next upgrade\'s record.',
+    where: RESTORE_RULE,
+    violation: [
+      text(
+        UPGRADE,
+        '    ...(outstanding(record).length > 0\n',
+        "    ...(outstanding(record).length > 0 && outcome === 'restored'\n",
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'names every copy it keeps, whatever the command and its outcome',
+  },
+  {
+    id: 'previous-release-checked-as-it-starts',
+    rule: 'Before anything is stopped, the release a return goes back to is checked as it checks itself at a start.',
+    where: RESTORE_RULE,
+    violation: [
+      text(
+        UPGRADE,
+        '    return `the release at ${cli} would refuse to start: ${errorMessage(err)}`;',
+        '    return errorMessage(err).length > 0 ? null : null;',
+      ),
+    ],
+    tests: ['tests/runtime/promotion-receipt.test.ts'],
+    proof: 'names what a stray file in the prefix would make the release refuse',
+  },
+  {
+    id: 'replace-needs-an-agent',
+    rule: 'install --replace is refused when the label has no installed agent to take a port, home and database from.',
+    where: OWNER_UPGRADE,
+    violation: [
+      text(
+        LAUNCHD,
+        '  if (!existsSync(plistPath) && options.replace === true) {',
+        '  if (!existsSync(plistPath) && options.replace === true && Date.now() < 0) {',
+      ),
+    ],
+    tests: [INSTALLS],
+    proof: 'refuses to replace an agent that is not installed',
+  },
+  {
     id: 'replace-keeps-database',
     rule: 'install --replace keeps the installed agent\'s port, home and database unless an option says otherwise.',
     where: OWNER_UPGRADE,
