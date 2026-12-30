@@ -306,6 +306,40 @@ describe('upgrade and restore against a scratch home', () => {
     await expectOneHealthyAgent(OLD);
   });
 
+  it('says what it did and why the upgrade failed when it cannot put the old version back', async () => {
+    await oldVersionInstalled();
+    const conflicting = new Database(db());
+    conflicting.exec('CREATE TABLE context_database (x)');
+    conflicting.close();
+    // The previous release is there when the upgrade begins and gone when it fails.
+    fakeLaunchd.onChange = (call) => {
+      if (call.startsWith('launchctl bootout')) rmSync(scratch.installedRelease, { force: true });
+    };
+
+    const failed = scratch.upgrade();
+
+    await expect(failed).rejects.toThrow(
+      /cannot be returned to: .*what was done: .*stopped .*backed up .*the upgrade failed: .*context_database already exists/,
+    );
+    await expect(failed).rejects.not.toThrow(/changed nothing/);
+  });
+
+  it('says that the database an agent was switched to after the upgrade is left as it is', async () => {
+    await oldVersionInstalled();
+    await scratch.upgrade();
+    // install --replace --switch-database: the agent on another home and database.
+    await scratch.installAs(OLD, true);
+    const second = sha(scratch.newConfig.dbPath);
+
+    const restored = await scratch.restore();
+
+    expect(restored).toMatchObject({ outcome: 'restored', databasePath: db() });
+    expect(restored.did.join('\n')).toContain(
+      `left ${scratch.newConfig.dbPath} as it is: ${OLD} was switched to it after the upgrade`,
+    );
+    expect(sha(scratch.newConfig.dbPath)).toBe(second);
+  });
+
   it('puts the old version back when the new one is not healthy by the deadline', async () => {
     const before = await oldVersionInstalled();
     // The label's second start is the new version's first.
@@ -969,7 +1003,11 @@ describe('upgrade and restore against a scratch home', () => {
       const damaged = bytesOf(db())[0];
       rmSync(scratch.installedRelease);
 
-      await expect(scratch.upgrade()).rejects.toThrow(/cannot go forward/);
+      const refused = scratch.upgrade();
+      await expect(refused).rejects.toThrow(
+        /cannot go forward .*does not pass SQLite's check.*cannot be returned to: .*would refuse to start/,
+      );
+      await expect(refused).rejects.not.toThrow(/run upgrade to go forward/);
 
       expect(fakeLaunchd.running()).toEqual([]);
       expect(readUpgradeRecord(OLD)?.step).toBe('restoring');

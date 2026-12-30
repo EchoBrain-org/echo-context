@@ -243,7 +243,10 @@ async function main(): Promise<void> {
     print(upgraded);
     if (upgraded.outcome === 'restored') {
       process.stderr.write(
-        `echo-context: the upgrade failed and ${upgraded.label} was put back: ${upgraded.error}\n`,
+        upgraded.error === undefined
+          ? `echo-context: finished the return to ${upgraded.label} that was under way; ` +
+              `run upgrade again to go on to the new version\n`
+          : `echo-context: the upgrade failed and ${upgraded.label} was put back: ${upgraded.error}\n`,
       );
       process.exitCode = 1;
     }

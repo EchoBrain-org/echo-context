@@ -204,6 +204,11 @@ const unfinished = (record: UpgradeRecord): boolean =>
 const goingBack = (record: UpgradeRecord): boolean =>
   record.step === 'restoring' || record.step === 'returned';
 
+const samePath = (left: string, right: string): boolean => {
+  const real = (path: string): string => (existsSync(path) ? realpathSync(path) : resolve(path));
+  return real(left) === real(right);
+};
+
 function unxml(value: string): string {
   return value
     .replaceAll('&lt;', '<')
@@ -651,6 +656,17 @@ async function goBack(
     existsSync(previousPlistPath) &&
     readFileSync(previousPlistPath, 'utf8') === record.previous.plist;
 
+  const installed = plistPathForLabel(record.label);
+  const servedNow = existsSync(installed)
+    ? configFromPlist(readFileSync(installed, 'utf8')).dbPath
+    : record.databasePath;
+  if (!samePath(servedNow, record.databasePath)) {
+    did.push(
+      `left ${servedNow} as it is: ${record.label} was switched to it after the upgrade, ` +
+        `and the return is to ${record.databasePath}`,
+    );
+  }
+
   // The previous version may already be serving a database that is back.
   if (record.step === 'restoring' || !previousPlistInPlace) {
     await stopLaunchdAgentsAndWait(labels, config, stopTimeoutMs(healthTimeoutMs));
@@ -774,18 +790,24 @@ function result(
   };
 }
 
+/** `forward` is false when the caller is itself the way forward. */
 async function restoreInterrupted(
   record: UpgradeRecord,
   healthTimeoutMs: number,
   did: string[],
+  forward = true,
 ): Promise<UpgradeResult> {
   // Asked before anything is stopped or written.
   const obstacle = whyNotBack(record);
   if (obstacle !== null) {
     throw new Error(
       `${record.previous.label} cannot be returned to: ${obstacle}; ` +
-        `this command stopped and changed nothing` +
-        (record.step === 'done' ? '' : `; run upgrade to go forward to ${record.next.version}`) +
+        (did.length === 0
+          ? `this command stopped and changed nothing`
+          : `what was done: ${did.join('; ')}`) +
+        (record.step === 'done' || !forward
+          ? ''
+          : `; run upgrade to go forward to ${record.next.version}`) +
         copiesKept(record),
     );
   }
@@ -795,7 +817,8 @@ async function restoreInterrupted(
     throw new Error(
       `the return to ${record.previous.label} is not finished: ${errorMessage(err)}; ` +
         `what was done: ${did.join('; ') || 'nothing'}; run restore again once the cause is ` +
-        `fixed, or run upgrade to go forward to ${record.next.version}` +
+        `fixed` +
+        (forward ? `, or run upgrade to go forward to ${record.next.version}` : '') +
         copiesKept(record),
     );
   }
@@ -850,7 +873,7 @@ export async function upgradeLaunchdAgent(options: UpgradeOptions): Promise<Upgr
     let noWayBack: string | undefined;
     if (record !== undefined && goingBack(record)) {
       try {
-        return await restoreInterrupted(record, healthTimeoutMs, did);
+        return await restoreInterrupted(record, healthTimeoutMs, did, false);
       } catch (err) {
         noWayBack = errorMessage(err);
       }
@@ -926,11 +949,6 @@ export async function restoreLaunchdAgent(options: {
     operationLock.release();
   }
 }
-
-const samePath = (left: string, right: string): boolean => {
-  const real = (path: string): string => (existsSync(path) ? realpathSync(path) : resolve(path));
-  return real(left) === real(right);
-};
 
 /** Refuse an installation under a label, in a home or on a database that an
  * unfinished upgrade names: it would start a service on a database that

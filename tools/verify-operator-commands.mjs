@@ -782,6 +782,7 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       const finished = await cli(upgrade(one), { expectFailure: true });
       const result = printed(finished);
       check(result.outcome === 'restored', `outcome ${result.outcome}`);
+      check(/finished the return to .* that was under way/.test(finished.stderr), `unexpected message: ${finished.stderr}`);
       check(
         result.did.some((line) => line.startsWith('left the database alone')) &&
           !result.did.some((line) => line.startsWith('restored the database')),
