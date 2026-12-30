@@ -51,7 +51,9 @@ A stored event is the same turn when both of these hold:
    disk at that time (`git_state`, `branch`, `canonical_root`,
    `project_key`); and session state carried in from earlier records
    (`codex`, `history_mode`, `observation_kind`), which changes when Codex
-   rewrites a file without its copied history.
+   rewrites a file without its copied history; which extractor read the file
+   (`source_app`); and two counts only earlier versions wrote
+   (`tool_call_total`, `tool_calls_truncated`).
 2. It is that turn. If the stored event carries a provider turn id, the
    turn's id must be equal and time plays no part. If the stored event has no
    id, it must be stored within one second of the turn, and one stored event
