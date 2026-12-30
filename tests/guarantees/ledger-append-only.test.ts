@@ -135,10 +135,14 @@ describe('a running daemon only ever adds to the ledger', () => {
       turns: [{ user: 'claude ledger question', assistant: 'claude ledger answer' }],
     });
     await restart();
+    // A change is found at once when the file-change notification arrives,
+    // and on capture's next 60-second pass over its files when a busy machine
+    // drops it. Either is correct, so the wait covers both.
+    const captured = (done: () => boolean | Promise<boolean>): Promise<void> => waitFor(done, 90_000);
     const stored = async (text: string): Promise<boolean> =>
       (await daemon!.search(text)).some((match) => match.content.includes(text));
-    await waitFor(() => stored('codex ledger answer'));
-    await waitFor(() => stored('claude ledger answer'));
+    await captured(() => stored('codex ledger answer'));
+    await captured(() => stored('claude ledger answer'));
     const posted = {
       source: 'api:granola',
       timestamp: '2026-07-20T00:00:01.000Z',
@@ -182,8 +186,8 @@ describe('a running daemon only ever adds to the ledger', () => {
         { user: 'claude second question', assistant: 'claude second answer' },
       ],
     });
-    await waitFor(() => stored('claude second answer'));
-    await waitFor(() => stored('codex ledger answer, rewritten'));
+    await captured(() => stored('claude second answer'));
+    await captured(() => stored('codex ledger answer, rewritten'));
     unchangedSince();
 
     // The checkpoints are lost, so every file is read again from its start.
@@ -193,7 +197,7 @@ describe('a running daemon only ever adds to the ledger', () => {
     expect(db.prepare('DELETE FROM capture_checkpoints').run().changes).toBeGreaterThan(0);
     db.close();
     await restart();
-    await waitFor(async () => {
+    await captured(async () => {
       const db2 = new Database(scratch.dbPath, { readonly: true });
       try {
         return (db2.prepare('SELECT COUNT(*) AS n FROM capture_checkpoints').get() as { n: number }).n >= 2;
@@ -202,5 +206,5 @@ describe('a running daemon only ever adds to the ledger', () => {
       }
     });
     unchangedSince();
-  }, 60_000);
+  }, 600_000);
 });
