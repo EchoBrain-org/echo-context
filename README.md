@@ -160,9 +160,12 @@ left out, and no row is given a project or thread it did not store. Rows that
 no provider reads (coordination and derived records) are not listed; search
 and `get_atoms` read them.
 
-A thread group may carry `unanswered_question_atom_id`: its last turn started
-by a person, when the assistant's text there ends with a question mark. It is
-a fact about those rows in that window and does not move the group.
+A thread group may carry `unanswered_question_atom_id`: its last turn in
+that window and project, where a person is known to have started it and the
+assistant's last text there ends with a question mark. An answer after the
+window or in another project is not seen, and rows from earlier releases, which
+do not say who started a turn, never carry the field. It is a fact about those
+rows and does not move the group.
 
 Each group reports its counts, source coverage, a time range, and a few
 representative IDs (the newest row of each app, then the newest rows). Group

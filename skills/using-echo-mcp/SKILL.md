@@ -9,7 +9,7 @@ Use the `echo` MCP server. The `echo-memory` server is a separate, write-capable
 
 ## Find the evidence
 
-- For a repository handoff, use `find_clusters({group_by: "project", repo_path: "/absolute/repo/root"})`. For a discussion, use the known time window: groups are threads unless you ask for projects. Groups are newest first and every turn is in exactly one. Read a group's representative IDs with `get_atoms`. A thread's `unanswered_question_atom_id` is its last turn by a person, when the assistant ended it on a question.
+- For a repository handoff, use `find_clusters({group_by: "project", repo_path: "/absolute/repo/root"})`. For a discussion, use the known time window: groups are threads unless you ask for projects. Groups are newest first and every turn is in exactly one. Read a group's representative IDs with `get_atoms`. A thread's `unanswered_question_atom_id` is its last turn by a person in this window and project, when the assistant ended it on a question; a later answer outside them is not seen.
 - For a literal phrase, SHA, path, or error, use `search_memories` with the narrowest known source, repo, or dates. Matching is literal, not semantic. A match is the row's text and identifying metadata; `get_atoms` returns the rest, such as tool calls and thinking. For a named app's latest session, `echo_resolve_mru` gives a source and filter to pass to search.
 - To watch for new turns, use `wait_for_new_turns` with a source selector and a `since` that carries an offset. Poll from the returned `next_since`, including after a timeout. On `[NEXT_SINCE_CLAMP]`, retry from the intended non-future time. Use `echo_ping` for connectivity.
 

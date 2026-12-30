@@ -32,7 +32,7 @@ import { RESULT_BYTE_CEILING } from '../wire-shape/caps.js';
 
 export const FIND_CLUSTERS_DESCRIPTION =
   'List what happened in a time window, grouped by `group_by`: `"thread"` (default; a root thread with its sub-agents, per project and app) or `"project"`. `since`/`until` set the window; with neither it is the last 4 hours. `repo_path` keeps one project. Groups are newest first and every turn is in exactly one; nothing is ranked or left out.\n\n' +
-  'A group gives counts, apps, a time range and `representative_atom_ids` (its newest rows, `representative_limit` of them, default 3) to read with `get_atoms`. On a thread, `unanswered_question_atom_id` is its last turn started by a person when the assistant’s text there ends with a question mark. To continue, send only `cursor`: the top-level `next_cursor` for more groups, or a group’s `membership_cursor` for its remaining atom IDs.';
+  'A group gives counts, apps, a time range and `representative_atom_ids` (its newest rows, `representative_limit` of them, default 3) to read with `get_atoms`. On a thread, `unanswered_question_atom_id` is its last turn in this window and project, present only where a person is known to have started that turn and the assistant’s last text there ends with a question mark; a later answer outside the window or project is not seen. To continue, send only `cursor`: the top-level `next_cursor` for more groups, or a group’s `membership_cursor` for its remaining atom IDs.';
 
 const groupBySchema = z.enum(['project', 'thread']);
 
