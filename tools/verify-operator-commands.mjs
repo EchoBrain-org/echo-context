@@ -1262,7 +1262,7 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       check(back.holding('killed-weeks-later') > 0 && back.holding('killed-history') > 0, 'the turn did not come back');
 
       // Removed by hand, a copy is no longer named.
-      check((await run('/bin/rm', ['-r', firstCopy.path])).status === 0, 'rm -r failed');
+      check((await sh('rm -r "$COPY"', { env: { COPY: firstCopy.path } })).status === 0, 'rm -r failed');
       const after = printed(await cli(adopt));
       // The copy the printed line made of what it replaced is the newest.
       check(
