@@ -8,7 +8,9 @@ export function readDatabaseId(dbPath: string): string | null {
   const db = new Database(dbPath, { readonly: true, fileMustExist: true });
   try {
     const table = db
-      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'context_database'")
+      .prepare(
+        `SELECT 1 FROM pragma_table_info('context_database') WHERE name = 'database_id'`,
+      )
       .get();
     if (table === undefined) return null;
     const row = db

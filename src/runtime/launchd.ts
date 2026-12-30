@@ -19,6 +19,9 @@ import type { ContextRuntimeConfig } from './config.js';
 import { ECHO_CONTEXT_VERSION } from '../version.js';
 import { inspectSchemaCompatibility } from '../storage/migrate.js';
 import { assertWalFitsDatabase } from '../storage/wal-fit.js';
+import { backupDatabase, readDatabaseState } from '../storage/backup.js';
+import { latestSchemaVersion, SqliteStorage } from '../storage/sqlite.js';
+import { acquireDatabaseAuthority } from './database-authority.js';
 import {
   authorityReceiptPath,
   createAuthorityReceipt,
@@ -194,7 +197,7 @@ export class AuthorityTransactionError extends Error {
   }
 }
 
-function errorMessage(err: unknown): string {
+export function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
@@ -398,14 +401,14 @@ function unxml(value: string): string {
     .replaceAll('&amp;', '&');
 }
 
-interface LaunchIdentity {
+export interface LaunchIdentity {
   instanceNonce: string;
   artifactDigest: string;
   promotionReceiptDigest: string;
   databaseId: string;
 }
 
-function verifyExpectedArtifact(
+export function verifyExpectedArtifact(
   cliPath: string,
   expectedArtifactDigest: string,
   expectedPromotionReceiptDigest: string,
@@ -514,7 +517,7 @@ function assertDatabaseBinding(path: string, expectedDigest: string, description
   }
 }
 
-function withLaunchIdentity(
+export function withLaunchIdentity(
   config: ContextRuntimeConfig,
   identity: LaunchIdentity,
 ): ContextRuntimeConfig {
@@ -524,7 +527,7 @@ function withLaunchIdentity(
   };
 }
 
-function readLaunchIdentity(plistPath: string): LaunchIdentity {
+export function readLaunchIdentity(plistPath: string): LaunchIdentity {
   const raw = readFileSync(plistPath, 'utf8');
   const valueAfter = (key: string): string => {
     const pattern = new RegExp(
@@ -546,13 +549,13 @@ function readLaunchIdentity(plistPath: string): LaunchIdentity {
   };
 }
 
-function launchDomain(): string {
+export function launchDomain(): string {
   const uid = process.getuid?.();
   if (uid === undefined) throw new Error('launchd installation requires macOS');
   return `gui/${uid}`;
 }
 
-function plistPathForLabel(label: string): string {
+export function plistPathForLabel(label: string): string {
   assertLabel(label);
   return join(homedir(), 'Library', 'LaunchAgents', `${label}.plist`);
 }
@@ -585,7 +588,7 @@ export function bootstrapAndKickstartLaunchdAgent(
 
 /** launchd loads every enabled agent at login. Two agents on one port must
  * never both be enabled, so one is disabled before the other is enabled. */
-function disableLaunchdAgent(label: string): void {
+export function disableLaunchdAgent(label: string): void {
   runLaunchctl(['disable', `${launchDomain()}/${label}`]);
 }
 
@@ -607,7 +610,7 @@ function launchdAgentIsDisabled(label: string): boolean {
  * start at login or is loaded now, since launchd starts a loaded agent again
  * even when it is disabled: whichever starts first takes the port, and the
  * commands here manage only the labels they are given. */
-function assertNoOtherAgentOnPort(port: number, managed: readonly string[]): void {
+export function assertNoOtherAgentOnPort(port: number, managed: readonly string[]): void {
   const folder = join(homedir(), 'Library', 'LaunchAgents');
   if (!existsSync(folder)) return;
   for (const file of readdirSync(folder).sort()) {
@@ -664,7 +667,7 @@ function assertLegacyDatabaseIsTheAgents(
   }
 }
 
-async function ensureLaunchdAgentStarted(
+export async function ensureLaunchdAgentStarted(
   label: string,
   plistPath: string,
   config: ContextRuntimeConfig,
@@ -675,7 +678,7 @@ async function ensureLaunchdAgentStarted(
   bootstrapAndKickstartLaunchdAgent(label, plistPath);
 }
 
-function assertPlistValid(content: string): void {
+export function assertPlistValid(content: string): void {
   const result = spawnSync('/usr/bin/plutil', ['-lint', '-'], {
     input: content,
     encoding: 'utf8',
@@ -733,6 +736,31 @@ function assertContextDatabase(path: string): void {
     }
   } finally {
     db.close();
+  }
+}
+
+/** `install` runs on a current database. It creates one that is missing,
+ * and backs up and verifies one an older version left before migrating it. */
+async function prepareContextDatabase(config: ContextRuntimeConfig): Promise<void> {
+  if (!existsSync(config.dbPath)) {
+    new SqliteStorage(config.dbPath).close();
+    return;
+  }
+  assertWalFitsDatabase(config.dbPath);
+  const { schemaVersion } = readDatabaseState(config.dbPath, { check: true });
+  const latest = latestSchemaVersion();
+  if (schemaVersion > latest) {
+    throw new Error(`context database schema ${schemaVersion} is newer than supported ${latest}`);
+  }
+  if (schemaVersion === latest) return;
+  const backupPath = join(config.home, 'backup', 'context.before-install.db');
+  mkdirSync(dirname(backupPath), { recursive: true, mode: 0o700 });
+  const writer = acquireDatabaseAuthority(config.dbPath);
+  try {
+    await backupDatabase(config.dbPath, backupPath);
+    new SqliteStorage(config.dbPath).close();
+  } finally {
+    writer?.release();
   }
 }
 
@@ -927,7 +955,52 @@ function waitForLegacyStoppedState(
   return waitForStoppedEndpoint(label, expectedPlist, config, timeoutMs);
 }
 
-async function waitForExactHealth(
+/** Wait until the service launchd started for `label` owns the port and
+ * reports healthy with every value in `expected` among its runtime details,
+ * three times running. */
+export async function waitForHealth(
+  label: string,
+  config: ContextRuntimeConfig,
+  expected: Readonly<Record<string, string>>,
+  timeoutMs: number,
+): Promise<void> {
+  const host = config.host === '::1' ? '[::1]' : config.host;
+  const url = `http://${host}:${config.port}/healthz`;
+  const deadline = Date.now() + timeoutMs;
+  let last = 'not reachable';
+  let consecutive = 0;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(2_000) });
+      const body = (await response.json()) as {
+        status?: unknown;
+        components?: { runtime?: { details?: Record<string, unknown> } };
+      };
+      const details = body.components?.runtime?.details;
+      const exact = Object.entries(expected).every(([key, value]) => details?.[key] === value);
+      const process = launchdProcess(label);
+      const launchdAccepted =
+        process.running &&
+        process.pid !== null &&
+        pidOwnsListeningSocket(process.pid, config.port);
+      const accepted = response.ok && body.status === 'healthy' && exact && launchdAccepted;
+      consecutive = advanceAuthorityAcceptanceWindow(consecutive, accepted);
+      if (consecutive >= REQUIRED_AUTHORITY_SAMPLES) return;
+      last =
+        `HTTP ${response.status}, status=${String(body.status)}, ` +
+        `version=${String(details?.['version'])}, exact_identity=${String(exact)}, ` +
+        `launchd_socket_owner=${String(launchdAccepted)}`;
+    } catch (err) {
+      consecutive = 0;
+      last = (err as Error).message;
+    }
+    await delay(250);
+  }
+  throw new Error(`echo-context did not become exact-artifact healthy at ${url}: ${last}`);
+}
+
+/** Health under this build's version and the identity a plist was written with. */
+export function waitForExactHealth(
   label: string,
   config: ContextRuntimeConfig,
   timeoutMs: number,
@@ -941,55 +1014,18 @@ async function waitForExactHealth(
   ) {
     throw new Error('exact-health acceptance requires launch identity fields');
   }
-  const host = config.host === '::1' ? '[::1]' : config.host;
-  const url = `http://${host}:${config.port}/healthz`;
-  const deadline = Date.now() + timeoutMs;
-  let last = 'not reachable';
-  let consecutive = 0;
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(url, { signal: AbortSignal.timeout(2_000) });
-      const body = (await response.json()) as {
-        status?: unknown;
-        components?: {
-          runtime?: {
-            details?: {
-              version?: unknown;
-              instance_nonce?: unknown;
-              artifact_digest?: unknown;
-              promotion_receipt_digest?: unknown;
-              database_id?: unknown;
-            };
-          };
-        };
-      };
-      const details = body.components?.runtime?.details;
-      const exact =
-        details?.version === ECHO_CONTEXT_VERSION &&
-        details.instance_nonce === expected.instanceNonce &&
-        details.artifact_digest === expected.artifactDigest &&
-        details.promotion_receipt_digest ===
-          expected.promotionReceiptDigest &&
-        details.database_id === expected.databaseId;
-      const process = launchdProcess(label);
-      const launchdAccepted =
-        process.running &&
-        process.pid !== null &&
-        pidOwnsListeningSocket(process.pid, config.port);
-      const accepted = response.ok && body.status === 'healthy' && exact && launchdAccepted;
-      consecutive = advanceAuthorityAcceptanceWindow(consecutive, accepted);
-      if (consecutive >= REQUIRED_AUTHORITY_SAMPLES) return;
-      last =
-        `HTTP ${response.status}, status=${String(body.status)}, ` +
-        `version=${String(details?.version)}, exact_identity=${String(exact)}, ` +
-        `launchd_socket_owner=${String(launchdAccepted)}`;
-    } catch (err) {
-      consecutive = 0;
-      last = (err as Error).message;
-    }
-    await delay(250);
-  }
-  throw new Error(`echo-context did not become exact-artifact healthy at ${url}: ${last}`);
+  return waitForHealth(
+    label,
+    config,
+    {
+      version: ECHO_CONTEXT_VERSION,
+      instance_nonce: expected.instanceNonce,
+      artifact_digest: expected.artifactDigest,
+      promotion_receipt_digest: expected.promotionReceiptDigest,
+      database_id: expected.databaseId,
+    },
+    timeoutMs,
+  );
 }
 
 function environmentEntries(config: ContextRuntimeConfig): Array<[string, string]> {
@@ -1082,7 +1118,7 @@ async function installLaunchdAgentUnlocked(
     throw new Error(`launch agent already exists: ${plistPath} (pass --replace to replace it)`);
   }
   if (!existsSync(options.cliPath)) throw new Error(`installed CLI entry does not exist: ${options.cliPath}`);
-  assertContextDatabase(options.config.dbPath);
+  await prepareContextDatabase(options.config);
   const identity = createLaunchIdentity(
     options.cliPath,
     options.config.dbPath,
@@ -1385,12 +1421,23 @@ function stopLaunchdAgentAndThen<T>(
   });
 }
 
-function stopLaunchdAgentAndWait(
+export function stopLaunchdAgentAndWait(
   label: string,
   config: ContextRuntimeConfig,
   timeoutMs: number,
 ): Promise<void> {
   return stopLaunchdAgentAndThen(label, config, timeoutMs, () => undefined);
+}
+
+/** Boot out every label, then prove each stopped and the port unowned: one
+ * label is not proven stopped while another still holds the port. */
+export async function stopLaunchdAgentsAndWait(
+  labels: readonly string[],
+  config: ContextRuntimeConfig,
+  timeoutMs: number,
+): Promise<void> {
+  for (const label of labels) requestLaunchdStop(label);
+  for (const label of labels) await waitForStoppedEndpoint(label, undefined, config, timeoutMs);
 }
 
 function stopNextForRecoveryAndThen<T>(

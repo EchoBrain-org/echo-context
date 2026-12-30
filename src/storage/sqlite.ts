@@ -45,7 +45,7 @@ import {
   type StoragePayloadOperation,
   type StorageSelectPageObservation,
 } from "./budgets.js";
-import { migrate } from "./migrate.js";
+import { loadMigrations, migrate } from "./migrate.js";
 import {
   isLegacyGitSourceForProject,
   normalizeLegacyProjectRoots,
@@ -62,6 +62,12 @@ const MIGRATIONS_DIR = join(
   dirname(fileURLToPath(import.meta.url)),
   "migrations",
 );
+
+/** The schema version this build migrates a database to. */
+export function latestSchemaVersion(): number {
+  return loadMigrations(MIGRATIONS_DIR).at(-1)?.version ?? 0;
+}
+
 
 function restrictAuthorityFile(path: string): void {
   if (process.platform === "win32") return;

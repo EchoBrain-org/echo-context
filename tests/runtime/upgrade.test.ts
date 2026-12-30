@@ -1,0 +1,379 @@
+import { createHash } from 'node:crypto';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import Database from 'better-sqlite3';
+import { eventually, NEW, OLD, useScratchHome } from '../fixtures/launchd-scratch-home.js';
+import { fakeLaunchd, type LaunchdState } from '../fixtures/fake-launchd.js';
+import { readUpgradeRecord, upgradeRecordPath } from '../../src/runtime/upgrade.js';
+import { readDatabaseState } from '../../src/storage/backup.js';
+import { latestSchemaVersion } from '../../src/storage/sqlite.js';
+
+const DEADLINE_MS = 2_500;
+const OLD_SCHEMA = 7;
+
+describe('upgrade and restore against a scratch home', () => {
+  const scratch = useScratchHome(DEADLINE_MS);
+
+  // The commands poll every half or quarter second; here ten times faster.
+  beforeEach(() => {
+    const wait = globalThis.setTimeout;
+    vi.stubGlobal(
+      'setTimeout',
+      (run: () => void, ms?: number) => wait(run, ms !== undefined && ms >= 250 ? ms / 10 : ms),
+    );
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const db = (): string => scratch.oldConfig.dbPath;
+  const backup = (): string => join(scratch.oldConfig.home, 'backup', 'context.db');
+  const agentsDir = (): string => join(scratch.home, 'Library', 'LaunchAgents');
+  const state = (path = db()) => readDatabaseState(path, { check: true });
+  const sha = (path: string): string =>
+    createHash('sha256').update(readFileSync(path)).digest('hex');
+
+  /** The old version installed and serving a database from before the id,
+   * as 0.1.0-beta.11 leaves one. */
+  async function oldVersionInstalled(): Promise<{ plist: string; events: number }> {
+    await scratch.installOld();
+    const old = new Database(db());
+    old.exec('DROP TABLE context_database');
+    old.pragma(`user_version = ${OLD_SCHEMA}`);
+    old.close();
+    return { plist: scratch.plistOf(OLD), events: state().events };
+  }
+
+  /** What only the new version would have stored after the upgrade. */
+  function storeOneMoreEvent(): void {
+    const live = new Database(db());
+    live
+      .prepare('INSERT INTO events (id, source, timestamp, content, metadata) VALUES (?, ?, ?, ?, ?)')
+      .run('after-upgrade', 'fs:/tmp/session.jsonl', '2026-07-21T12:00:00.000Z', 'later', '{}');
+    live.close();
+  }
+
+  async function expectOneHealthyAgent(label: string, where = ''): Promise<void> {
+    expect(fakeLaunchd.running(), where).toEqual([label]);
+    expect(fakeLaunchd.isHealthy(label), where).toBe(true);
+    await fakeLaunchd.rebootAndLogin();
+    expect(fakeLaunchd.loaded(), `${where}, after a login`).toEqual([label]);
+  }
+
+  it('upgrades in place behind a verified backup, and one agent starts at the next login', async () => {
+    const before = await oldVersionInstalled();
+    const inode = statSync(db()).ino;
+
+    const upgraded = await scratch.upgrade();
+
+    expect(upgraded).toMatchObject({ outcome: 'upgraded', label: OLD, backupPath: backup() });
+    expect(upgraded.did.join('\n')).toMatch(/backed up the database.*quick_check ok/);
+    expect(state()).toMatchObject({ schemaVersion: latestSchemaVersion(), events: before.events });
+    expect(state().id).toMatch(/^[a-f0-9]{32}$/);
+    expect(statSync(db()).ino).toBe(inode);
+    expect(state(backup())).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events, id: null });
+    expect(readUpgradeRecord(OLD)).toMatchObject({ step: 'done', previous: { plist: before.plist } });
+    expect(scratch.plistOf(OLD)).toContain('e'.repeat(64));
+    expect(scratch.plistOf(OLD)).toContain(`<string>${state().id}</string>`);
+    await expectOneHealthyAgent(OLD);
+  });
+
+  it('takes the backup before it writes the database', async () => {
+    await oldVersionInstalled();
+    const seen: Array<{ step: string; schema: number; backedUp: boolean }> = [];
+    fakeLaunchd.onChange = (call) => {
+      if (call !== `before write ${OLD}.upgrade.json`) return;
+      seen.push({
+        step: readUpgradeRecord(OLD)?.step ?? 'none',
+        schema: readDatabaseState(db(), { check: false }).schemaVersion,
+        backedUp: existsSync(backup()),
+      });
+    };
+
+    await scratch.upgrade();
+
+    // Up to the moment the backup is recorded, the database is as it was.
+    expect(seen.slice(0, 3)).toEqual([
+      { step: 'none', schema: OLD_SCHEMA, backedUp: false },
+      { step: 'recorded', schema: OLD_SCHEMA, backedUp: false },
+      { step: 'stopped', schema: OLD_SCHEMA, backedUp: true },
+    ]);
+    expect(seen[3]).toEqual({ step: 'backed_up', schema: latestSchemaVersion(), backedUp: true });
+  });
+
+  it('refuses, with the service still running, when the backup cannot be written', async () => {
+    await oldVersionInstalled();
+    const blocked = join(scratch.home, 'not-a-folder');
+    writeFileSync(blocked, '');
+    const calls: string[] = [];
+    fakeLaunchd.onChange = (call) => calls.push(call);
+
+    await expect(scratch.upgrade({ backupDir: blocked })).rejects.toThrow(
+      /the backup folder .* cannot be written/,
+    );
+
+    expect(calls).toEqual([]);
+    expect(existsSync(upgradeRecordPath(OLD))).toBe(false);
+    expect(fakeLaunchd.running()).toEqual([OLD]);
+  });
+
+  it('refuses while a third agent on the port can start, and names the two commands', async () => {
+    await oldVersionInstalled();
+    const third = 'test.echo.context.third';
+    writeFileSync(scratch.plistPath(third), scratch.plistOf(OLD).replaceAll(OLD, third));
+
+    await expect(scratch.upgrade()).rejects.toThrow(
+      new RegExp(`launchctl bootout gui/\\d+/${third}; launchctl disable gui/\\d+/${third}`),
+    );
+    expect(fakeLaunchd.running()).toEqual([OLD]);
+
+    fakeLaunchd.disabled.add(third);
+    expect(await scratch.upgrade()).toMatchObject({ outcome: 'upgraded' });
+    await expectOneHealthyAgent(OLD);
+  });
+
+  it('puts the old version back on the backup when the migration fails', async () => {
+    const before = await oldVersionInstalled();
+    const inode = statSync(db()).ino;
+    const conflicting = new Database(db());
+    conflicting.exec('CREATE TABLE context_database (x)');
+    conflicting.close();
+
+    const result = await scratch.upgrade();
+
+    expect(result).toMatchObject({ outcome: 'restored', label: OLD });
+    expect(result.error).toMatch(/context_database already exists/);
+    expect(state()).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events });
+    expect(statSync(db()).ino).toBe(inode);
+    expect(scratch.plistOf(OLD)).toBe(before.plist);
+    expect(readUpgradeRecord(OLD)?.step).toBe('restored');
+    await expectOneHealthyAgent(OLD);
+  });
+
+  it('puts the old version back when the new one is not healthy by the deadline', async () => {
+    const before = await oldVersionInstalled();
+    // The label's second start is the new version's first.
+    fakeLaunchd.behaviour.set(OLD, { neverHealthyOnStart: 2 });
+
+    const result = await scratch.upgrade();
+
+    expect(result).toMatchObject({ outcome: 'restored' });
+    expect(result.error).toMatch(/did not become exact-artifact healthy/);
+    expect(result.did.join('\n')).toMatch(/restored the database.*put back/s);
+    expect(state()).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events });
+    expect(scratch.plistOf(OLD)).toBe(before.plist);
+    await expectOneHealthyAgent(OLD);
+  });
+
+  it('undoes a healthy upgrade: the old version on the database as it was backed up', async () => {
+    const before = await oldVersionInstalled();
+    await scratch.upgrade();
+    storeOneMoreEvent();
+    expect(state().events).toBe(before.events + 1);
+
+    const restored = await scratch.restore();
+
+    expect(restored).toMatchObject({ outcome: 'restored', label: OLD });
+    expect(state()).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events, id: null });
+    expect(scratch.plistOf(OLD)).toBe(before.plist);
+    expect((await scratch.restore()).did[0]).toMatch(/^nothing/);
+    await expectOneHealthyAgent(OLD);
+  });
+
+  it('changes nothing when run again after it succeeded, so the way back is kept', async () => {
+    await oldVersionInstalled();
+    await scratch.upgrade();
+    const backupBefore = sha(backup());
+    const plistBefore = scratch.plistOf(OLD);
+
+    expect(await scratch.upgrade()).toMatchObject({ outcome: 'unchanged' });
+
+    expect(sha(backup())).toBe(backupBefore);
+    expect(scratch.plistOf(OLD)).toBe(plistBefore);
+    expect(fakeLaunchd.running()).toEqual([OLD]);
+  });
+
+  it('will not restore from a backup that is not the one the upgrade took', async () => {
+    await oldVersionInstalled();
+    await scratch.upgrade();
+    storeOneMoreEvent();
+    const live = new Database(db());
+    await live.backup(backup());
+    live.close();
+
+    await expect(scratch.restore()).rejects.toThrow(/is not the backup that was recorded/);
+    expect(state().schemaVersion).toBe(latestSchemaVersion());
+  });
+
+  it('adopts an agent under a versioned label into the one label, and goes back to it', async () => {
+    const before = await oldVersionInstalled();
+
+    expect(await scratch.upgrade({ label: NEW })).toMatchObject({ outcome: 'upgraded', label: NEW });
+    expect(existsSync(scratch.plistPath(OLD))).toBe(false);
+    expect(scratch.plistOf(NEW)).toContain(scratch.oldConfig.dbPath);
+    await expectOneHealthyAgent(NEW);
+
+    expect(await scratch.restore(NEW)).toMatchObject({ outcome: 'restored', label: OLD });
+    expect(existsSync(scratch.plistPath(NEW))).toBe(false);
+    expect(scratch.plistOf(OLD)).toBe(before.plist);
+    expect(state()).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events });
+    await expectOneHealthyAgent(OLD);
+  });
+
+  describe('killed at any step', () => {
+    interface Point {
+      after: string;
+      step: string;
+      launchd: LaunchdState;
+      files: string;
+    }
+    const kept = (): string[] => [
+      agentsDir(),
+      join(scratch.home, '.echo-context-authority'),
+      scratch.oldConfig.home,
+    ];
+
+    /** Run a command to its end, keeping the machine as it was before and
+     * after every launchctl call and every record or plist write. */
+    async function pointsOf(label: string, command: () => Promise<unknown>): Promise<Point[]> {
+      const points: Point[] = [];
+      fakeLaunchd.onChange = (after) => {
+        const files = join(scratch.home, 'points', String(points.length));
+        for (const [index, dir] of kept().entries()) {
+          if (!existsSync(dir)) continue;
+          // The operation lock belongs to the process a kill would end.
+          cpSync(dir, join(files, String(index)), {
+            recursive: true,
+            filter: (source) => !source.includes('authority-operation.pid'),
+          });
+        }
+        points.push({
+          after,
+          step: readUpgradeRecord(label)?.step ?? 'none',
+          launchd: fakeLaunchd.capture(),
+          files,
+        });
+      };
+      await command().finally(() => {
+        fakeLaunchd.onChange = null;
+      });
+      return points;
+    }
+
+    async function returnTo(point: Point): Promise<void> {
+      await fakeLaunchd.powerOff();
+      for (const [index, dir] of kept().entries()) {
+        rmSync(dir, { recursive: true, force: true });
+        const saved = join(point.files, String(index));
+        if (existsSync(saved)) cpSync(saved, dir, { recursive: true });
+        else mkdirSync(dir, { recursive: true });
+      }
+      await fakeLaunchd.restore(point.launchd);
+    }
+
+    /** One of each state a kill can leave: what is on disk and in launchd. */
+    function distinct(points: Point[]): Point[] {
+      const seen = new Set<string>();
+      return points.filter((point) => {
+        const plists = readdirSync(join(point.files, '0')).sort();
+        const key = JSON.stringify([point.step, point.launchd, plists, point.after.startsWith('before')]);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    }
+
+    it.each([
+      { how: 'in place', label: OLD },
+      { how: 'adopting a versioned label', label: NEW },
+    ])('an upgrade $how is finished by running it again, or undone by restore', async ({ label }) => {
+      const before = await oldVersionInstalled();
+      const points = distinct(await pointsOf(label, () => scratch.upgrade({ label })));
+      expect(points.map((point) => point.step)).toEqual(
+        expect.arrayContaining(['none', 'recorded', 'stopped', 'backed_up', 'migrated', 'installed', 'done']),
+      );
+
+      for (const point of points) {
+        for (const loginFirst of [false, true]) {
+          const where = `killed after ${point.after} (record ${point.step})${loginFirst ? ', then a login' : ''}`;
+          await returnTo(point);
+          if (loginFirst) {
+            await fakeLaunchd.rebootAndLogin();
+            expect(fakeLaunchd.loaded().length, where).toBeLessThanOrEqual(1);
+          }
+          const again = await scratch.upgrade({ label });
+          expect(['upgraded', 'unchanged'], where).toContain(again.outcome);
+          expect(state().schemaVersion, where).toBe(latestSchemaVersion());
+          expect(state(backup()), where).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events });
+          expect(readUpgradeRecord(label)?.step, where).toBe('done');
+          await expectOneHealthyAgent(label, where);
+        }
+
+        if (point.step === 'none') continue;
+        const where = `killed after ${point.after} (record ${point.step}), then restore`;
+        await returnTo(point);
+        expect(await scratch.restore(label), where).toMatchObject({ outcome: 'restored', label: OLD });
+        expect(state(), where).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events });
+        expect(scratch.plistOf(OLD), where).toBe(before.plist);
+        await expectOneHealthyAgent(OLD, where);
+      }
+    }, 240_000);
+
+    it('a return to the old version is finished by running restore or upgrade again', async () => {
+      const before = await oldVersionInstalled();
+      await scratch.upgrade();
+      const points = distinct(await pointsOf(OLD, () => scratch.restore()));
+
+      for (const point of points.filter((candidate) => candidate.step === 'restoring')) {
+        for (const finish of ['restore', 'upgrade'] as const) {
+          const where = `killed after ${point.after}, then ${finish}`;
+          await returnTo(point);
+          const result = await (finish === 'restore' ? scratch.restore() : scratch.upgrade());
+          expect(result, where).toMatchObject({ outcome: 'restored', label: OLD });
+          expect(state(), where).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events });
+          expect(scratch.plistOf(OLD), where).toBe(before.plist);
+          await expectOneHealthyAgent(OLD, where);
+        }
+      }
+    }, 120_000);
+
+    it('refuses another artifact while an upgrade is part-way, and names both ways out', async () => {
+      await oldVersionInstalled();
+      const points = await pointsOf(OLD, () => scratch.upgrade());
+      await returnTo(points.find((point) => point.step === 'backed_up')!);
+
+      await expect(scratch.upgrade({ sameArtifact: true })).rejects.toThrow(
+        /was interrupted at "backed_up"; finish it by running upgrade .* or return to .* with restore/,
+      );
+    });
+  });
+
+  it('install creates a missing database, and backs an older one up before migrating it', async () => {
+    rmSync(scratch.oldConfig.home, { recursive: true, force: true });
+    await scratch.installOld();
+    expect(state().schemaVersion).toBe(latestSchemaVersion());
+    await eventually(() => fakeLaunchd.isHealthy(OLD));
+
+    fakeLaunchd.bootout(OLD);
+    const old = new Database(db());
+    old.exec('DROP TABLE context_database');
+    old.pragma(`user_version = ${OLD_SCHEMA}`);
+    old.close();
+    await scratch.reinstallOld();
+
+    expect(state().schemaVersion).toBe(latestSchemaVersion());
+    expect(
+      state(join(scratch.oldConfig.home, 'backup', 'context.before-install.db')).schemaVersion,
+    ).toBe(OLD_SCHEMA);
+  });
+});

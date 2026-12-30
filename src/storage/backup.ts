@@ -1,0 +1,111 @@
+import { chmodSync, closeSync, fsyncSync, openSync, renameSync, rmSync } from 'node:fs';
+import { dirname } from 'node:path';
+import Database from 'better-sqlite3';
+import { readDatabaseId } from './database-id.js';
+
+/** What tells one state of a database from another without reading its rows. */
+export interface DatabaseState {
+  schemaVersion: number;
+  events: number;
+  lastRowid: number | null;
+  id: string | null;
+}
+
+/** Read a database's state without writing to it. With `check`, first require
+ * SQLite's `quick_check`, which walks every page of every table and index and
+ * fails on a torn or short write, a bad block or a broken free list. */
+export function readDatabaseState(dbPath: string, options: { check: boolean }): DatabaseState {
+  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  try {
+    if (options.check) {
+      const result = db.pragma('quick_check') as Array<{ quick_check: string }>;
+      if (result.length !== 1 || result[0]?.quick_check !== 'ok') {
+        throw new Error(`${dbPath} failed SQLite quick_check: ${result[0]?.quick_check ?? 'no result'}`);
+      }
+    }
+    const hasTable = (name: string): boolean =>
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !==
+      undefined;
+    if (!hasTable('events')) throw new Error(`${dbPath} has no events table`);
+    const { events, lastRowid } = db
+      .prepare('SELECT count(*) AS events, max(rowid) AS lastRowid FROM events')
+      .get() as { events: number; lastRowid: number | null };
+    return {
+      schemaVersion: db.pragma('user_version', { simple: true }) as number,
+      events,
+      lastRowid,
+      id: readDatabaseId(dbPath),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+function sameState(left: DatabaseState, right: DatabaseState): boolean {
+  return (
+    left.schemaVersion === right.schemaVersion &&
+    left.events === right.events &&
+    left.lastRowid === right.lastRowid &&
+    left.id === right.id
+  );
+}
+
+function sync(path: string): void {
+  const fd = openSync(path, 'r');
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Copy a database nothing is writing to `backupPath` with SQLite's backup,
+ * and replace an earlier backup there only once the copy has passed
+ * `quick_check` and holds the same schema, id, row count and last row. */
+export async function backupDatabase(dbPath: string, backupPath: string): Promise<DatabaseState> {
+  const partial = `${backupPath}.partial`;
+  rmSync(partial, { force: true });
+  // Opened for writing so that SQLite merges a log a killed daemon left.
+  const source = new Database(dbPath, { fileMustExist: true });
+  try {
+    await source.backup(partial);
+  } finally {
+    source.close();
+  }
+  chmodSync(partial, 0o600);
+  const copied = readDatabaseState(partial, { check: true });
+  if (!sameState(copied, readDatabaseState(dbPath, { check: false }))) {
+    rmSync(partial, { force: true });
+    throw new Error(`the backup of ${dbPath} does not hold what the database holds`);
+  }
+  sync(partial);
+  renameSync(partial, backupPath);
+  sync(dirname(backupPath));
+  return copied;
+}
+
+/** Put a backup's content into the database file that is there. The file
+ * keeps its inode, which releases through 0.1.0-beta.11 are bound to, and
+ * SQLite deals with whatever log is beside it. `holds` is what the backup
+ * held when it was taken. */
+export async function restoreDatabase(
+  backupPath: string,
+  dbPath: string,
+  holds: DatabaseState,
+): Promise<DatabaseState> {
+  const expected = readDatabaseState(backupPath, { check: true });
+  if (!sameState(expected, holds)) {
+    throw new Error(`${backupPath} is not the backup that was recorded; it was replaced`);
+  }
+  const source = new Database(backupPath, { readonly: true, fileMustExist: true });
+  try {
+    await source.backup(dbPath);
+  } finally {
+    source.close();
+  }
+  const restored = readDatabaseState(dbPath, { check: true });
+  if (!sameState(restored, expected)) {
+    throw new Error(`${dbPath} does not hold what its backup ${backupPath} holds`);
+  }
+  return restored;
+}

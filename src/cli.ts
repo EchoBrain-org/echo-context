@@ -15,6 +15,11 @@ import {
   rollbackLaunchdCutover,
   uninstallLaunchdAgent,
 } from './runtime/launchd.js';
+import {
+  assertNoUnfinishedUpgrade,
+  restoreLaunchdAgent,
+  upgradeLaunchdAgent,
+} from './runtime/upgrade.js';
 import { ECHO_CONTEXT_VERSION } from './version.js';
 
 function print(value: unknown): void {
@@ -63,6 +68,32 @@ function applyToggle(
   if (disabled) env[envKey] = 'false';
 }
 
+/** `--health-timeout SECONDS`: how long a started service gets to report healthy. */
+function healthTimeoutMs(args: readonly string[]): number | undefined {
+  const raw = option(args, '--health-timeout');
+  if (raw === undefined) return undefined;
+  const seconds = Number(raw);
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    throw new Error('--health-timeout takes a number of seconds above zero');
+  }
+  return seconds * 1000;
+}
+
+function digests(
+  command: string,
+  args: readonly string[],
+): { expectedArtifactDigest: string; expectedPromotionReceiptDigest: string } {
+  const expectedArtifactDigest = option(args, '--expected-artifact-digest');
+  if (expectedArtifactDigest === undefined) {
+    throw new Error(`${command} requires --expected-artifact-digest SHA256`);
+  }
+  const expectedPromotionReceiptDigest = option(args, '--expected-promotion-receipt-digest');
+  if (expectedPromotionReceiptDigest === undefined) {
+    throw new Error(`${command} requires --expected-promotion-receipt-digest SHA256`);
+  }
+  return { expectedArtifactDigest, expectedPromotionReceiptDigest };
+}
+
 function configEnvironment(args: readonly string[]): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   const home = option(args, '--home');
@@ -93,7 +124,9 @@ Usage:
   echo-context daemon run [runtime and capture options]
   echo-context migrate --from SOURCE_DB --to DESTINATION_DB
   echo-context status [--host HOST] [--port PORT]
-  echo-context install --expected-artifact-digest SHA256 --expected-promotion-receipt-digest SHA256 [--label LABEL] [--replace] [--no-start] [runtime options]
+  echo-context install --expected-artifact-digest SHA256 --expected-promotion-receipt-digest SHA256 [--label LABEL] [--replace] [--no-start] [--health-timeout SECONDS] [runtime options]
+  echo-context upgrade --expected-artifact-digest SHA256 --expected-promotion-receipt-digest SHA256 [--label LABEL] [--from-label OLD_LABEL] [--backup-dir PATH] [--health-timeout SECONDS]
+  echo-context restore [--label LABEL] [--health-timeout SECONDS]
   echo-context cutover --legacy-label LABEL --legacy-db PATH --expected-artifact-digest SHA256 --expected-promotion-receipt-digest SHA256 [--label LABEL] [--replace] [runtime options]
   echo-context rollback --legacy-label LABEL --expected-artifact-digest SHA256 --expected-promotion-receipt-digest SHA256 [--label LABEL] [runtime options]
   echo-context recover --expected-artifact-digest SHA256 --expected-promotion-receipt-digest SHA256 [--home PATH]
@@ -174,35 +207,65 @@ async function main(): Promise<void> {
         ...RUNTIME_VALUE_OPTIONS,
         ...CAPTURE_VALUE_OPTIONS,
         '--label',
+        '--health-timeout',
         '--expected-artifact-digest',
         '--expected-promotion-receipt-digest',
       ],
       ['--replace', '--no-start', ...CAPTURE_FLAG_OPTIONS],
     );
     const config = resolveContextRuntimeConfig(configEnvironment(installArgs));
-    const expectedArtifactDigest = option(installArgs, '--expected-artifact-digest');
-    if (expectedArtifactDigest === undefined) {
-      throw new Error('install requires --expected-artifact-digest SHA256');
-    }
-    const expectedPromotionReceiptDigest = option(
-      installArgs,
-      '--expected-promotion-receipt-digest',
-    );
-    if (expectedPromotionReceiptDigest === undefined) {
-      throw new Error(
-        'install requires --expected-promotion-receipt-digest SHA256',
-      );
-    }
+    const label = option(installArgs, '--label') ?? DEFAULT_LAUNCHD_LABEL;
+    assertNoUnfinishedUpgrade(label);
     const result = await installLaunchdAgent({
       cliPath: fileURLToPath(import.meta.url),
-      expectedArtifactDigest,
-      expectedPromotionReceiptDigest,
+      ...digests('install', installArgs),
       config,
-      label: option(installArgs, '--label') ?? DEFAULT_LAUNCHD_LABEL,
+      label,
       replace: has(installArgs, '--replace'),
       start: !has(installArgs, '--no-start'),
+      healthTimeoutMs: healthTimeoutMs(installArgs),
     });
     print(result);
+    return;
+  }
+
+  if (command === 'upgrade') {
+    const upgradeArgs = args.slice(1);
+    assertOptions(upgradeArgs, [
+      '--label',
+      '--from-label',
+      '--backup-dir',
+      '--health-timeout',
+      '--expected-artifact-digest',
+      '--expected-promotion-receipt-digest',
+    ]);
+    const upgraded = await upgradeLaunchdAgent({
+      cliPath: fileURLToPath(import.meta.url),
+      ...digests('upgrade', upgradeArgs),
+      label: option(upgradeArgs, '--label'),
+      fromLabel: option(upgradeArgs, '--from-label'),
+      backupDir: option(upgradeArgs, '--backup-dir'),
+      healthTimeoutMs: healthTimeoutMs(upgradeArgs),
+    });
+    print(upgraded);
+    if (upgraded.outcome === 'restored') {
+      process.stderr.write(
+        `echo-context: the upgrade failed and ${upgraded.label} was put back: ${upgraded.error}\n`,
+      );
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (command === 'restore') {
+    const restoreArgs = args.slice(1);
+    assertOptions(restoreArgs, ['--label', '--health-timeout']);
+    print(
+      await restoreLaunchdAgent({
+        label: option(restoreArgs, '--label'),
+        healthTimeoutMs: healthTimeoutMs(restoreArgs),
+      }),
+    );
     return;
   }
 

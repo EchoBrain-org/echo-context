@@ -25,6 +25,7 @@ import {
   recoverLaunchdAuthority,
   rollbackLaunchdCutover,
 } from '../../src/runtime/launchd.js';
+import { restoreLaunchdAgent, upgradeLaunchdAgent } from '../../src/runtime/upgrade.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 import { leaveUnmergedLog } from './database-files.js';
 import { fakeLaunchd } from './fake-launchd.js';
@@ -78,12 +79,21 @@ vi.mock('../../src/echo-home/adapters/atomic-write.js', async (importOriginal) =
   return {
     ...original,
     atomicWrite: (input: Parameters<typeof original.atomicWrite>[0]) => {
+      // The work of an upgrade step is done and its record is not yet written.
+      if (input.filePath.endsWith('.upgrade.json')) {
+        launchd.onChange?.(`before write ${fileName(input.filePath)}`);
+      }
       original.atomicWrite(input);
       launchd.onChange?.(`write ${fileName(input.filePath)}`);
     },
   };
 });
 
+/** The artifact an upgrade installs, where `ARTIFACT` is the one installed. */
+const NEXT_ARTIFACT = {
+  expectedArtifactDigest: 'e'.repeat(64),
+  expectedPromotionReceiptDigest: 'f'.repeat(64),
+};
 export const OLD = 'test.echo.context.old';
 export const NEW = 'test.echo.context.new';
 const ARTIFACT = {
@@ -141,6 +151,14 @@ export interface ScratchHome {
   recover: () => ReturnType<typeof recoverLaunchdAuthority>;
   backdateReceiptDigests: () => void;
   plistOf: (label: string) => string;
+  /** Upgrade the old agent in place, or adopt it under `label`. */
+  upgrade: (options?: {
+    label?: string;
+    backupDir?: string;
+    sameArtifact?: boolean;
+  }) => ReturnType<typeof upgradeLaunchdAgent>;
+  /** Go back from the upgrade of `label`. */
+  restore: (label?: string) => ReturnType<typeof restoreLaunchdAgent>;
   /** Every file the commands wrote, except the databases. */
   writtenText: () => string;
   /** Leave the old database as a daemon killed without closing does, with a
@@ -264,6 +282,16 @@ export function useScratchHome(deadlineMs: number): ScratchHome {
       }
       writeFileSync(path, `${JSON.stringify(receipt, null, 2)}\n`);
     },
+    upgrade: (options = {}) =>
+      upgradeLaunchdAgent({
+        ...(options.sameArtifact === true ? ARTIFACT : NEXT_ARTIFACT),
+        cliPath,
+        label: options.label ?? OLD,
+        ...(options.label !== undefined && options.label !== OLD ? { fromLabel: OLD } : {}),
+        ...(options.backupDir !== undefined ? { backupDir: options.backupDir } : {}),
+        healthTimeoutMs: deadlineMs,
+      }),
+    restore: (label = OLD) => restoreLaunchdAgent({ label, healthTimeoutMs: deadlineMs }),
     plistOf: (label) =>
       readFileSync(join(home, 'Library', 'LaunchAgents', `${label}.plist`), 'utf8'),
     writtenText: () => textUnder(home),
