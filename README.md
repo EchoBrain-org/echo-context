@@ -614,8 +614,25 @@ once verified.
 
 returns to the version the last upgrade replaced, on the database as it was
 backed up, whether that upgrade completed, failed or was interrupted. Run it
-again if it is killed. It needs the previous release prefix to still exist, so
-keep that folder until the next upgrade.
+again if it is killed.
+
+Before it stops anything, it checks that it can finish: the backup is there
+and is byte for byte the file the upgrade verified (by its SHA-256 in the
+record), and the previous release is still in its prefix and still digests to
+the artifact its plist names. If not, it refuses and the service keeps
+running. So keep the previous release folder, and leave the backup alone,
+until the next upgrade. `upgrade` makes the same check of the installed
+release before it starts, since a failed upgrade returns to it.
+
+The backup is written over the database once per upgrade. The record says
+`returned` when that is done, and from then on `restore` and `upgrade` only
+put the plist back, start the previous version and wait for it; they never
+write the database again, whatever has been captured into it since.
+
+If a return cannot be finished (the previous release is gone, or it no longer
+starts), run `upgrade` again: it tries the return once more and, when that
+fails, goes forward to the new version from where the database stands, with a
+fresh backup if the database had already been returned.
 
 A return to 0.1.0-beta.11 or an earlier release lasts only until the disk's
 device number changes, which a reboot can do: those releases then refuse their
@@ -661,8 +678,10 @@ sqlite3 "$DB" ".restore '$BACKUP'"
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.echo.context.plist
 ```
 
-Take a backup of your own at any time, with the service running:
-`sqlite3 "$DB" ".backup '$BACKUP'"`.
+Take a backup of your own at any time, with the service running, into a file
+of your own: `sqlite3 "$DB" ".backup '$MY_BACKUP'"`. Never write to the
+upgrade's backup, `$BACKUP`: `restore` returns only to the file the upgrade
+took and verified, and refuses one that was replaced or changed.
 
 A database is known by a random id stored in it, which a backup carries. The
 service accepts a restored backup of its own database on any file; it refuses

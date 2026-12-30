@@ -25,6 +25,7 @@ import {
 import { latestSchemaVersion, SqliteStorage } from '../storage/sqlite.js';
 import { assertWalFitsDatabase } from '../storage/wal-fit.js';
 import { ECHO_CONTEXT_VERSION } from '../version.js';
+import { verifyRuntimeArtifact } from './artifact-identity.js';
 import { resolveContextRuntimeConfig, type ContextRuntimeConfig } from './config.js';
 import { acquireDatabaseAuthority } from './database-authority.js';
 import {
@@ -44,6 +45,7 @@ import {
   waitForHealth,
   withLaunchIdentity,
 } from './launchd.js';
+import { digestRegularFile } from './promotion-receipt.js';
 
 /** The steps of an upgrade in order, then those of going back. The record
  * names the last one finished. */
@@ -80,6 +82,8 @@ export interface UpgradeRecord {
     /** Set once the backup is verified: only then was the database written,
      * and only then does going back restore it. */
     holds: DatabaseState | null;
+    /** Of the backup file as it was verified. */
+    sha256: string | null;
   };
   /** The database a return replaced, copied aside before it was: set once
    * per upgrade, so a rerun cannot put a poorer copy in its place. */
@@ -190,18 +194,20 @@ const unfinished = (record: UpgradeRecord): boolean =>
 const goingBack = (record: UpgradeRecord): boolean =>
   record.step === 'restoring' || record.step === 'returned';
 
+function unxml(value: string): string {
+  return value
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll('&amp;', '&');
+}
+
 /** The configuration a plist starts its daemon with, without its identity:
  * the plist is the one place an installation's configuration is kept. */
 export function configFromPlist(plist: string): ContextRuntimeConfig {
   const block = /<key>EnvironmentVariables<\/key>\s*<dict>([\s\S]*?)<\/dict>/.exec(plist)?.[1];
   if (block === undefined) throw new Error('the launch agent plist has no environment');
-  const unxml = (value: string): string =>
-    value
-      .replaceAll('&lt;', '<')
-      .replaceAll('&gt;', '>')
-      .replaceAll('&quot;', '"')
-      .replaceAll('&apos;', "'")
-      .replaceAll('&amp;', '&');
   const env: Record<string, string> = {};
   for (const [, key, value] of block.matchAll(/<key>([^<]+)<\/key>\s*<string>([^<]*)<\/string>/g)) {
     env[unxml(key!)] = unxml(value!);
@@ -223,6 +229,45 @@ export function configFromPlist(plist: string): ContextRuntimeConfig {
 
 function previousNonce(plist: string): string | undefined {
   return /<key>ECHO_CONTEXT_INSTANCE_NONCE<\/key>\s*<string>([^<]+)<\/string>/.exec(plist)?.[1];
+}
+
+/** Why the version a plist runs could not be started again, or null: its
+ * program must be there, and be the artifact the plist was written for. */
+function programObstacle(label: string, plist: string): string | null {
+  const block = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(plist)?.[1] ?? '';
+  const [node, cli] = [...block.matchAll(/<string>([^<]*)<\/string>/g)].map((match) =>
+    unxml(match[1]!),
+  );
+  if (node === undefined || cli === undefined) return `the plist of ${label} names no program`;
+  for (const path of [node, cli]) {
+    if (!existsSync(path)) return `${path}, which ${label} runs, is gone`;
+  }
+  const expected = /<key>ECHO_CONTEXT_ARTIFACT_DIGEST<\/key>\s*<string>([^<]+)<\/string>/.exec(
+    plist,
+  )?.[1];
+  if (expected === undefined) return null;
+  let found: string;
+  try {
+    found = verifyRuntimeArtifact(cli).digest;
+  } catch (err) {
+    return `the release at ${cli} does not verify: ${errorMessage(err)}`;
+  }
+  return found === expected
+    ? null
+    : `the release at ${cli} is not the artifact ${label} was installed with`;
+}
+
+/** Why the previous version cannot be returned to, or null. Everything here
+ * is read, so it is asked while the service still runs. */
+function whyNotBack(record: UpgradeRecord): string | null {
+  if (record.step !== 'returned' && record.backup.holds !== null) {
+    const { path, sha256 } = record.backup;
+    if (!existsSync(path)) return `the backup ${path} is gone`;
+    if (digestRegularFile(path).digest !== sha256) {
+      return `${path} is not the backup this upgrade took: it was replaced or changed`;
+    }
+  }
+  return programObstacle(record.previous.label, record.previous.plist);
 }
 
 async function runningVersion(config: ContextRuntimeConfig): Promise<string | null> {
@@ -286,6 +331,13 @@ async function recordUpgrade(
   }
   const plist = readFileSync(previousPlistPath, 'utf8');
   const config = configFromPlist(plist);
+  const obstacle = programObstacle(previousLabel, plist);
+  if (obstacle !== null) {
+    throw new Error(
+      `an upgrade of ${previousLabel} that failed could not be undone: ${obstacle}; ` +
+        `put that release back, or replace it without a way back with install --replace`,
+    );
+  }
   assertNoOtherAgentOnPort(config.port, [label, previousLabel]);
   if (!existsSync(config.dbPath)) {
     throw new Error(`the database ${config.dbPath} named by ${previousPlistPath} does not exist`);
@@ -314,7 +366,7 @@ async function recordUpgrade(
       promotionReceiptDigest: artifact.verifiedPromotionReceiptDigest,
     },
     databasePath: config.dbPath,
-    backup: { path: backupPath, holds: null },
+    backup: { path: backupPath, holds: null, sha256: null },
   };
   mkdirSync(dirname(upgradeRecordPath(label)), { recursive: true, mode: 0o700 });
   writeRecord(record, 'recorded');
@@ -357,6 +409,7 @@ async function goForward(
       // would be refused by the old version for as long as this command runs.
       acquireDatabaseAuthority(record.databasePath)?.release();
       record.backup.holds = await backupDatabase(record.databasePath, record.backup.path);
+      record.backup.sha256 = digestRegularFile(record.backup.path).digest;
       did.push(
         `backed up the database to ${record.backup.path}: schema ` +
           `${record.backup.holds.schemaVersion}, ${record.backup.holds.events} events, ` +
@@ -436,7 +489,11 @@ async function goBack(
       if (record.replaced === undefined) {
         // Refused while another process writes the database.
         acquireDatabaseAuthority(record.databasePath)?.release();
-        const path = join(dirname(record.backup.path), 'context.before-restore.db');
+        // Named for the upgrade, so a rerun replaces its own copy and no other.
+        const path = join(
+          dirname(record.backup.path),
+          `context.before-restore.${record.startedAt.replace(/[-:]|\.\d+/g, '')}.db`,
+        );
         const holds = await backupDatabase(record.databasePath, path);
         record.replaced = { path, holds, notInBackup: eventsMissingFrom(path, record.backup.path) };
         writeRecord(record, 'restoring');
@@ -546,15 +603,51 @@ async function restoreInterrupted(
   healthTimeoutMs: number,
   did: string[],
 ): Promise<UpgradeResult> {
+  // Asked before anything is stopped or written.
+  const obstacle = whyNotBack(record);
+  if (obstacle !== null) {
+    throw new Error(
+      `${record.previous.label} cannot be returned to: ${obstacle}; ` +
+        `this command stopped and changed nothing` +
+        (record.step === 'done' ? '' : `; run upgrade to go forward to ${record.next.version}`),
+    );
+  }
   try {
     await goBack(record, healthTimeoutMs, did);
   } catch (err) {
     throw new Error(
       `the return to ${record.previous.label} is not finished: ${errorMessage(err)}; ` +
-        `what was done: ${did.join('; ') || 'nothing'}; run restore again once the cause is fixed`,
+        `what was done: ${did.join('; ') || 'nothing'}; run restore again once the cause is ` +
+        `fixed, or run upgrade to go forward to ${record.next.version}`,
     );
   }
   return result(record, 'restored', did);
+}
+
+/** Turn a return that cannot be finished into an upgrade to `artifact` from
+ * where the database stands: as its backup left it, or as the new version did. */
+function goForwardInstead(
+  record: UpgradeRecord,
+  artifact: ReturnType<typeof verifyExpectedArtifact>,
+): void {
+  const { schemaVersion } = readDatabaseState(record.databasePath, { check: false });
+  if (schemaVersion > latestSchemaVersion()) {
+    throw new Error(
+      `the database is at schema ${schemaVersion}, newer than the ${latestSchemaVersion()} ` +
+        `this version supports; go forward with the version that migrated it`,
+    );
+  }
+  if (record.step === 'returned') record.backup = { ...record.backup, holds: null, sha256: null };
+  record.next = {
+    version: ECHO_CONTEXT_VERSION,
+    artifactDigest: artifact.verifiedDigest,
+    promotionReceiptDigest: artifact.verifiedPromotionReceiptDigest,
+  };
+  // A later return puts aside the database as it will be then.
+  delete record.replaced;
+  delete record.error;
+  record.startedAt = new Date().toISOString();
+  writeRecord(record, record.backup.holds === null ? 'recorded' : 'backed_up');
 }
 
 /**
@@ -569,8 +662,13 @@ export async function upgradeLaunchdAgent(options: UpgradeOptions): Promise<Upgr
     const healthTimeoutMs = options.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS;
     const did: string[] = [];
     let record = readUpgradeRecord(label);
+    let noWayBack: string | undefined;
     if (record !== undefined && goingBack(record)) {
-      return await restoreInterrupted(record, healthTimeoutMs, did);
+      try {
+        return await restoreInterrupted(record, healthTimeoutMs, did);
+      } catch (err) {
+        noWayBack = errorMessage(err);
+      }
     }
 
     const artifact = verifyExpectedArtifact(
@@ -580,7 +678,11 @@ export async function upgradeLaunchdAgent(options: UpgradeOptions): Promise<Upgr
     );
     const sameArtifact =
       record?.next.promotionReceiptDigest === artifact.verifiedPromotionReceiptDigest;
-    if (record !== undefined && unfinished(record)) {
+    if (record !== undefined && noWayBack !== undefined) {
+      goForwardInstead(record, artifact);
+      did.length = 0;
+      did.push(`could not return to ${record.previous.label} (${noWayBack}); going forward instead`);
+    } else if (record !== undefined && unfinished(record)) {
       if (!sameArtifact) {
         throw new Error(
           `an upgrade of ${label} to ${record.next.version} was interrupted at "${record.step}"; ` +
@@ -629,16 +731,6 @@ export async function restoreLaunchdAgent(options: {
       return result(record, 'restored', [
         `nothing: ${record.previous.label} was restored at ${record.updatedAt}`,
       ]);
-    }
-    if (
-      record.step !== 'returned' &&
-      record.backup.holds !== null &&
-      !existsSync(record.backup.path)
-    ) {
-      throw new Error(
-        `the backup ${record.backup.path} is gone, so the database cannot be returned to ` +
-          `what ${record.previous.label} left`,
-      );
     }
     return await restoreInterrupted(
       record,

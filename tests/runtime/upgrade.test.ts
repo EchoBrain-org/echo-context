@@ -40,7 +40,15 @@ describe('upgrade and restore against a scratch home', () => {
 
   const db = (): string => scratch.oldConfig.dbPath;
   const backup = (): string => join(scratch.oldConfig.home, 'backup', 'context.db');
-  const putAside = (): string => join(scratch.oldConfig.home, 'backup', 'context.before-restore.db');
+  const copiesPutAside = (): string[] =>
+    readdirSync(join(scratch.oldConfig.home, 'backup'))
+      .filter((name) => /^context\.before-restore\.\d{8}T\d{6}Z\.db$/.test(name))
+      .map((name) => join(scratch.oldConfig.home, 'backup', name));
+  /** The one copy a return kept. */
+  const putAside = (): string => {
+    expect(copiesPutAside()).toHaveLength(1);
+    return copiesPutAside()[0]!;
+  };
   const agentsDir = (): string => join(scratch.home, 'Library', 'LaunchAgents');
   const state = (path = db()) => readDatabaseState(path, { check: true });
   const sha = (path: string): string =>
@@ -313,7 +321,8 @@ describe('upgrade and restore against a scratch home', () => {
     const before = await oldVersionInstalled();
     await scratch.upgrade();
     storeOneMoreEvent();
-    mkdirSync(`${putAside()}.partial`, { recursive: true });
+    const stamp = readUpgradeRecord(OLD)!.startedAt.replace(/[-:]|\.\d+/g, '');
+    mkdirSync(join(scratch.oldConfig.home, 'backup', `context.before-restore.${stamp}.db.partial`));
 
     await expect(scratch.restore()).rejects.toThrow(/the return to .* is not finished/);
 
@@ -356,16 +365,68 @@ describe('upgrade and restore against a scratch home', () => {
     expect(fakeLaunchd.running()).toEqual([OLD]);
   });
 
-  it('will not restore from a backup that is not the one the upgrade took', async () => {
-    await oldVersionInstalled();
-    await scratch.upgrade();
-    storeOneMoreEvent();
-    const live = new Database(db());
-    await live.backup(backup());
-    live.close();
+  describe('what a return needs is checked before anything is stopped', () => {
+    async function upgradedAndCapturing(): Promise<{ events: number; calls: string[] }> {
+      const before = await oldVersionInstalled();
+      await scratch.upgrade();
+      storeOneMoreEvent();
+      const calls: string[] = [];
+      fakeLaunchd.onChange = (call) => calls.push(call);
+      return { events: before.events + 1, calls };
+    }
+    async function expectUntouched({ events, calls }: { events: number; calls: string[] }): Promise<void> {
+      expect(calls).toEqual([]);
+      expect(readUpgradeRecord(OLD)?.step).toBe('done');
+      expect(state()).toMatchObject({ schemaVersion: latestSchemaVersion(), events });
+      expect(fakeLaunchd.running()).toEqual([OLD]);
+      expect(fakeLaunchd.isHealthy(OLD)).toBe(true);
+      // The new version is running, so upgrade has nothing to do.
+      expect(await scratch.upgrade()).toMatchObject({ outcome: 'unchanged' });
+    }
 
-    await expect(scratch.restore()).rejects.toThrow(/is not the backup that was recorded/);
-    expect(state().schemaVersion).toBe(latestSchemaVersion());
+    it('a backup replaced by another is refused with the service still running', async () => {
+      const upgraded = await upgradedAndCapturing();
+      // The same schema, id and rows would pass for the backup; its bytes do not.
+      const live = new Database(db());
+      await live.backup(backup());
+      live.close();
+
+      await expect(scratch.restore()).rejects.toThrow(/is not the backup this upgrade took/);
+      await expectUntouched(upgraded);
+    });
+
+    it('a backup that is gone is refused with the service still running', async () => {
+      const upgraded = await upgradedAndCapturing();
+      rmSync(backup());
+
+      await expect(scratch.restore()).rejects.toThrow(/the backup .* is gone/);
+      await expectUntouched(upgraded);
+    });
+
+    it('a previous release that is gone is refused with the service still running', async () => {
+      const upgraded = await upgradedAndCapturing();
+      rmSync(scratch.installedRelease);
+
+      await expect(scratch.restore()).rejects.toThrow(/the release .* does not verify/);
+      await expectUntouched(upgraded);
+    });
+
+    it('a previous release that is no longer the installed artifact is refused', async () => {
+      const upgraded = await upgradedAndCapturing();
+      writeFileSync(scratch.installedRelease, '9'.repeat(64));
+
+      await expect(scratch.restore()).rejects.toThrow(/is not the artifact .* was installed with/);
+      await expectUntouched(upgraded);
+    });
+
+    it('an upgrade is refused, before it starts, when the installed release could not be returned to', async () => {
+      await oldVersionInstalled();
+      rmSync(scratch.installedRelease);
+
+      await expect(scratch.upgrade()).rejects.toThrow(/could not be undone.*does not verify/);
+      expect(existsSync(upgradeRecordPath(OLD))).toBe(false);
+      expect(fakeLaunchd.running()).toEqual([OLD]);
+    });
   });
 
   it('adopts an agent under a versioned label into the one label, and goes back to it', async () => {
@@ -544,6 +605,58 @@ describe('upgrade and restore against a scratch home', () => {
         }
       }
     }, 120_000);
+
+    it('a return that cannot be finished is left by upgrade, which goes forward; restore says why', async () => {
+      const before = await oldVersionInstalled();
+      await scratch.upgrade();
+      storeOneMoreEvent();
+      const points = distinct(await pointsOf(OLD, () => scratch.restore())).filter((candidate) =>
+        ['restoring', 'returned'].includes(candidate.step),
+      );
+      const obstacles: Array<[string, () => void, RegExp]> = [
+        ['the previous release gone', () => rmSync(scratch.installedRelease), /does not verify/],
+        ['the backup gone', () => rmSync(backup()), /the backup .* is gone/],
+      ];
+
+      for (const point of points) {
+        for (const [what, remove, reason] of obstacles) {
+          const where = `killed after ${point.after} (record ${point.step}), ${what}`;
+          await returnTo(point);
+          writeFileSync(scratch.installedRelease, 'a'.repeat(64));
+          remove();
+          const databaseAsLeft = sha(db());
+          // Once the database is back, the return no longer needs the backup.
+          const stillPossible = what === 'the backup gone' && point.step === 'returned';
+
+          if (!stillPossible) {
+            await expect(scratch.restore(), where).rejects.toThrow(reason);
+            await expect(scratch.restore(), where).rejects.toThrow(/run upgrade to go forward/);
+            expect(sha(db()), where).toBe(databaseAsLeft);
+          }
+          const result = await scratch.upgrade();
+          if (stillPossible) {
+            expect(result, where).toMatchObject({ outcome: 'restored', label: OLD });
+            continue;
+          }
+          expect(result, where).toMatchObject({ outcome: 'upgraded', label: OLD });
+          expect(result.did.join('\n'), where).toMatch(/could not return to .*going forward/s);
+          expect(state().schemaVersion, where).toBe(latestSchemaVersion());
+          expect(state().events, where).toBeGreaterThanOrEqual(before.events);
+          expect(readUpgradeRecord(OLD)?.step, where).toBe('done');
+          // The row only the new version stored is in the database or in the copy kept of it.
+          const holders = [db(), ...copiesPutAside()].filter((path) => {
+            const held = new Database(path, { readonly: true });
+            try {
+              return held.prepare("SELECT 1 FROM events WHERE id = 'after-upgrade'").get() !== undefined;
+            } finally {
+              held.close();
+            }
+          });
+          expect(holders.length, where).toBeGreaterThan(0);
+          await expectOneHealthyAgent(OLD, where);
+        }
+      }
+    }, 240_000);
 
     it('refuses another artifact while an upgrade is part-way, and names both ways out', async () => {
       await oldVersionInstalled();

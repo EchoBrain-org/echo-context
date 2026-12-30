@@ -35,12 +35,14 @@ vi.mock('node:os', async (importOriginal) => {
 
 // The package and its promotion receipt are verified by their own tests; here
 // every artifact the commands are given is the reviewed one.
-vi.mock('../../src/runtime/promotion-receipt.js', async () => {
+vi.mock('../../src/runtime/promotion-receipt.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../../src/runtime/promotion-receipt.js')>();
   const { fakeLaunchd: launchd } = await import('./fake-launchd.js');
   const { join: joinPath } = await import('node:path');
   const { realpathSync: realpath } = await import('node:fs');
   const { ECHO_CONTEXT_VERSION } = await import('../../src/version.js');
   return {
+    ...original,
     verifyPromotionReceipt: (input: {
       expectedArtifactDigest: string;
       expectedPromotionReceiptDigest: string;
@@ -56,6 +58,21 @@ vi.mock('../../src/runtime/promotion-receipt.js', async () => {
       receiptDigest: input.expectedPromotionReceiptDigest,
       installedTree: { digest: 'd'.repeat(64) },
     }),
+  };
+});
+
+// The installed version's release: its files digest to what `installedRelease`
+// holds, and it is gone when that file is.
+vi.mock('../../src/runtime/artifact-identity.js', async () => {
+  const { fakeLaunchd: launchd } = await import('./fake-launchd.js');
+  const { join: joinPath } = await import('node:path');
+  const { existsSync: exists, readFileSync: read } = await import('node:fs');
+  return {
+    verifyRuntimeArtifact: () => {
+      const release = joinPath(launchd.home, 'installed-release');
+      if (!exists(release)) throw new Error('runtime artifact manifest not found');
+      return { digest: read(release, 'utf8') };
+    },
   };
 });
 
@@ -140,6 +157,8 @@ export interface ScratchHome {
   plistOf: (label: string) => string;
   /** Every file the commands wrote, except the databases. */
   writtenText: () => string;
+  /** The file standing for the installed version's release folder. */
+  readonly installedRelease: string;
 }
 /**
  * A scratch home under the fake launchd for each test: an installed version's
@@ -159,6 +178,7 @@ export function useScratchHome(deadlineMs: number): ScratchHome {
     cliPath = join(home, 'cli.js');
     writeFileSync(cliPath, '');
     writeFileSync(join(home, 'promotion-receipt.json'), '{}');
+    writeFileSync(join(home, 'installed-release'), ARTIFACT.expectedArtifactDigest);
     const port = await freePort();
     const configFor = (name: string): ContextRuntimeConfig =>
       resolveContextRuntimeConfig({
@@ -199,6 +219,9 @@ export function useScratchHome(deadlineMs: number): ScratchHome {
     },
     get newConfig() {
       return newConfig;
+    },
+    get installedRelease() {
+      return join(home, 'installed-release');
     },
     installOld: () => install(OLD, oldConfig, false),
     reinstallOld: () => install(OLD, oldConfig, true),
