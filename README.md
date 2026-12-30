@@ -646,8 +646,8 @@ captured again. A turn whose session file was deleted or rewritten in between
 is not: it is only in the database `restore` replaces.
 
 So `restore` first copies that database, with the same checked copy as the
-backup, to `context.before-restore.db` beside the backup, and does not replace
-the database if the copy cannot be taken. It prints, under `replaced`, the
+backup, to `context.before-restore.<time the upgrade began>.db` beside the
+backup, and does not replace the database if the copy cannot be taken. It prints, under `replaced`, the
 copy's path, how many events it holds, how many of them the backup does not
 (`notInBackup`), and the commands that put the new version back on it:
 
@@ -656,7 +656,7 @@ copy's path, how many events it holds, how many of them the backup does not
   --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
   --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST"
 launchctl bootout gui/$(id -u)/com.echo.context
-sqlite3 "$DB" ".restore '$HOME/.echo-context/backup/context.before-restore.db'"
+sqlite3 "$DB" ".restore '$REPLACED'"   # the path printed under `replaced`
 "$EXACT_CLI" install --replace \
   --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
   --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST"
@@ -664,8 +664,9 @@ sqlite3 "$DB" ".restore '$HOME/.echo-context/backup/context.before-restore.db'"
 
 The upgrade backs up what the previous version has stored since, so that is
 not lost either; the last command has the service accept the restored
-database, on the same port and path. One such copy is kept: a later `restore`
-replaces it, once its own copy is verified. Nothing else removes it.
+database, on the same port and path. No command removes or replaces such a
+copy: each is as large as the database, so delete it yourself once you are
+sure you do not need it.
 
 ### Restoring the database by hand
 
