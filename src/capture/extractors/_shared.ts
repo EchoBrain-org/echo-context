@@ -13,7 +13,7 @@ import type {
   ExtractorHealthState,
   FreshnessProbe,
 } from "../contracts.js";
-import type { Logger } from "../../logging/index.js";
+import { createLogger, type Logger } from "../../logging/index.js";
 import {
   STORAGE_PAYLOAD_PAGE_BYTES,
   STORAGE_QUERY_STORED_BYTES,
@@ -253,6 +253,8 @@ const STORED_TURN_PAGE_ROWS = Math.floor(
 const MAX_REMEMBERED_EVENTS = 100_000;
 
 const storedTurns = new WeakMap<Storage, Map<string, StoredTurns>>();
+const rereadLog = createLogger("capture.reread");
+const saidOverCap = new WeakMap<Storage, Set<string>>();
 
 /** What is stored for one session file, read once in bounded pages and kept
  *  until the files read since need the room. */
@@ -274,6 +276,7 @@ async function storedTurnsOf(
   }
   let turns: StoredTurns = { said: new Map(), events: 0, read };
   let after: { timestamp: string; id: string } | undefined;
+  let notRemembered = 0;
   try {
     for (;;) {
       const page = await storage.query({
@@ -283,12 +286,9 @@ async function storedTurnsOf(
         ...(after !== undefined ? { after } : {}),
       });
       for (const event of page) {
-        if (
-          turns.events < MAX_REMEMBERED_EVENTS &&
-          event.metadata?.["capture_fragment"] === undefined
-        ) {
-          rememberTurn(turns, event);
-        }
+        if (event.metadata?.["capture_fragment"] !== undefined) continue;
+        if (turns.events < MAX_REMEMBERED_EVENTS) rememberTurn(turns, event);
+        else notRemembered += 1;
       }
       const last = page.at(-1);
       if (last === undefined || page.length < STORED_TURN_PAGE_ROWS) break;
@@ -301,6 +301,17 @@ async function storedTurnsOf(
     // are then stored again rather than the file never being read.
     if (!(err instanceof StorageBudgetExceededError)) throw err;
     turns = { said: new Map(), events: 0, read };
+  }
+  const said = saidOverCap.get(storage) ?? new Set<string>();
+  saidOverCap.set(storage, said);
+  if (notRemembered > 0 && !said.has(source)) {
+    // Their turns are stored once more when the file is read again.
+    said.add(source);
+    rereadLog.warn("stored_turns_not_all_remembered", {
+      path: source.slice("fs:".length),
+      remembered: turns.events,
+      not_remembered: notRemembered,
+    });
   }
   files.set(source, turns);
   let kept = 0;

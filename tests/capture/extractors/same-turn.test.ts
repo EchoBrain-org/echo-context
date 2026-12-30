@@ -273,6 +273,17 @@ describe("a re-read asks whether a turn is already stored", () => {
       metadata: { ...WHOLE, logical_turn_id: "turn-2" },
     });
     expect(await rows()).toBe(kept + 3);
+    // Said once for the file, with counts and no content.
+    const said = captured.writes
+      .join("")
+      .split("\n")
+      .filter((line) => line.includes("stored_turns_not_all_remembered"));
+    expect(said).toHaveLength(1);
+    expect(JSON.parse(said[0]!).payload).toEqual({
+      path: SOURCE.slice("fs:".length),
+      remembered: kept,
+      not_remembered: 1,
+    });
   }, 120_000);
 
   describe("both the turn and the stored event carry a turn id", () => {

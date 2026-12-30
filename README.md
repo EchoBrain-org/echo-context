@@ -74,7 +74,8 @@ a re-read by design:
   versions kept only the name of each tool call; the new event also carries
   its arguments and output.
 - Events of one file beyond the 100,000 stored events capture keeps in mind
-  for the files it is re-reading. Nothing is logged when that happens.
+  for the files it is re-reading. Capture logs
+  `stored_turns_not_all_remembered` once for such a file, with the counts.
 
 Known limits:
 
