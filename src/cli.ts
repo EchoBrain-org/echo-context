@@ -1,18 +1,12 @@
 #!/usr/bin/env node
 
-import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { copyDatabaseForContext } from './migration/copy-database.js';
 import { assertOptions } from './runtime/cli-options.js';
 import { resolveContextRuntimeConfig } from './runtime/config.js';
 import { runContextDaemon } from './runtime/context-runtime.js';
 import {
   DEFAULT_LAUNCHD_LABEL,
-  cutoverLaunchdAgent,
   installLaunchdAgent,
-  RECOVER_RETURNED_TO_NEXT_EXIT_CODE,
-  recoverLaunchdAuthority,
-  rollbackLaunchdCutover,
   uninstallLaunchdAgent,
 } from './runtime/launchd.js';
 import {
@@ -122,14 +116,10 @@ function help(): string {
 
 Usage:
   echo-context daemon run [runtime and capture options]
-  echo-context migrate --from SOURCE_DB --to DESTINATION_DB
   echo-context status [--host HOST] [--port PORT]
   echo-context install --expected-artifact-digest SHA256 --expected-promotion-receipt-digest SHA256 [--label LABEL] [--replace] [--no-start] [--health-timeout SECONDS] [runtime options]
   echo-context upgrade --expected-artifact-digest SHA256 --expected-promotion-receipt-digest SHA256 [--label LABEL] [--from-label OLD_LABEL] [--backup-dir PATH] [--health-timeout SECONDS]
   echo-context restore [--label LABEL] [--health-timeout SECONDS]
-  echo-context cutover --legacy-label LABEL --legacy-db PATH --expected-artifact-digest SHA256 --expected-promotion-receipt-digest SHA256 [--label LABEL] [--replace] [runtime options]
-  echo-context rollback --legacy-label LABEL --expected-artifact-digest SHA256 --expected-promotion-receipt-digest SHA256 [--label LABEL] [runtime options]
-  echo-context recover --expected-artifact-digest SHA256 --expected-promotion-receipt-digest SHA256 [--home PATH]
   echo-context uninstall [--label LABEL]
   echo-context version
 
@@ -177,18 +167,6 @@ async function main(): Promise<void> {
       CAPTURE_FLAG_OPTIONS,
     );
     await runContextDaemon(resolveContextRuntimeConfig(configEnvironment(daemonArgs)));
-    return;
-  }
-
-  if (command === 'migrate') {
-    assertOptions(args.slice(1), ['--from', '--to']);
-    const source = option(args, '--from');
-    const destination = option(args, '--to');
-    if (source === undefined || destination === undefined) {
-      throw new Error('migrate requires --from SOURCE_DB and --to DESTINATION_DB');
-    }
-    if (!existsSync(source)) throw new Error(`source database does not exist: ${source}`);
-    print(await copyDatabaseForContext(source, destination));
     return;
   }
 
@@ -266,134 +244,6 @@ async function main(): Promise<void> {
         healthTimeoutMs: healthTimeoutMs(restoreArgs),
       }),
     );
-    return;
-  }
-
-  if (command === 'cutover') {
-    const cutoverArgs = args.slice(1);
-    assertOptions(
-      cutoverArgs,
-      [
-        ...RUNTIME_VALUE_OPTIONS,
-        ...CAPTURE_VALUE_OPTIONS,
-        '--legacy-label',
-        '--legacy-db',
-        '--label',
-        '--expected-artifact-digest',
-        '--expected-promotion-receipt-digest',
-      ],
-      ['--replace', ...CAPTURE_FLAG_OPTIONS],
-    );
-    const legacyLabel = option(cutoverArgs, '--legacy-label');
-    if (legacyLabel === undefined) throw new Error('cutover requires --legacy-label LABEL');
-    const legacyDbPath = option(cutoverArgs, '--legacy-db');
-    if (legacyDbPath === undefined) throw new Error('cutover requires --legacy-db PATH');
-    const expectedArtifactDigest = option(cutoverArgs, '--expected-artifact-digest');
-    if (expectedArtifactDigest === undefined) {
-      throw new Error('cutover requires --expected-artifact-digest SHA256');
-    }
-    const expectedPromotionReceiptDigest = option(
-      cutoverArgs,
-      '--expected-promotion-receipt-digest',
-    );
-    if (expectedPromotionReceiptDigest === undefined) {
-      throw new Error(
-        'cutover requires --expected-promotion-receipt-digest SHA256',
-      );
-    }
-    const config = resolveContextRuntimeConfig(configEnvironment(cutoverArgs));
-    print(
-      await cutoverLaunchdAgent({
-        cliPath: fileURLToPath(import.meta.url),
-        expectedArtifactDigest,
-        expectedPromotionReceiptDigest,
-        config,
-        legacyLabel,
-        legacyDbPath,
-        label: option(cutoverArgs, '--label') ?? DEFAULT_LAUNCHD_LABEL,
-        replace: has(cutoverArgs, '--replace'),
-      }),
-    );
-    return;
-  }
-
-  if (command === 'rollback') {
-    const rollbackArgs = args.slice(1);
-    assertOptions(
-      rollbackArgs,
-      [
-        ...RUNTIME_VALUE_OPTIONS,
-        ...CAPTURE_VALUE_OPTIONS,
-        '--legacy-label',
-        '--label',
-        '--expected-artifact-digest',
-        '--expected-promotion-receipt-digest',
-      ],
-      CAPTURE_FLAG_OPTIONS,
-    );
-    const legacyLabel = option(rollbackArgs, '--legacy-label');
-    if (legacyLabel === undefined) throw new Error('rollback requires --legacy-label LABEL');
-    const expectedArtifactDigest = option(rollbackArgs, '--expected-artifact-digest');
-    if (expectedArtifactDigest === undefined) {
-      throw new Error('rollback requires --expected-artifact-digest SHA256');
-    }
-    const expectedPromotionReceiptDigest = option(
-      rollbackArgs,
-      '--expected-promotion-receipt-digest',
-    );
-    if (expectedPromotionReceiptDigest === undefined) {
-      throw new Error(
-        'rollback requires --expected-promotion-receipt-digest SHA256',
-      );
-    }
-    print(
-      await rollbackLaunchdCutover({
-        legacyLabel,
-        nextLabel: option(rollbackArgs, '--label') ?? DEFAULT_LAUNCHD_LABEL,
-        cliPath: fileURLToPath(import.meta.url),
-        expectedArtifactDigest,
-        expectedPromotionReceiptDigest,
-        config: resolveContextRuntimeConfig(configEnvironment(rollbackArgs)),
-      }),
-    );
-    return;
-  }
-
-  if (command === 'recover') {
-    const recoverArgs = args.slice(1);
-    assertOptions(recoverArgs, [
-      '--home',
-      '--expected-artifact-digest',
-      '--expected-promotion-receipt-digest',
-    ]);
-    const expectedArtifactDigest = option(recoverArgs, '--expected-artifact-digest');
-    if (expectedArtifactDigest === undefined) {
-      throw new Error('recover requires --expected-artifact-digest SHA256');
-    }
-    const expectedPromotionReceiptDigest = option(
-      recoverArgs,
-      '--expected-promotion-receipt-digest',
-    );
-    if (expectedPromotionReceiptDigest === undefined) {
-      throw new Error(
-        'recover requires --expected-promotion-receipt-digest SHA256',
-      );
-    }
-    const recovered = await recoverLaunchdAuthority({
-      cliPath: fileURLToPath(import.meta.url),
-      expectedArtifactDigest,
-      expectedPromotionReceiptDigest,
-      config: resolveContextRuntimeConfig(configEnvironment(recoverArgs)),
-    });
-    print(recovered);
-    if (recovered.rollbackNotFinished !== undefined) {
-      process.stderr.write(
-        `echo-context: the rollback to ${recovered.legacyLabel} was not finished; ` +
-          `${recovered.nextLabel} is the running service again: ` +
-          `${recovered.rollbackNotFinished}\n`,
-      );
-      process.exitCode = RECOVER_RETURNED_TO_NEXT_EXIT_CODE;
-    }
     return;
   }
 

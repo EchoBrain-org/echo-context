@@ -436,6 +436,16 @@ The command prints a canonical result containing the release root, source SHA,
 artifact SHA-256, and promotion-receipt SHA-256. A failed root is preserved as
 evidence and cannot silently be rebuilt under the same identity.
 
+The tarball holds its own dependencies. npm applies a shrinkwrap only to a
+package whose registry metadata announces one, so a tarball installed from a
+file would otherwise get whatever versions its ranges allow that day. The
+build refuses unless `node_modules` is the tree `npm-shrinkwrap.json` pins
+(install it with `npm ci`, as a real folder: npm bundles only part of a linked
+one), and the package smoke refuses a tarball that lacks a pinned package and
+an installed tree that differs from the shrinkwrap in either direction. The
+native SQLite module is bundled as source; npm runs its install script, which
+fetches or builds the binary for the platform.
+
 Create a GitHub draft from those exact local bytes, substituting the absolute
 `release_root` emitted above:
 
@@ -482,245 +492,201 @@ promotion receipt already recorded inside the durable release root. For the
 operator examples below, set `EXACT_CLI` to that root's
 `prefix/bin/echo-context`; do not resolve it from another installation.
 
-## Additive migration
+## Install, upgrade and restore
 
-Never point a candidate at the legacy database in place. Copy it through
-SQLite's online-backup API and apply migrations only to the copy:
+A managed installation is four things, each with one owner:
 
-```sh
-LEGACY_DB="$HOME/Library/Application Support/ECHO/echo.db"
-COPY_DB="$HOME/.echo-context-copy/data/context.db"
-"$EXACT_CLI" migrate \
-  --from "$LEGACY_DB" \
-  --to "$COPY_DB"
-```
+| What | Where | Changed by |
+| --- | --- | --- |
+| The code | a release prefix that `beta:stage` installed and smoke-tested once | nothing, afterwards |
+| Which code runs, and its configuration | `~/Library/LaunchAgents/com.echo.context.plist` | `install`, `upgrade`, `restore`, `uninstall` |
+| The history | one database, named by the plist | the daemon; `upgrade` and `restore` while it is proven stopped |
+| An upgrade in flight, and the way back | `~/.echo-context-authority/com.echo.context.upgrade.json` and one backup file | `upgrade`, `restore` |
 
-The command pins one read snapshot, opens the source read-only, refuses in-place
-conversion and destination overwrite, verifies snapshot event-count parity and
-SQLite integrity, and publishes the completed copy atomically. Event IDs,
-sources, content, metadata, and embeddings are preserved. Migration 0003
-canonicalizes legacy timestamps to UTC `Z`; migration 0005 additively backfills
-an indexed normalized source key; migration 0007 replaces the path-derived
-source-family mask and its five indexes with one virtual `source_app` column
-and one index, without rewriting a row. The legacy database is never rewritten.
-A database at schema 7 is not opened by 0.1.0-beta.11 or earlier.
+There is one launch agent, one home and one database. Every command below
+takes `--label` for a second, isolated installation (a rehearsal on a copy,
+another port); the default is `com.echo.context`.
 
-Capture is enabled by default for Codex and Claude Code. Use
-`--no-capture-codex` or `--no-capture-claude` for an unused source; source paths
-also have explicit CLI overrides. A missing source is reported as
-optional/absent, while an existing unreadable source is unhealthy. Cursor live
-capture is retired; migration preserves its existing atoms, and the retrieval
-and normalization layers continue to recognize those historical records.
-
-## Founder-live and cutover
-
-First prove the exact installed artifact in an isolated lane. Its database,
-home, port, and launchd label are intentionally separate from final authority.
-Give it a port that no other agent uses: `install` refuses a port that another
-enabled or running agent of this package names in its plist, and says which.
+### First installation
 
 ```sh
-FOUNDER_HOME="$HOME/.echo-context-founder-live"
-"$EXACT_CLI" migrate \
-  --from "$LEGACY_DB" \
-  --to "$FOUNDER_HOME/data/context.db"
-
 "$EXACT_CLI" install \
   --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
-  --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST" \
-  --home "$FOUNDER_HOME" \
-  --db "$FOUNDER_HOME/data/context.db" \
-  --port 39479 \
-  --label com.echo.context.candidate
-
-"$EXACT_CLI" status --port 39479
+  --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST"
+"$EXACT_CLI" status
 ```
 
-Exercise health, all six MCP tools, capture catch-up, bounded
-queries, and memory use. After founder acceptance, unload only the candidate;
-preserve its database and test evidence:
+`install` verifies the package against its promotion receipt (its own files,
+the tarball, the Node executable and every file of the installed prefix),
+creates the database if there is none, writes the plist, starts the service and
+accepts it only when version, per-install nonce, artifact digest, receipt
+digest and database id all match for three consecutive probes and the launchd
+process owns the listening socket. A database an older version left is first
+backed up to `<home>/backup/context.before-install.db`, checked, and then
+migrated. Runtime options (`--home`, `--db`, `--port`) and capture options
+(`--no-capture-codex`, `--no-capture-claude`, the two session-folder options)
+are written into the plist; `install --replace` changes them later.
+`--health-timeout SECONDS` sets how long the service gets to become healthy
+(default 300; a first catch-up over a long history can need more).
 
-```sh
-"$EXACT_CLI" uninstall --label com.echo.context.candidate
-```
-
-Create a fresh final copy immediately before authority transfer. The destination
-must not already exist; migration never overwrites a database. The cutover gate
-also rejects the copy if the legacy ledger advances after its snapshot, in which
-case archive the rejected non-authority copy and migrate again:
-
-```sh
-FINAL_HOME="$HOME/.echo-context"
-FINAL_DB="$FINAL_HOME/data/context.db"
-"$EXACT_CLI" migrate --from "$LEGACY_DB" --to "$FINAL_DB"
-
-"$EXACT_CLI" cutover \
-  --legacy-label com.echo.daemon \
-  --legacy-db "$LEGACY_DB" \
-  --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
-  --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST" \
-  --home "$FINAL_HOME" \
-  --db "$FINAL_DB" \
-  --label com.echo.context
-```
-
-`--legacy-db` is the database the legacy agent runs on. For an agent of this
-package that is the `ECHO_CONTEXT_DB_PATH` in its plist, and `cutover` refuses
-any other path; the copy check below compares the new database against it.
-
-`cutover` unloads the named legacy service when it is running, starts the exact
-package at the configured endpoint, and accepts readiness only
-when version, per-install nonce, verified package manifest, promotion receipt,
-and database identity all match for three consecutive probes, and the launchd
-PID owns the listening socket. If installation or readiness fails, it stops the candidate before it
-restores and re-verifies the preserved legacy state. If legacy was already
-stopped at preparation, recovery keeps its label stopped and proves the endpoint
-is unowned instead of bootstrapping it. Any stop whose result cannot be proven
-remains explicitly ambiguous rather than claiming rollback.
-
-After a successful cutover, explicit rollback starts the preserved legacy
-service even if it was stopped before cutover. Pass the same runtime endpoint
-arguments recorded by cutover (including a nondefault port, when used):
-
-```sh
-"$EXACT_CLI" rollback \
-  --legacy-label com.echo.daemon \
-  --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
-  --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST" \
-  --home "$FINAL_HOME" \
-  --db "$FINAL_DB" \
-  --label com.echo.context
-
-# Settle an interrupted cutover or rollback on one accepted service.
-"$EXACT_CLI" recover \
-  --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
-  --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST" \
-  --home "$FINAL_HOME"
-```
-
-Both services share one port, and launchd starts every enabled agent at login,
-so the two are never enabled together. Each command disables one agent
-(`launchctl disable`) before it enables the other, and a command that fails
-puts enablement back: a failed cutover leaves the legacy agent enabled or
-disabled as it found it and the next agent disabled; a failed rollback leaves
-the next agent enabled and the legacy agent disabled. If a command is killed
-part-way, at most one agent can start at the next login, and sometimes none;
-`recover` settles it. For an interrupted cutover it returns to the legacy
-service and gives it as long to become healthy as a cutover gives the next one;
-if that is not long enough it reports so and leaves the service running, and
-running it again finishes the recovery. For an interrupted rollback it finishes
-the rollback; if the legacy service does not become healthy in time it returns
-to the next service, as `rollback` itself does. It then reports `next` as the
-accepted authority, prints why the rollback was not finished
-(`rollbackNotFinished`), and exits with status 2 rather than 0, because the
-service running is the one the operator was leaving.
-
-`cutover`, `rollback` and `recover` manage only the two labels they are given.
-Any other agent that uses the same port could win it at the next login, so
-`cutover` and `install` first read `~/Library/LaunchAgents` and refuse, before
-changing anything, while another agent of this package names the same port
-and is enabled or loaded. The message names the agent and the commands. A
-plist there that cannot be read is refused too, by its path, since it may
-name the port; a folder or a dangling link with that ending is passed over. A
-machine upgraded from 0.1.0-beta.10 still has that version's agent,
-`com.echo.context.live`, enabled and not loaded. Either boot it out and
-disable it, with both commands in this order, since `disable` alone leaves a
-loaded agent loaded:
+`install` refuses, before it changes anything, while another agent of this
+package names the same port in `~/Library/LaunchAgents` and is enabled or
+loaded: whichever started first at a login would take the port. The message
+names the agent and the two commands, in the order they must run, since
+`disable` alone leaves a loaded agent loaded:
 
 ```sh
 launchctl bootout gui/$(id -u)/com.echo.context.live   # "No such process" is fine
 launchctl disable gui/$(id -u)/com.echo.context.live
 ```
 
-or cut over onto its label, which replaces its plist (here from an agent
-labelled `com.echo.context.beta11`, whose database is the
-`ECHO_CONTEXT_DB_PATH` in its plist; add the port if it is not the default):
+A plist there that cannot be read is refused too, by its path; a folder or a
+dangling link with that ending is passed over.
+
+To bring in a database from elsewhere (an old `echo.db`, a copy for a
+rehearsal), copy it with SQLite and install on the copy:
 
 ```sh
-"$EXACT_CLI" cutover \
-  --label com.echo.context.live --replace \
-  --legacy-label com.echo.context.beta11 \
-  --legacy-db "$BETA11_DB" \
+sqlite3 "$SOURCE_DB" ".backup '$HOME/.echo-context/data/context.db'"
+```
+
+Capture is enabled by default for Codex and Claude Code. A missing source is
+reported as optional/absent, while an existing unreadable source is unhealthy.
+Cursor live capture is retired; its stored rows stay readable.
+
+### Upgrade
+
+Stage the new release (`beta:stage`), then run the new version's CLI:
+
+```sh
+"$EXACT_CLI" upgrade \
   --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
-  --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST" \
-  --home "$FINAL_HOME" --db "$FINAL_DB"
+  --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST"
 ```
 
-A rollback to 0.1.0-beta.11 lasts only until the disk's device number changes,
-which a reboot can do. That version then refuses its own database, the next
-agent is disabled, and nothing runs; the agent's output is discarded, so no
-message shows. `recover` cannot help, because the legacy service does not
-start. Return to the next service by stopping and disabling the legacy agent
-and reinstalling the next one with the arguments of the original cutover:
+The configuration is read from the installed plist and carried forward; there
+is nothing to retype. In order, and recording each step:
+
+1. Refuse, with the service still running, unless the artifact verifies, no
+   other agent can start on the port, the database's log belongs to it, its
+   schema is not newer than this version, and the backup folder can be written
+   and has room.
+2. Write the record: the previous plist in full, the new artifact, the
+   database and backup paths.
+3. Stop the service, disable its label so a login cannot start it, and prove
+   three times that it is gone and nothing listens on the port.
+4. Back the database up with SQLite's online backup to
+   `<home>/backup/context.db` (`--backup-dir` puts it elsewhere). The copy must
+   pass `quick_check` and hold the same schema version, row count and last row
+   as the database. `quick_check` walks every page of every table and index,
+   so it catches a torn or short write, a bad block and a broken free list; it
+   does not compare index contents with their tables. On a 3.8 GB database the
+   copy takes about 8 s and the check about 12 s. Only after this is the
+   database written.
+5. Migrate the database.
+6. Write the new plist.
+7. Start the service and wait for exact health, until `--health-timeout`.
+
+If anything after step 2 fails, or the deadline passes, the command puts the
+previous version back: it stops the new service, restores the backup into the
+database file, writes the previous plist, starts it and waits for it with the
+same deadline. It prints what it did, step by step, and exits 1. It exits 0
+only when the new version is healthy.
+
+If the command is killed, run it again. It reads the record and continues from
+the last finished step; the backup is never retaken once the database may have
+been written. A second run after success changes nothing. While an upgrade is
+part-way, `upgrade` with another artifact and `install` are refused, and
+`restore` returns to the previous version instead.
+
+One backup is kept: the one the last upgrade took. A new one replaces it only
+once verified.
+
+### Restore: going back
 
 ```sh
-launchctl bootout gui/$(id -u)/com.echo.daemon   # "No such process" is fine
-launchctl disable gui/$(id -u)/com.echo.daemon
-"$EXACT_CLI" install --replace \
+"$EXACT_CLI" restore
+```
+
+returns to the version the last upgrade replaced, on the database as it was
+backed up, whether that upgrade completed, failed or was interrupted. Run it
+again if it is killed. It needs the previous release prefix to still exist, so
+keep that folder until the next upgrade.
+
+Turns captured since the upgrade are not in the backup. The previous version
+resumes from the capture checkpoints in the backup and reads the session files
+again from there, so every such turn whose session file is still on disk is
+captured again. Lost: rows whose session file was deleted or rewritten in
+between.
+
+### Restoring the database by hand
+
+The upgrade prints the backup's path and these commands. Stop the service,
+restore into the file that is there, start the service:
+
+```sh
+launchctl bootout gui/$(id -u)/com.echo.context
+sqlite3 "$DB" ".restore '$BACKUP'"
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.echo.context.plist
+```
+
+Take a backup of your own at any time, with the service running:
+`sqlite3 "$DB" ".backup '$BACKUP'"`.
+
+A database is known by a random id stored in it, which a backup carries. The
+service accepts a restored backup of its own database on any file; it refuses
+another database at its path, without touching it, with `the database at …
+is not the one this service was installed on`. The agent's output is
+discarded, so run `"$EXACT_CLI" status` after a restore.
+
+Two cases need one more step:
+
+- The backup was taken before the id existed (the one made when
+  0.1.0-beta.11 was upgraded), and you want the *new* version on it. Restore
+  it as above, then run `install --replace` with the usual digests instead of
+  `launchctl bootstrap`: it migrates the database and records its id.
+  `restore` needs nothing extra: it returns that backup to the version that
+  made it.
+- Do not copy a backup over the database with `cp`. After a crash the old
+  write-ahead log (`context.db-wal`) is still beside it, and SQLite would write
+  that log into the copied file and damage it. The daemon checks for this
+  before it opens the database and refuses to start, leaving the file as it
+  is, with `context.db-wal does not belong to this database file`. If the file
+  was copied from a backup, delete `context.db-wal` and `context.db-shm` and
+  start the service again. The check cannot see a log that was restarted after
+  the backup was taken while the database did not grow in between, so
+  `.restore` remains the way to restore.
+
+### Coming from a versioned label
+
+Releases through 0.1.0-beta.11 gave every version its own launch agent, home
+and copy of the database. The first upgrade from one adopts that installation
+into the one label, in place:
+
+```sh
+"$EXACT_CLI" upgrade --from-label com.echo.context.beta11 \
   --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
-  --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST" \
-  --home "$FINAL_HOME" --db "$FINAL_DB" \
-  --label com.echo.context
+  --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST"
 ```
 
-`install` refuses, and prints these two `launchctl` commands, while the legacy
-agent named in the receipt can still start. When it succeeds it records the
-next service as the accepted authority again, so `rollback` and `recover` keep
-working. The same steps are the way out when `recover` reports that the
-legacy service of an interrupted cutover cannot start, and when neither service
-was accepted after a failed rollback.
+It reads that agent's plist for the home, database and port, and does
+everything above; the old label is stopped and disabled at step 3 and its
+plist removed when the new one is written, and `restore` puts it back. The
+database stays where it is. Any other old agent on the same port must be
+booted out and disabled first, as `install` requires; the command names it.
 
-If a command reports `authority receipt is not readable`, the receipt file it
-names was damaged, by a power cut for instance. Move that file aside, stop and
-disable the agent that should not run, and reinstall the other with
-`install --replace`. `rollback` and `recover` need a new cutover after that.
-
-### Restoring the database from a backup
-
-The daemon is bound to its database by path and inode. Stop the service, then
-restore into the file that is there:
+### Uninstall
 
 ```sh
-sqlite3 "$FINAL_DB" ".restore '/path/to/backup.db'"
+"$EXACT_CLI" uninstall [--label LABEL]
 ```
 
-Do not copy a backup over the database. After a crash the old write-ahead log
-(`context.db-wal`) is still beside it, and SQLite would write that log into
-the copied file and damage it. The daemon checks for this before it opens the
-database and refuses to start, leaving the file as it is, with
-`context.db-wal does not belong to this database file`. The agent discards the
-message; `install --replace` with the usual arguments makes the same check and
-prints it. If the file was copied from a backup, delete
-`context.db-wal` and `context.db-shm` and start the service again. The check
-cannot see a log that was restarted after the backup was taken while the
-database did not grow in between, so `.restore` remains the way to restore.
-
-A restore that puts another file at the path is refused at start with
-`configured database digest does not match runtime database identity`, which
-the agent discards: `mv` into place, copying back a deleted file,
-`VACUUM INTO` followed by a rename, `rsync -a`, or restoring the whole home
-from a copy. When that has happened, run `install --replace` with the usual
-arguments; the daemon then starts on the restored file. `recover` and
-`rollback` remain refused for that receipt
-(`next database identity no longer matches the authority receipt`).
-
-Neither command deletes the legacy database or plist. `rollback` is retained as
-an explicit operator action after a successful cutover. It preserves the next
-database and reports whether state diverged, but does **not** reverse-merge
-next-only events into the legacy database (`reverseMerged: false`). The authority
-receipt at `$FINAL_HOME/state/cutover.json` records both database watermarks
-and the preserved divergence window. It also binds the accepted endpoint,
-artifact digest/source commit, promotion receipt digest, installed-tree digest,
-Node executable, CLI and package realpaths, both database identities, and the
-legacy/next plist hashes. Rollback rejects runtime endpoint
-arguments that differ from this receipt; pass the original `--port` if the
-accepted service did not use the default. The receipt also records whether the
-legacy service was running before cutover so failure recovery is state-preserving.
+stops the service and removes its plist. The home, the database and the
+backup are left.
 
 ## Authority and provenance
 
 `echo-context/main` is the canonical source authority. The item-135 extraction
 baseline and `provenance/runtime-inventory.v1.json` remain immutable historical
 evidence. Runtime/state authority changes only after exact-artifact client-live
-acceptance; until that gate succeeds, Project_echo's preserved service and
-database remain the rollback authority.
+acceptance.

@@ -187,10 +187,10 @@ try {
 
   const runtimeHome = join(scratch, 'runtime-home');
   const dbPath = join(runtimeHome, 'data', 'context.db');
-  const legacyPath = join(scratch, 'legacy.db');
+  mkdirSync(join(runtimeHome, 'data'), { recursive: true });
   const packageRequire = createRequire(join(packageRoot, 'package.json'));
   const Database = packageRequire('better-sqlite3');
-  const legacy = new Database(legacyPath);
+  const legacy = new Database(dbPath);
   legacy.exec(
     readFileSync(
       join(packageRoot, 'dist', 'storage', 'migrations', '0001_initial.sql'),
@@ -210,44 +210,6 @@ try {
       '{}',
     );
   legacy.close();
-  const migration = await imported.copyDatabaseForContext(legacyPath, dbPath);
-  if (
-    migration.events !== 1 ||
-    migration.integrity !== 'ok' ||
-    JSON.stringify(migration.transformations) !==
-      JSON.stringify(['canonicalize_legacy_timestamps', 'backfill_source_key'])
-  ) {
-    throw new Error(`installed migration report mismatch: ${JSON.stringify(migration)}`);
-  }
-  const copyLineage = imported.readCopyLineage(dbPath);
-  if (
-    copyLineage.sourceEventCount !== 1 ||
-    copyLineage.snapshotLastEventId !== 'legacy-smoke-event'
-  ) {
-    throw new Error(`installed migration lineage mismatch: ${JSON.stringify(copyLineage)}`);
-  }
-  const migrated = new Database(dbPath, { readonly: true, fileMustExist: true });
-  const migratedVersion = migrated.pragma('user_version', { simple: true });
-  const expectedMigrationVersion = readdirSync(
-    join(packageRoot, 'dist', 'storage', 'migrations'),
-  ).filter((name) => /^\d{4}_.+\.sql$/.test(name)).length;
-  const migratedRow = migrated
-    .prepare('SELECT timestamp, source_key FROM events WHERE id = ?')
-    .get('legacy-smoke-event');
-  const checkpointTable = migrated
-    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'capture_checkpoints'")
-    .get();
-  migrated.close();
-  if (
-    migratedVersion !== expectedMigrationVersion ||
-    migratedRow?.timestamp !== '2026-07-20T00:00:00.000Z' ||
-    migratedRow?.source_key !== 'fs:/smoke/session.jsonl' ||
-    checkpointTable?.name !== 'capture_checkpoints'
-  ) {
-    throw new Error(
-      `installed migration state mismatch: ${JSON.stringify({ migratedVersion, migratedRow, checkpointTable })}`,
-    );
-  }
   const port = await freePort();
   const claudeRoot = join(runtimeHome, 'smoke-claude-projects');
   const claudeProject = join(claudeRoot, 'smoke-project');
@@ -295,6 +257,30 @@ try {
     promotionReceiptDigest: null,
     databaseId: null,
   });
+
+  // The daemon migrated the database an early release left, in place.
+  const migrated = new Database(dbPath, { readonly: true, fileMustExist: true });
+  const migratedVersion = migrated.pragma('user_version', { simple: true });
+  const expectedMigrationVersion = readdirSync(
+    join(packageRoot, 'dist', 'storage', 'migrations'),
+  ).filter((name) => /^\d{4}_.+\.sql$/.test(name)).length;
+  const migratedRow = migrated
+    .prepare('SELECT timestamp, source_key FROM events WHERE id = ?')
+    .get('legacy-smoke-event');
+  const checkpointTable = migrated
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'capture_checkpoints'")
+    .get();
+  migrated.close();
+  if (
+    migratedVersion !== expectedMigrationVersion ||
+    migratedRow?.timestamp !== '2026-07-20T00:00:00.000Z' ||
+    migratedRow?.source_key !== 'fs:/smoke/session.jsonl' ||
+    checkpointTable?.name !== 'capture_checkpoints'
+  ) {
+    throw new Error(
+      `installed migration state mismatch: ${JSON.stringify({ migratedVersion, migratedRow, checkpointTable })}`,
+    );
+  }
 
   // Written after health is green, so a hit proves live capture into the migrated database.
   writeFileSync(

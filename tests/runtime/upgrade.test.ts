@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { eventually, NEW, OLD, useScratchHome } from '../fixtures/launchd-scratch-home.js';
 import { fakeLaunchd, type LaunchdState } from '../fixtures/fake-launchd.js';
+import { SHELL_SECRETS } from '../fixtures/secret-shell.js';
 import { readUpgradeRecord, upgradeRecordPath } from '../../src/runtime/upgrade.js';
 import { readDatabaseState } from '../../src/storage/backup.js';
 import { latestSchemaVersion } from '../../src/storage/sqlite.js';
@@ -145,6 +146,58 @@ describe('upgrade and restore against a scratch home', () => {
     fakeLaunchd.disabled.add(third);
     expect(await scratch.upgrade()).toMatchObject({ outcome: 'upgraded' });
     await expectOneHealthyAgent(OLD);
+  });
+
+  it('refuses while a third agent is disabled but still loaded, and says to boot it out first', async () => {
+    await oldVersionInstalled();
+    const third = 'test.echo.context.third';
+    writeFileSync(scratch.plistPath(third), scratch.plistOf(OLD).replaceAll(OLD, third));
+    // Only `launchctl disable` was run: launchd keeps the agent loaded and
+    // starts it again as soon as the port is free.
+    await fakeLaunchd.restore({
+      disabled: [third],
+      jobs: [
+        { label: OLD, running: true },
+        { label: third, running: false },
+      ],
+    });
+
+    await expect(scratch.upgrade()).rejects.toThrow(
+      new RegExp(
+        `launch agent ${third} also uses port ${scratch.oldConfig.port}.*run both, in this order: ` +
+          `launchctl bootout gui/\\d+/${third}; launchctl disable gui/\\d+/${third}`,
+      ),
+    );
+    expect(fakeLaunchd.running()).toEqual([OLD]);
+    expect(existsSync(upgradeRecordPath(OLD))).toBe(false);
+
+    fakeLaunchd.bootout(third);
+    expect(await scratch.upgrade()).toMatchObject({ outcome: 'upgraded' });
+    expect(fakeLaunchd.running()).toEqual([OLD]);
+  });
+
+  it('starts the new version only once the old one has let go of the port', async () => {
+    await oldVersionInstalled();
+    fakeLaunchd.behaviour.set(OLD, { releasesPortAfterMs: 1_000 });
+
+    // Long enough for the old service to be seen stopped on a loaded machine.
+    expect(await scratch.upgrade({ deadlineMs: 20_000 })).toMatchObject({ outcome: 'upgraded' });
+
+    expect(fakeLaunchd.running()).toEqual([OLD]);
+    expect(fakeLaunchd.isHealthy(OLD)).toBe(true);
+  }, 60_000);
+
+  it('writes no credential of the installing shell into the plist or the record', async () => {
+    await oldVersionInstalled();
+    for (const [name, value] of Object.entries(SHELL_SECRETS)) vi.stubEnv(name, value);
+    try {
+      await scratch.upgrade();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    for (const value of Object.values(SHELL_SECRETS)) {
+      expect(scratch.writtenText()).not.toContain(value);
+    }
   });
 
   it('puts the old version back on the backup when the migration fails', async () => {

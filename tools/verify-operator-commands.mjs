@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 // Drives the real operator commands of the package built from this commit:
-// daemon run, status, migrate, install, cutover, rollback, recover, uninstall.
+// daemon run, status, install, upgrade, restore, uninstall.
 // Everything lives in one scratch folder: the installed package, HOME (and so
 // the LaunchAgents folder and the operation lock), every database, the session
 // files and a spare loopback port.
 //
 //   node tools/verify-operator-commands.mjs                  against tools/fake-launchctl.mjs
-//   node tools/verify-operator-commands.mjs --never-healthy  also a cutover and a replacement
-//                                                            whose daemon never answers; the CLI
-//                                                            waits five minutes for each
+//   node tools/verify-operator-commands.mjs --never-healthy  also a replacement whose daemon
+//                                                            never answers; the CLI waits five
+//                                                            minutes for it
 //   node tools/verify-operator-commands.mjs --real-launchd   against the user's launchd domain
 //   node tools/verify-operator-commands.mjs --previous PREFIX
 //                                                            upgrade from the release installed
@@ -199,23 +199,6 @@ function runtimeOptions(runtimeHome, port) {
 
 const database = (runtimeHome) => join(runtimeHome, 'data', 'context.db');
 
-/** The schema and every event of a database, read without writing to it. */
-function contents(dbPath) {
-  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
-  try {
-    return createHash('sha256')
-      .update(
-        JSON.stringify([
-          db.prepare('SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name').all(),
-          db.prepare('SELECT rowid, * FROM events ORDER BY rowid').all(),
-        ]),
-      )
-      .digest('hex');
-  } finally {
-    db.close();
-  }
-}
-
 async function health(port) {
   const result = await run(cliPath, ['status', '--port', String(port)], {
     env: operatorEnvironment(),
@@ -340,10 +323,6 @@ function launchctl(args) {
       );
 }
 
-function receiptStatus(runtimeHome) {
-  return JSON.parse(readFileSync(join(runtimeHome, 'state', 'cutover.json'), 'utf8')).status;
-}
-
 /** Whether launchd, or its stand-in, has the label loaded. */
 function loaded(name) {
   if (!REAL_LAUNCHD) return existsSync(join(fakeState, `${name}.json`));
@@ -420,7 +399,6 @@ function cleanUp() {
     }
   }
   stopProcessesOf(scratch);
-  if (process.env.ECHO_VERIFY_KEEP === '1') return;
   rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 
@@ -795,7 +773,7 @@ async function main() {
   claudeDir = join(scratch, 'sessions', 'claude');
   const runId = randomBytes(4).toString('hex');
   const label = (name) => `com.echo.context.verify-${runId}.${name}`;
-  labels = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'one', 'versioned', 'stale'].map(label);
+  labels = ['installed', 'one', 'versioned', 'stale'].map(label);
 
   const liveBefore = liveLaunchdState();
   // The session folders exist before any daemon starts, as on a machine that
@@ -851,19 +829,9 @@ async function main() {
   });
 
   const port = await freePort();
-  const [seedHome, homeA, homeB, homeC, homeD, homeE, homeF, homeG] = [
-    'seed',
-    'a',
-    'b',
-    'c',
-    'd',
-    'e',
-    'f',
-    'g',
-  ].map((name) => join(scratch, 'homes', name));
-  const [legacy, next, stale, interrupted, unstartable, lateFailure, silent] = labels;
+  const seedHome = join(scratch, 'homes', 'seed');
+  const [installed] = labels;
 
-  if (process.env.ECHO_VERIFY_UPGRADE_ONLY !== '1') {
   await step('daemon run: start, healthy status, capture, clean stop', async () => {
     let log = '';
     const foreground = spawn(cliPath, ['daemon', 'run', ...runtimeOptions(seedHome, port)], {
@@ -895,34 +863,25 @@ async function main() {
     check(!log.includes('operator-codex-one'), 'the daemon logged captured text');
   });
 
-  await step('migrate: copies the database and leaves the source untouched', async () => {
-    const before = sha256(database(seedHome));
-    const report = JSON.parse(
-      (await cli(['migrate', '--from', database(seedHome), '--to', database(homeA)])).stdout,
-    );
-    check(report.events === 2 && report.integrity === 'ok', `unexpected report: ${JSON.stringify(report)}`);
-    check(sha256(database(seedHome)) === before, 'migrate changed its source database');
-  });
-
   const install = (extra = []) => [
     'install',
     ...extra,
     '--label',
-    legacy,
-    ...runtimeOptions(homeA, port),
+    installed,
+    ...runtimeOptions(seedHome, port),
     ...digests,
   ];
 
   await step('install: a plist with no credential that restarts the service, listening on loopback only', async () => {
     await cli(install());
-    const converted = spawnSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', plistPath(legacy)], {
+    const converted = spawnSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', plistPath(installed)], {
       encoding: 'utf8',
     });
     check(converted.status === 0, `the plist is not valid: ${converted.stderr}${converted.stdout}`);
     const plist = JSON.parse(converted.stdout);
     const keys = Object.keys(plist.EnvironmentVariables);
     check(keys.length > 0 && keys.every((key) => key.startsWith('ECHO_CONTEXT_')), `plist environment: ${keys}`);
-    check(!readFileSync(plistPath(legacy), 'utf8').includes(SHELL_SECRET), 'the plist carries a credential from the installing shell');
+    check(!readFileSync(plistPath(installed), 'utf8').includes(SHELL_SECRET), 'the plist carries a credential from the installing shell');
     check(plist.RunAtLoad === true, 'the plist does not start the service at login (RunAtLoad)');
     check(
       plist.KeepAlive === true || plist.KeepAlive?.SuccessfulExit === false,
@@ -932,14 +891,14 @@ async function main() {
       plist.StandardOutPath === '/dev/null' && plist.StandardErrorPath === '/dev/null',
       'the plist sends output to a file nothing rotates',
     );
-    check(await servedBy(port, legacy), 'the installed service is not the one answering');
+    check(await servedBy(port, installed), 'the installed service is not the one answering');
     const sockets = listeners(port);
     check(
       sockets.length === 1 && sockets[0] === `127.0.0.1:${port}`,
       `the installed service listens on ${sockets.join(', ')}, not on loopback alone`,
     );
     await cli(install(), { expectFailure: true });
-    check(await servedBy(port, legacy), 'a refused second install disturbed the running service');
+    check(await servedBy(port, installed), 'a refused second install disturbed the running service');
   });
 
   await step('the installed service captures new turns', async () => {
@@ -950,26 +909,26 @@ async function main() {
   });
 
   await step('install --replace: restarts the same label and is healthy again', async () => {
-    const before = plistValue(legacy, 'ECHO_CONTEXT_INSTANCE_NONCE');
+    const before = plistValue(installed, 'ECHO_CONTEXT_INSTANCE_NONCE');
     await cli(install(['--replace']));
-    check(plistValue(legacy, 'ECHO_CONTEXT_INSTANCE_NONCE') !== before, 'the plist was not replaced');
-    check(await servedBy(port, legacy), 'the replaced service is not the one answering');
+    check(plistValue(installed, 'ECHO_CONTEXT_INSTANCE_NONCE') !== before, 'the plist was not replaced');
+    check(await servedBy(port, installed), 'the replaced service is not the one answering');
   });
 
-  const legacyPlist = () => sha256(plistPath(legacy));
+  const installedPlist = () => sha256(plistPath(installed));
 
   /** A replacement that fails must leave the plist and the service as they were. */
   const replacementFails = async (fault, timeoutMs) => {
-    const plistBefore = legacyPlist();
+    const plistBefore = installedPlist();
     await cli(install(['--replace']), {
-      env: { FAKE_LAUNCHD_FAULT: `${fault}:${legacy}` },
+      env: { FAKE_LAUNCHD_FAULT: `${fault}:${installed}` },
       expectFailure: true,
       timeoutMs,
     });
-    check(legacyPlist() === plistBefore, 'a failed replacement did not put the old plist back');
+    check(installedPlist() === plistBefore, 'a failed replacement did not put the old plist back');
     // The command restarts the old service and does not wait for it.
     await until('the old service to serve again after a failed replacement', () =>
-      servedBy(port, legacy),
+      servedBy(port, installed),
     );
     check(await stored(port, 'operator-claude-two'), 'the restored service lost a turn');
   };
@@ -980,149 +939,11 @@ async function main() {
     );
   }
 
-  const cutover = (name, runtimeHome) => [
-    'cutover',
-    '--legacy-label',
-    legacy,
-    '--legacy-db',
-    database(homeA),
-    '--label',
-    name,
-    ...runtimeOptions(runtimeHome, port),
-    ...digests,
-  ];
-
-  /** A cutover that fails must stop the new service and leave the old one
-   * serving from an unchanged plist and database. */
-  const cutoverFails = async (name, runtimeHome, fault, timeoutMs) => {
-    await cli(['migrate', '--from', database(homeA), '--to', database(runtimeHome)]);
-    const plistBefore = legacyPlist();
-    const databaseBefore = contents(database(homeA));
-    const failed = await cli(cutover(name, runtimeHome), {
-      env: { FAKE_LAUNCHD_FAULT: `${fault}:${name}` },
-      expectFailure: true,
-      timeoutMs,
-    });
-    check(!loaded(name), `the failed new service is still loaded: ${failed.stderr}`);
-    check(await servedBy(port, legacy), `the old service was not restored: ${failed.stderr}`);
-    check(receiptStatus(runtimeHome) === 'cutover_failed', `receipt is ${receiptStatus(runtimeHome)}`);
-    check(legacyPlist() === plistBefore, 'a failed cutover changed the old plist');
-    check(contents(database(homeA)) === databaseBefore, 'a failed cutover changed the old database');
-    check(await stored(port, 'operator-claude-two'), 'the restored service lost a turn');
-    checkNoCredentialWritten();
-  };
-
-  await step('cutover: the new service takes over; the old plist and database are unchanged', async () => {
-    await cli(['migrate', '--from', database(homeA), '--to', database(homeB)]);
-    const plistBefore = legacyPlist();
-    const databaseBefore = contents(database(homeA));
-    await cli(cutover(next, homeB));
-    check(await servedBy(port, next), 'the new service is not the one answering after cutover');
-    check(!loaded(legacy), 'the old service is still loaded after cutover');
-    check(receiptStatus(homeB) === 'active_next', `receipt is ${receiptStatus(homeB)}`);
-    check(legacyPlist() === plistBefore, 'cutover changed the old plist');
-    check(contents(database(homeA)) === databaseBefore, 'cutover wrote to the old database');
-    check(await stored(port, 'operator-claude-two'), 'the new service lost a copied turn');
-    checkNoCredentialWritten();
-  });
-
-  await step('rollback: the old service serves again and the new plist and database are kept', async () => {
-    await cli([
-      'rollback',
-      '--legacy-label',
-      legacy,
-      '--label',
-      next,
-      ...runtimeOptions(homeB, port),
-      ...digests,
-    ]);
-    check(await servedBy(port, legacy), 'the old service is not the one answering after rollback');
-    check(!loaded(next), 'the new service is still loaded after rollback');
-    check(receiptStatus(homeB) === 'rolled_back', `receipt is ${receiptStatus(homeB)}`);
-    check(existsSync(plistPath(next)) && existsSync(database(homeB)), 'rollback removed the new service');
-    check(await stored(port, 'operator-claude-two'), 'the old service lost a turn');
-  });
-
-  await step('cutover onto a stale copy fails and the old service is serving again', async () => {
-    await cli(['migrate', '--from', database(homeA), '--to', database(homeC)]);
-    writeSession('codex', 'operator-codex-three');
-    await until('the old service to store a turn the copy lacks', () =>
-      stored(port, 'operator-codex-three'),
+  if (!REAL_LAUNCHD && NEVER_HEALTHY) {
+    await step('install --replace whose service never answers puts the old plist and service back', () =>
+      replacementFails('never-answers', HEALTH_WAIT_TIMEOUT_MS),
     );
-    const refused = await cli(cutover(stale, homeC), { expectFailure: true });
-    check(/stale or unrelated/.test(refused.stderr), `unexpected refusal: ${refused.stderr}`);
-    check(await servedBy(port, legacy), 'the old service was not restored after a failed cutover');
-    check(receiptStatus(homeC) === 'cutover_failed', `receipt is ${receiptStatus(homeC)}`);
-    check(await stored(port, 'operator-codex-three'), 'the restored service lost a turn');
-  });
-
-  if (!REAL_LAUNCHD) {
-    await step('cutover whose new service cannot be started restores the old one', () =>
-      cutoverFails(unstartable, homeE, 'fail-bootstrap'),
-    );
-
-    await step('cutover that fails once the new service is healthy stops it and restores the old one', () =>
-      cutoverFails(lateFailure, homeF, 'fail-accept'),
-    );
-
-    if (NEVER_HEALTHY) {
-      await step('cutover whose new service never answers stops it and restores the old one', () =>
-        cutoverFails(silent, homeG, 'never-answers', HEALTH_WAIT_TIMEOUT_MS),
-      );
-
-      await step('install --replace whose service never answers puts the old plist and service back', () =>
-        replacementFails('never-answers', HEALTH_WAIT_TIMEOUT_MS),
-      );
-    }
-
-    await step('recover: finishes a cutover that died after stopping the old service', async () => {
-      await cli(['migrate', '--from', database(homeA), '--to', database(homeD)]);
-      const killed = await run(cliPath, cutover(interrupted, homeD), {
-        env: operatorEnvironment({ FAKE_LAUNCHD_FAULT: `kill-on-bootstrap:${interrupted}` }),
-      });
-      check(killed.signal === 'SIGKILL', `the cutover was not interrupted: ${killed.stderr}`);
-      check(receiptStatus(homeD) === 'legacy_stopped', `receipt is ${receiptStatus(homeD)}`);
-      check((await health(port)) === undefined, 'something is serving after the interrupted cutover');
-      const recovered = JSON.parse((await cli(['recover', '--home', homeD, ...digests])).stdout);
-      check(recovered.acceptedAuthority === 'legacy', `recover accepted ${recovered.acceptedAuthority}`);
-      check(receiptStatus(homeD) === 'cutover_failed', `receipt is ${receiptStatus(homeD)}`);
-      check(await servedBy(port, legacy), 'the old service is not serving after recover');
-      await cli(['recover', '--home', homeD, ...digests]);
-      check(await servedBy(port, legacy), 'a second recover disturbed the old service');
-    });
   }
-
-  await step('install --replace on the new label is the way back when the old service of a rollback cannot start', async () => {
-    const reinstall = ['install', '--replace', '--label', next, ...runtimeOptions(homeB, port), ...digests];
-    const target = `gui/${process.getuid()}/${legacy}`;
-    const refused = await cli(reinstall, { expectFailure: true });
-    check(
-      refused.stderr.includes(`launchctl bootout ${target}; launchctl disable ${target}`),
-      `the refusal does not name the two commands: ${refused.stderr}`,
-    );
-    check(await servedBy(port, legacy), 'a refused reinstall disturbed the old service');
-
-    // The old service now exits at start, as 0.1.0-beta.11 does once the
-    // disk's device number has changed. A lock on its home holds it out and
-    // leaves its plist and database as the receipt records them.
-    await launchctl(['bootout', target]);
-    writeFileSync(join(homeA, 'daemon.pid'), `${process.pid}\n`);
-    await launchctl(['bootstrap', `gui/${process.getuid()}`, plistPath(legacy)]);
-    await until('the old service to exit at start', async () =>
-      (await launchctl(['print', target])).stdout.includes('state = not running'),
-    );
-    check((await health(port)) === undefined, 'the old service still starts');
-
-    await launchctl(['bootout', target]);
-    await launchctl(['disable', target]);
-    await cli(reinstall);
-    check(await servedBy(port, next), 'the new service is not the one answering after the reinstall');
-    check(receiptStatus(homeB) === 'active_next', `receipt is ${receiptStatus(homeB)}`);
-    check(!loaded(legacy), 'the old service is loaded after the reinstall');
-    const recovered = JSON.parse((await cli(['recover', '--home', homeB, ...digests])).stdout);
-    check(recovered.acceptedAuthority === 'next', `recover accepted ${recovered.acceptedAuthority}`);
-    check(await stored(port, 'operator-claude-two'), 'the new service lost a turn');
-  });
 
   await step('uninstall: stops the service and removes its plist', async () => {
     // The running service goes first: uninstall refuses a label while
@@ -1138,7 +959,6 @@ async function main() {
     check(readdirSync(launchAgents).length === 0, 'plists remain in the scratch LaunchAgents folder');
   });
 
-  }
   await upgradeSteps({ tarball, digests, port, label });
 
   check(liveLaunchdState() === liveBefore, 'the real LaunchAgents folder or loaded echo jobs changed');
