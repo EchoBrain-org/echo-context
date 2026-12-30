@@ -85,6 +85,11 @@ Known limits:
   same as a stored turn of the file that has no id; and the turn's own time
   is earlier than the turn before it, so that it would be stored within a
   second of that stored turn.
+- A new turn that says exactly the same as a stored event without a turn id,
+  within one second of it, is taken to be that event's turn when that turn
+  has left the file: nothing is stored for it and, if it carries a turn id,
+  the id is not recorded. If that turn is still in the file further down, it
+  is the one stored once more.
 - Two segments of one turn that say exactly the same, with no tool call in
   either, are one stored event after a re-read.
 - If 0.1.0-beta.11 is killed part-way through a re-read and this version
