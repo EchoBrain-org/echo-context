@@ -179,11 +179,15 @@ function writeRecord(record: UpgradeRecord, step: UpgradeStep): void {
 export function readUpgradeRecord(label: string): UpgradeRecord | undefined {
   const path = upgradeRecordPath(label);
   if (!existsSync(path)) return undefined;
+  // The record is the only thing lost: the backup and the copies stay on disk.
+  const wayOut =
+    `to go on without it, set it aside under another name; install --replace then takes ` +
+    `the installed agent as it is`;
   let record: UpgradeRecord;
   try {
     record = JSON.parse(readFileSync(path, 'utf8')) as UpgradeRecord;
   } catch (err) {
-    throw new Error(`the upgrade record is not readable: ${path}: ${errorMessage(err)}`);
+    throw new Error(`the upgrade record is not readable: ${path}: ${errorMessage(err)}; ${wayOut}`);
   }
   if (
     record.schemaVersion !== 1 ||
@@ -193,7 +197,7 @@ export function readUpgradeRecord(label: string): UpgradeRecord | undefined {
     typeof record.backup?.path !== 'string' ||
     !([...FORWARD, ...BACKWARD] as string[]).includes(record.step)
   ) {
-    throw new Error(`the upgrade record is not one this version wrote: ${path}`);
+    throw new Error(`the upgrade record is not one this version wrote: ${path}; ${wayOut}`);
   }
   return record;
 }
@@ -678,15 +682,19 @@ async function replaceDatabase(
 ): Promise<DatabaseState> {
   const dbPath = realDatabasePath(record.databasePath);
   const asCopied = writeMarks(dbPath);
-  const copy = putAside(record);
-  copy.notInReplacement = onlyInCopy(copy, source.path);
-  writeRecord(record, record.step);
-  did.push(
-    `kept the files of the database being replaced, as they were, in ${copy.path}: ` +
-      (copy.notInReplacement === null
-        ? 'the copy could not be read as a database, so what only it holds is not known'
-        : `it holds ${copy.notInReplacement} events that ${source.name} does not`),
-  );
+  if (['', '-wal', '-shm'].some((suffix) => existsSync(`${dbPath}${suffix}`))) {
+    const copy = putAside(record);
+    copy.notInReplacement = onlyInCopy(copy, source.path);
+    writeRecord(record, record.step);
+    did.push(
+      `kept the files of the database being replaced, as they were, in ${copy.path}: ` +
+        (copy.notInReplacement === null
+          ? 'the copy could not be read as a database, so what only it holds is not known'
+          : `it holds ${copy.notInReplacement} events that ${source.name} does not`),
+    );
+  } else {
+    did.push(`found no database file at ${dbPath} to keep`);
+  }
   return restoreDatabase(source.path, dbPath, source.holds, () => {
     if (writeMarks(dbPath) !== asCopied) {
       throw new Error(

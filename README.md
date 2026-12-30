@@ -721,8 +721,10 @@ otherwise:
 | The database's files as they were, one folder for each time the database was written over | `context.before-restore.<time>.<random>/` | by hand, once you are sure nothing in it is wanted: `rm -r "$COPY"` |
 | A copy a killed run did not finish | the same name ending `.partial` | by hand, at any time |
 
-A folder is as large as the database it copies, and a restore that is killed
-and run again makes another. Every result of `upgrade` and `restore` lists,
+A folder is a full copy, not a clone: it is as large as the database it
+copies and takes the time of copying it, and the checks made before anything
+is stopped count on that room. A restore that is killed and run again makes
+another. Every result of `upgrade` and `restore` lists,
 under `putAside`, each folder that is still on disk: its `path`, the database
 it is a copy `of`, when it was taken (`at`), how many events it held that
 what replaced it did not (`notInReplacement`, `null` when the copy could not

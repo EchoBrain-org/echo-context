@@ -1479,8 +1479,8 @@ export const GUARANTEES = [
     violation: [
       text(
         UPGRADE,
-        '  const copy = putAside(record);',
-        '  assertNoLiveWriter(dbPath, dbPath);\n  const copy = putAside(record);',
+        '    const copy = putAside(record);',
+        '    assertNoLiveWriter(dbPath, dbPath);\n    const copy = putAside(record);',
       ),
     ],
     tests: [UPGRADES],
@@ -1493,8 +1493,8 @@ export const GUARANTEES = [
     violation: [
       text(
         UPGRADE,
-        '  copy.notInReplacement = onlyInCopy(copy, record.backup.path);',
-        '  copy.notInReplacement = onlyInCopy(copy, record.backup.path);\n  readDatabaseState(dbPath, { check: false });',
+        '    copy.notInReplacement = onlyInCopy(copy, source.path);',
+        '    copy.notInReplacement = onlyInCopy(copy, source.path);\n    readDatabaseState(dbPath, { check: false });',
       ),
     ],
     tests: [UPGRADES],
@@ -1539,7 +1539,9 @@ export const GUARANTEES = [
     id: 'in-use-refuses',
     rule: 'Every SQLite error that means another connection has the database open refuses: SQLITE_BUSY and SQLITE_LOCKED with their extended codes, and SQLITE_PROTOCOL.',
     where: RESTORE_RULE,
-    violation: [atStart(BACKUP, 'isInUse', `${ALWAYS} return ['SQLITE_BUSY', 'SQLITE_LOCKED'].includes($0.code);`)],
+    violation: [
+      text(BACKUP, '  return /^SQLITE_(BUSY|LOCKED|PROTOCOL)/.test(', '  return /^SQLITE_(BUSY|LOCKED)$/.test('),
+    ],
     tests: [BACKUPS],
     proof: 'SQLITE_BUSY_RECOVERY means another connection has the database open',
   },
@@ -1600,8 +1602,8 @@ export const GUARANTEES = [
     violation: [
       text(
         UPGRADE,
-        '  const copy = putAside(record);',
-        '  const copy = record.putAside?.at(-1) ?? putAside(record);',
+        '    const copy = putAside(record);',
+        '    const copy = record.putAside?.at(-1) ?? putAside(record);',
       ),
     ],
     tests: [UPGRADES],
@@ -1752,8 +1754,8 @@ export const GUARANTEES = [
     violation: [
       text(
         UPGRADE,
-        '  const copy = putAside(record);',
-        '  const copy = record.putAside?.at(-1) ?? putAside(record);',
+        '    const copy = putAside(record);',
+        '    const copy = record.putAside?.at(-1) ?? putAside(record);',
       ),
     ],
     tests: [UPGRADES],
@@ -1796,7 +1798,7 @@ export const GUARANTEES = [
     rule: 'A backup is restored into a file whose header SQLite reads and will not write, in place.',
     where: RESTORE_RULE,
     violation: [
-      atStart(BACKUP, 'isDamage', `${ALWAYS} return /^SQLITE_(CORRUPT|NOTADB|IOERR_SHORT_READ)/.test($0.code ?? '');`),
+      text(BACKUP, '  return /^SQLITE_(CORRUPT|NOTADB|IOERR_SHORT_READ|READONLY)/.test(', '  return /^SQLITE_(CORRUPT|NOTADB|IOERR_SHORT_READ)/.test('),
     ],
     tests: [BACKUPS],
     proof: 'whose header names a write version SQLite refuses to write',

@@ -684,6 +684,36 @@ describe('upgrade and restore against a scratch home', () => {
     await expectOneHealthyAgent(OLD);
   });
 
+  it('says that there was no database file when there was none, and puts the backup in its place', async () => {
+    const before = await oldVersionInstalled();
+    await scratch.upgrade();
+    fakeLaunchd.onChange = (call) => {
+      if (!call.startsWith('launchctl disable')) return;
+      fakeLaunchd.onChange = null;
+      for (const suffix of DATABASE_FILES) rmSync(`${db()}${suffix}`, { force: true });
+    };
+
+    const restored = await scratch.restore();
+
+    expect(restored.did.join('\n')).toMatch(/found no database file at .*context\.db to keep/);
+    expect(restored.did.join('\n')).not.toMatch(/kept the files of the database being replaced/);
+    expect(restored.putAside ?? []).toEqual([]);
+    expect(state()).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events });
+  });
+
+  it('says how to go on without an upgrade record that cannot be read', async () => {
+    await oldVersionInstalled();
+    await scratch.upgrade();
+    writeFileSync(upgradeRecordPath(OLD), '{ cut off');
+    const wayOut = /set it aside under another name.*install --replace/;
+
+    expect(() => assertNoUnfinishedUpgrade('test.echo.context.other', scratch.newConfig)).toThrow(wayOut);
+    await expect(scratch.restore()).rejects.toThrow(wayOut);
+
+    writeFileSync(upgradeRecordPath(OLD), '{"schemaVersion": 2}');
+    await expect(scratch.upgrade()).rejects.toThrow(wayOut);
+  });
+
   it.each([
     ['right after it was copied', 'copied'],
     ['when the write is about to begin', 'about'],

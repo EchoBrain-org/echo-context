@@ -123,8 +123,9 @@ export async function backupDatabase(dbPath: string, backupPath: string): Promis
 }
 
 /** Copy a database's files exactly as they are (the file, its log and the
- * log's index, whichever exist) into the new folder `folder`. Nothing is read
- * through SQLite, so a damaged database is copied like any other. The folder
+ * log's index, whichever exist) into the new folder `folder`: a full copy,
+ * which takes the time and the room of one. Nothing is read through SQLite,
+ * so a damaged database is copied like any other. The folder
  * takes its name only once it is complete and synced, and one that exists is
  * never written into. */
 export function copyDatabaseFiles(path: string, folder: string): void {
@@ -135,11 +136,7 @@ export function copyDatabaseFiles(path: string, folder: string): void {
     for (const suffix of ['', '-wal', '-shm']) {
       if (!existsSync(`${dbPath}${suffix}`)) continue;
       const copy = join(partial, `${basename(dbPath)}${suffix}`);
-      copyFileSync(
-        `${dbPath}${suffix}`,
-        copy,
-        constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE,
-      );
+      copyFileSync(`${dbPath}${suffix}`, copy, constants.COPYFILE_EXCL);
       chmodSync(copy, 0o600);
       sync(copy);
     }
