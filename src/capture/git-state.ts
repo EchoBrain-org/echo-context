@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 
 import type { GitState } from './extractors/_turn_meta.js';
 import { GIT_PROBE_TIMEOUT_MS, gitToplevel } from '../project-identity.js';
+import { scrubOriginUrlCredentials } from '../git-remote.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -42,20 +43,6 @@ async function gitOne(cwd: string, args: string[]): Promise<string | null> {
   } catch {
     return null;
   }
-}
-
-export function scrubOriginUrlCredentials(raw: string | null | undefined): string | undefined {
-  const trimmed = raw?.trim();
-  if (trimmed === undefined || trimmed.length === 0) return undefined;
-  const schemeIdx = trimmed.indexOf('://');
-  if (schemeIdx === -1) return trimmed;
-  const prefix = trimmed.slice(0, schemeIdx + 3);
-  const rest = trimmed.slice(schemeIdx + 3);
-  const atIdx = rest.indexOf('@');
-  if (atIdx === -1) return trimmed;
-  const firstPathIdx = rest.search(/[/?#]/);
-  if (firstPathIdx !== -1 && atIdx > firstPathIdx) return trimmed;
-  return `${prefix}${rest.slice(atIdx + 1)}`;
 }
 
 export async function probeGitState(

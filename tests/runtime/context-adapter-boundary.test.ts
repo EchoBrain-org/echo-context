@@ -44,6 +44,11 @@ describe('context adapter runtime boundary', () => {
     expect(runtime).toContain('captureRunner.start(startupStorage, health)');
   });
 
+  it('compares a stored turn without loading a capture module', () => {
+    const imports = staticImports(readFileSync(join(ROOT, 'src', 'said.ts'), 'utf8'));
+    expect(imports.filter((specifier) => specifier.includes('capture/'))).toEqual([]);
+  });
+
   it('keeps normalization core inward-facing and registration-injected', () => {
     const normalizeRoot = join(ROOT, 'src', 'normalize');
     for (const path of typescriptFiles(normalizeRoot)) {

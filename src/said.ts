@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { scrubOriginUrlCredentials } from "./capture/git-state.js";
+import { scrubOriginUrlCredentials } from "./git-remote.js";
 import { SOURCE_APP_FIELD } from "./source-app.js";
 
 /** Metadata that is not compared when a re-read asks whether a turn is

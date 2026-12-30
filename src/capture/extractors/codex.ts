@@ -3,7 +3,8 @@ import { basename } from "node:path";
 import { isNonEmptyString } from "../../guards.js";
 import { createLogger } from "../../logging/index.js";
 import type { Storage } from "../../storage/interface.js";
-import { probeGitState, scrubOriginUrlCredentials } from "../git-state.js";
+import { scrubOriginUrlCredentials } from "../../git-remote.js";
+import { probeGitState } from "../git-state.js";
 import {
   classifyCodexObservation,
   classifyContextInitiator,

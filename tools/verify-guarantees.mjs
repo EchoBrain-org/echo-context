@@ -333,7 +333,7 @@ export const GUARANTEES = [
     rule: 'A token embedded in a Codex session\'s git remote is not stored.',
     where: OWNER_SENSITIVE,
     violation: [
-      atStart('src/capture/git-state.ts', 'scrubOriginUrlCredentials', `${ALWAYS} return $0?.trim() || undefined;`),
+      atStart('src/git-remote.ts', 'scrubOriginUrlCredentials', `${ALWAYS} return $0?.trim() || undefined;`),
     ],
     tests: [`${G}sensitive-data.test.ts`],
     proof: 'stores and returns the git remote of a Codex session without the token',
