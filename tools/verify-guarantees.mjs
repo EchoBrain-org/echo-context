@@ -1246,12 +1246,15 @@ export const GUARANTEES = [
     id: 'one-agent-install',
     rule: 'An install of the new agent is refused while the old one it would share a port with can still start.',
     where: OWNER_UPGRADE,
+    // The receipt's legacy agent and the scan of every agent on the port each
+    // refuse it, so the violation removes both.
     violation: [
       text(
         LAUNCHD,
         '      !launchdAgentIsDisabled(supersedes.legacyLabel)\n',
         '      !launchdAgentIsDisabled(supersedes.legacyLabel) &&\n      Date.now() < 0\n',
       ),
+      atStart(LAUNCHD, 'assertNoOtherAgentOnPort', `${ALWAYS} return;`),
     ],
     tests: [CUTOVER_STEPS],
     proof: 'after a rollback whose old service no longer starts, the operator returns to the new one',
