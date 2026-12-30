@@ -2,7 +2,6 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { resolveEchoStatePaths } from '../../src/echo-home/state-paths.js';
 import { resolveContextRuntimeConfig } from '../../src/runtime/config.js';
 
 const SRC = fileURLToPath(new URL('../../src', import.meta.url));
@@ -19,7 +18,6 @@ function sourceFiles(dir: string): string[] {
  * is driven below with an environment that records every name it is asked for. */
 const RESOLVERS: Record<string, RegExp> = {
   'src/runtime/config.ts': /^env: NodeJS\.ProcessEnv = process\.env,$/,
-  'src/echo-home/state-paths.ts': /^env: NodeJS\.ProcessEnv = process\.env,$/,
   // The CLI overlays its flags on a copy and hands it to the resolver.
   'src/cli.ts': /^const env: NodeJS\.ProcessEnv = \{ \.\.\.process\.env \};$/,
 };
@@ -60,13 +58,10 @@ describe('daemon configuration', () => {
     expect(resolveContextRuntimeConfig(foreign)).toEqual(resolveContextRuntimeConfig({}));
   });
 
-  it.each([
-    ['the runtime configuration', (env: NodeJS.ProcessEnv) => resolveContextRuntimeConfig(env)],
-    ['the state paths', (env: NodeJS.ProcessEnv) => resolveEchoStatePaths(undefined, env)],
-  ])('%s consults no variable outside the ECHO_CONTEXT_ prefix', (_name, resolve) => {
+  it('consults no variable outside the ECHO_CONTEXT_ prefix', () => {
     const { env, consulted } = recordingEnvironment();
 
-    resolve(env);
+    resolveContextRuntimeConfig(env);
 
     expect(consulted.size).toBeGreaterThan(0);
     expect([...consulted].filter((name) => !name.startsWith('ECHO_CONTEXT_'))).toEqual([]);

@@ -45,7 +45,7 @@ describe('AC6 — source independence', () => {
   });
 
   it('the default context home is echo-context-scoped, distinct from ~/.echo and siblings', () => {
-    const sp = execFileSync(GIT, ['-C', ROOT, 'cat-file', 'blob', 'HEAD:src/echo-home/state-paths.ts'], { encoding: 'utf8' });
+    const sp = execFileSync(GIT, ['-C', ROOT, 'cat-file', 'blob', 'HEAD:src/runtime/config.ts'], { encoding: 'utf8' });
     expect(sp).toContain("ECHO_CONTEXT_HOME");
     expect(sp).toContain(".echo-context");
     expect(sp).not.toMatch(/'\.echo'/);
