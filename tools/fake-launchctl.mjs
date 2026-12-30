@@ -16,6 +16,7 @@
 //   kill-on-bootstrap  the calling process dies before the job is started
 //   fail-<verb>        that launchctl verb fails for the label, once
 //   never-answers      the job's first start is a program that never opens its port
+//   starts-late        every start of the job waits twelve seconds before it runs its program
 //   kill-at-<step>     the calling process dies when an upgrade of the label
 //                      has done the work of that step and is about to record it
 
@@ -113,7 +114,9 @@ function start(job) {
   const program = fault('never-answers', plist.label)
     ? // The state folder is named so that a clean-up can tell whose process this is.
       [process.execPath, '-e', 'setInterval(() => undefined, 1 << 30)', stateDir]
-    : plist.program;
+    : process.env.FAKE_LAUNCHD_FAULT === `starts-late:${plist.label}`
+      ? ['/bin/sh', '-c', 'sleep 12; exec "$@"', 'sh', ...plist.program]
+      : plist.program;
   const started = realSpawnSync(
     '/bin/sh',
     ['-c', '"$@" </dev/null >/dev/null 2>&1 & echo $!', 'sh', ...program],
