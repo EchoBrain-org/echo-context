@@ -664,7 +664,7 @@ async function upgradeSteps({ tarball, digests, port, label }) {
         expectFailure: true,
       });
       const result = printed(failed);
-      check(result.outcome === 'restored' && /did not become exact-artifact healthy/.test(result.error), `unexpected result: ${failed.stdout}`);
+      check(result.outcome === 'restored' && /did not start as the expected artifact/.test(result.error), `unexpected result: ${failed.stdout}`);
       await expectServing(one, homeOne, previous.version);
       check(ledger(database(homeOne)).digest === before.digest, 'the failed upgrade lost or changed a row');
     });

@@ -41,8 +41,9 @@ import {
   renderLaunchdPlist,
   stopLaunchdAgentsAndWait,
   verifyExpectedArtifact,
-  waitForExactHealth,
-  waitForHealth,
+  describeServing,
+  waitForExactStart,
+  waitForStarted,
   withLaunchIdentity,
 } from './launchd.js';
 import { digestRegularFile } from './promotion-receipt.js';
@@ -450,12 +451,12 @@ async function goForward(
   }
 
   await ensureLaunchdAgentStarted(record.label, plistPath, config, stopTimeoutMs(healthTimeoutMs));
-  await waitForExactHealth(
+  const status = await waitForExactStart(
     record.label,
     withLaunchIdentity(config, readLaunchIdentity(plistPath)),
     healthTimeoutMs,
   );
-  did.push(`started ${record.label} and found it healthy as ${ECHO_CONTEXT_VERSION}`);
+  did.push(`started ${record.label} as ${ECHO_CONTEXT_VERSION} and found it ${describeServing(status)}`);
   writeRecord(record, 'done');
 }
 
@@ -529,15 +530,16 @@ async function goBack(
 
   await ensureLaunchdAgentStarted(record.previous.label, previousPlistPath, config, stopTimeoutMs(healthTimeoutMs));
   const nonce = previousNonce(record.previous.plist);
-  await waitForHealth(
+  const status = await waitForStarted(
     record.previous.label,
     config,
     nonce === undefined ? {} : { instance_nonce: nonce },
     healthTimeoutMs,
   );
   did.push(
-    `started ${record.previous.label} and found it healthy` +
-      (record.previous.version === null ? '' : ` as ${record.previous.version}`),
+    `started ${record.previous.label}` +
+      (record.previous.version === null ? '' : ` as ${record.previous.version}`) +
+      ` and found it ${describeServing(status)}`,
   );
   writeRecord(record, 'restored');
 }

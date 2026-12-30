@@ -226,7 +226,7 @@ describe('upgrade and restore against a scratch home', () => {
     } finally {
       vi.unstubAllEnvs();
     }
-    expect(readUpgradeRecord(OLD)?.error).toMatch(/did not become exact-artifact healthy/);
+    expect(readUpgradeRecord(OLD)?.error).toMatch(/did not start as the expected artifact/);
     for (const value of Object.values(SHELL_SECRETS)) {
       expect(scratch.writtenText()).not.toContain(value);
     }
@@ -272,11 +272,48 @@ describe('upgrade and restore against a scratch home', () => {
     const result = await scratch.upgrade();
 
     expect(result).toMatchObject({ outcome: 'restored' });
-    expect(result.error).toMatch(/did not become exact-artifact healthy/);
+    expect(result.error).toMatch(/did not start as the expected artifact/);
     expect(result.did.join('\n')).toMatch(/restored the database.*put back/s);
     expect(state()).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events });
     expect(scratch.plistOf(OLD)).toBe(before.plist);
     await expectOneHealthyAgent(OLD);
+  });
+
+  it('accepts a new version that serves and is still catching up when the deadline passes', async () => {
+    await oldVersionInstalled();
+    fakeLaunchd.behaviour.set(OLD, { restartHealthyAfterMs: 600_000, untilHealthy: 'catching_up' });
+
+    const upgraded = await scratch.upgrade();
+
+    expect(upgraded).toMatchObject({ outcome: 'upgraded', label: OLD });
+    expect(upgraded.did.at(-1)).toMatch(/still catching up/);
+    expect(readUpgradeRecord(OLD)?.step).toBe('done');
+    expect(fakeLaunchd.running()).toEqual([OLD]);
+    expect(fakeLaunchd.isHealthy(OLD)).toBe(false);
+  });
+
+  it('accepts the previous version catching up on a return', async () => {
+    const before = await oldVersionInstalled();
+    await scratch.upgrade();
+    fakeLaunchd.behaviour.set(OLD, { restartHealthyAfterMs: 600_000, untilHealthy: 'catching_up' });
+
+    const restored = await scratch.restore();
+
+    expect(restored).toMatchObject({ outcome: 'restored', label: OLD });
+    expect(restored.did.at(-1)).toMatch(/still catching up/);
+    expect(readUpgradeRecord(OLD)?.step).toBe('restored');
+    expect(scratch.plistOf(OLD)).toBe(before.plist);
+  });
+
+  it('undoes an upgrade whose new version reports itself unhealthy', async () => {
+    const before = await oldVersionInstalled();
+    fakeLaunchd.behaviour.set(OLD, { neverHealthyOnStart: 2, untilHealthy: 'unhealthy' });
+
+    const result = await scratch.upgrade();
+
+    expect(result).toMatchObject({ outcome: 'restored' });
+    expect(result.error).toMatch(/did not start as the expected artifact.*status=unhealthy/);
+    expect(scratch.plistOf(OLD)).toBe(before.plist);
   });
 
   it('undoes a healthy upgrade: the old version on the database as it was backed up', async () => {

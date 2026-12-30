@@ -520,8 +520,9 @@ another port); the default is `com.echo.context`.
 the tarball, the Node executable and every file of the installed prefix),
 creates the database if there is none, writes the plist, starts the service and
 accepts it only when version, per-install nonce, artifact digest, receipt
-digest and database id all match for three consecutive probes and the launchd
-process owns the listening socket. After that, every start re-hashes the
+digest and database id all match for three consecutive probes, the launchd
+process owns the listening socket and the service reports `healthy` or
+`catching_up`. After that, every start re-hashes the
 package's own files against the digest in the plist and checks the database
 id; the receipt, the tarball, Node and the rest of the installed tree are
 verified by `install` and `upgrade`, not at each start, so a release's tarball
@@ -530,8 +531,13 @@ backed up to `<home>/backup/context.before-install.db`, checked, and then
 migrated. Runtime options (`--home`, `--db`, `--port`) and capture options
 (`--no-capture-codex`, `--no-capture-claude`, the two session-folder options)
 are written into the plist; `install --replace` changes them later.
-`--health-timeout SECONDS` sets how long the service gets to become healthy
-(default 300; a first catch-up over a long history can need more).
+`--health-timeout SECONDS` sets how long the service gets to start (default
+300). The deadline answers "did the right program start and open the
+database", not "has capture caught up": a service that is `catching_up` is
+accepted, the command says so, and `status` reports `healthy` when the
+catch-up, which can take many minutes over a long history, is done. A service
+that is unreachable, another artifact, or `unhealthy` at the deadline is a
+failure.
 
 `install` refuses, before it changes anything, while another agent of this
 package names the same port in `~/Library/LaunchAgents` and is enabled or
@@ -589,13 +595,15 @@ is nothing to retype. In order, and recording each step:
    database written.
 5. Migrate the database.
 6. Write the new plist.
-7. Start the service and wait for exact health, until `--health-timeout`.
+7. Start the service and wait, until `--health-timeout`, for it to answer as
+   exactly this artifact on this database and report `healthy` or
+   `catching_up`.
 
 If anything after step 2 fails, or the deadline passes, the command puts the
 previous version back: it stops the new service, restores the backup into the
 database file, writes the previous plist, starts it and waits for it with the
-same deadline. It prints what it did, step by step, and exits 1. It exits 0
-only when the new version is healthy.
+same deadline and the same test. It prints what it did, step by step, and
+exits 1. It exits 0 only when the new version has started.
 
 If the command is killed, run it again. It reads the record and continues from
 the last finished step; the backup is never retaken once the database may have

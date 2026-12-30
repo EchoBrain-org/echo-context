@@ -59,6 +59,8 @@ export interface LaunchdInstallResult {
   label: string;
   plistPath: string;
   started: boolean;
+  /** What the started service reported when it was accepted. */
+  status?: ServingStatus;
   instanceNonce: string;
   artifactDigest: string;
   promotionReceiptDigest: string;
@@ -414,15 +416,20 @@ async function waitForStoppedEndpoint(
   );
 }
 
+/** What a daemon reports once it has opened its database and serves:
+ * `catching_up` while capture still reads history, which can take far
+ * longer than any deadline for a start. */
+export type ServingStatus = 'healthy' | 'catching_up';
+
 /** Wait until the service launchd started for `label` owns the port and
- * reports healthy with every value in `expected` among its runtime details,
- * three times running. */
-export async function waitForHealth(
+ * reports that it serves, with every value in `expected` among its runtime
+ * details, three times running. */
+export async function waitForStarted(
   label: string,
   config: ContextRuntimeConfig,
   expected: Readonly<Record<string, string>>,
   timeoutMs: number,
-): Promise<void> {
+): Promise<ServingStatus> {
   const host = config.host === '::1' ? '[::1]' : config.host;
   const url = `http://${host}:${config.port}/healthz`;
   const deadline = Date.now() + timeoutMs;
@@ -442,9 +449,9 @@ export async function waitForHealth(
         process.running &&
         process.pid !== null &&
         pidOwnsListeningSocket(process.pid, config.port);
-      const accepted = response.ok && body.status === 'healthy' && exact && launchdAccepted;
-      consecutive = advanceAuthorityAcceptanceWindow(consecutive, accepted);
-      if (consecutive >= REQUIRED_AUTHORITY_SAMPLES) return;
+      const serving = body.status === 'healthy' || body.status === 'catching_up';
+      consecutive = advanceAuthorityAcceptanceWindow(consecutive, serving && exact && launchdAccepted);
+      if (consecutive >= REQUIRED_AUTHORITY_SAMPLES) return body.status as ServingStatus;
       last =
         `HTTP ${response.status}, status=${String(body.status)}, ` +
         `version=${String(details?.['version'])}, exact_identity=${String(exact)}, ` +
@@ -455,15 +462,22 @@ export async function waitForHealth(
     }
     await delay(250);
   }
-  throw new Error(`echo-context did not become exact-artifact healthy at ${url}: ${last}`);
+  throw new Error(`echo-context did not start as the expected artifact at ${url}: ${last}`);
 }
 
-/** Health under this build's version and the identity a plist was written with. */
-export function waitForExactHealth(
+/** How a command reports the status a started service was accepted with. */
+export function describeServing(status: ServingStatus): string {
+  return status === 'healthy'
+    ? 'healthy'
+    : 'serving and still catching up on session history, which status reports until it is healthy';
+}
+
+/** A start under this build's version and the identity a plist was written with. */
+export function waitForExactStart(
   label: string,
   config: ContextRuntimeConfig,
   timeoutMs: number,
-): Promise<void> {
+): Promise<ServingStatus> {
   const expected = config.identity;
   if (
     expected.instanceNonce === null ||
@@ -471,9 +485,9 @@ export function waitForExactHealth(
     expected.promotionReceiptDigest === null ||
     expected.databaseId === null
   ) {
-    throw new Error('exact-health acceptance requires launch identity fields');
+    throw new Error('exact-start acceptance requires launch identity fields');
   }
-  return waitForHealth(
+  return waitForStarted(
     label,
     config,
     {
@@ -607,9 +621,10 @@ async function installLaunchdAgentUnlocked(
     atomicWrite({ filePath: plistPath, content: nextPlist, secretSensitive: true });
     if (start) {
       bootstrapAndKickstartLaunchdAgent(label, plistPath);
-      await waitForExactHealth(label, launchConfig, options.healthTimeoutMs ?? 300_000);
+      const status = await waitForExactStart(label, launchConfig, options.healthTimeoutMs ?? 300_000);
+      return { label, plistPath, started: true, status, ...identity };
     }
-    return { label, plistPath, started: start, ...identity };
+    return { label, plistPath, started: false, ...identity };
   } catch (err) {
     const recoveryErrors: string[] = [];
     let candidateStopped = false;

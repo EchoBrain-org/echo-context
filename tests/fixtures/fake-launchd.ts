@@ -30,6 +30,8 @@ export interface DaemonBehaviour {
   neverHealthy?: boolean;
   /** The one start, counted from 1, that never becomes healthy. */
   neverHealthyOnStart?: number;
+  /** What /healthz reports until the daemon is healthy; `starting` if unset. */
+  untilHealthy?: 'catching_up' | 'unhealthy';
   /** Identity fields /healthz reports in place of the plist's: a healthy
    * daemon that is not the one that was installed. */
   reports?: Record<string, string>;
@@ -158,7 +160,7 @@ class FakeLaunchd {
       response.setHeader('content-type', 'application/json');
       response.end(
         JSON.stringify({
-          status: healthy ? 'healthy' : 'starting',
+          status: healthy ? 'healthy' : (this.behaviour.get(label)?.untilHealthy ?? 'starting'),
           components: {
             runtime: {
               details: {

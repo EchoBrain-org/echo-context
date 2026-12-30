@@ -58,7 +58,8 @@ function applyToggle(
   if (disabled) env[envKey] = 'false';
 }
 
-/** `--health-timeout SECONDS`: how long a started service gets to report healthy. */
+/** `--health-timeout SECONDS`: how long a started service gets to answer as
+ * the expected artifact and report that it serves. */
 function healthTimeoutMs(args: readonly string[]): number | undefined {
   const raw = option(args, '--health-timeout');
   if (raw === undefined) return undefined;

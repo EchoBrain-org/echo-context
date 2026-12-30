@@ -60,7 +60,7 @@ describe('install against a scratch home', () => {
     const plistBefore = scratch.plistOf(OLD);
     fakeLaunchd.behaviour.set(OLD, { neverHealthyOnStart: 2 });
 
-    await expect(scratch.reinstallOld()).rejects.toThrow(/did not become exact-artifact healthy/);
+    await expect(scratch.reinstallOld()).rejects.toThrow(/did not start as the expected artifact/);
 
     expect(scratch.plistOf(OLD)).toBe(plistBefore);
     expect(fakeLaunchd.loaded()).toEqual([OLD]);
