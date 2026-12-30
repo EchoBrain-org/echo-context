@@ -213,6 +213,61 @@ describe('SqliteStorage hard read budgets', () => {
     db.close();
   });
 
+  it('seeks to the cursor, so a page deep in a time range steps no row before it', () => {
+    const db = new Database(dbPath, { readonly: true });
+    const cursor = { timestamp: timestampAt(5_000), id: 'noise-05000' };
+    const range = { since: timestampAt(1), until: timestampAt(8_000) };
+    // SQLite seeks on one bound a side. Given the range's bound and the
+    // cursor on the same side it took the range's, and stepped over every row
+    // between the two, on every page, uncounted.
+    const shapes: QueryFilter[] = [
+      { cursor, ...range },
+      { cursor, ...range, order: 'asc' },
+      { cursor, until: range.until },
+      { cursor, since: range.since, order: 'asc' },
+      { cursor, ...range, source_app: 'codex' },
+      { cursor, ...range, source: 'git:repo', order: 'asc' },
+      { cursor, ...range, source: 'fs:/wanted/session.jsonl' },
+    ];
+    for (const filter of shapes) {
+      const scan = buildEventScan(filter);
+      const plan = (
+        db.prepare(`EXPLAIN QUERY PLAN ${scan.sql}`).all(scan.params) as Array<{ detail: string }>
+      )
+        .map((row) => row.detail)
+        .join('\n');
+      expect(plan, JSON.stringify(filter)).toMatch(
+        filter.order === 'asc' ? /\(timestamp,id\)>\(\?,\?\)/ : /\(timestamp,id\)<\(\?,\?\)/,
+      );
+    }
+    db.close();
+  });
+
+  it.each(['desc', 'asc'] as const)(
+    'pages a time range (%s) to exactly its rows, wherever the cursor it is given lies',
+    async (order) => {
+      const storage = new SqliteStorage(':memory:');
+      const ids: string[] = [];
+      for (let second = 0; second < 10; second += 1) {
+        ids.push(await storage.append({ source: 'git:range', timestamp: timestampAt(second), content: `${second}` }));
+      }
+      const filter: QueryFilter = { order, since: timestampAt(2), until: timestampAt(8), limit: 2 };
+      const inRange = order === 'asc' ? ids.slice(2, 8) : ids.slice(2, 8).reverse();
+      expect((await allEvents(storage, filter)).map((event) => event.id)).toEqual(inRange);
+
+      const at = (second: number): QueryFilter['cursor'] => ({ timestamp: timestampAt(second), id: ids[second]! });
+      const from = async (second: number): Promise<string[]> =>
+        (await allEvents(storage, { ...filter, cursor: at(second) })).map((event) => event.id);
+      // Before the range in the query's order: the whole range.
+      expect(await from(order === 'asc' ? 0 : 9)).toEqual(inRange);
+      // On the range's own edge, inside it, and past its far end.
+      expect(await from(order === 'asc' ? 2 : 8)).toEqual(order === 'asc' ? inRange.slice(1) : inRange);
+      expect(await from(5)).toEqual(order === 'asc' ? ids.slice(6, 8) : ids.slice(2, 5).reverse());
+      expect(await from(order === 'asc' ? 9 : 0)).toEqual([]);
+      storage.close();
+    },
+  );
+
   it('stops scanning when a page is full', async () => {
     const { storage, inspected } = observed(dbPath);
     // The newest row is the only one of its kind: finding the next would

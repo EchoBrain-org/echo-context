@@ -557,6 +557,17 @@ export const GUARANTEES = [
     proof: 'pages every matching row exactly once',
   },
   {
+    id: 'page-seeks-cursor',
+    rule: 'A page deep in a time range seeks to its cursor; it does not step over the rows before it.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text(SQLITE, 'if (since !== undefined && (descending || !cursorIsTighter)) {', 'if (since !== undefined) {'),
+      text(SQLITE, 'if (until !== undefined && (!descending || !cursorIsTighter)) {', 'if (until !== undefined) {'),
+    ],
+    tests: [BUDGETS],
+    proof: 'seeks to the cursor',
+  },
+  {
     id: 'page-index-order',
     rule: 'A query steps rows in index order; it never sorts the rows it might return.',
     where: AGENTS_MEMORY,

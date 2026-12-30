@@ -328,20 +328,34 @@ export function buildEventScan(filter: QueryFilter = {}): EventScan {
       params["source_key"] = normalizedSource;
     }
   }
-  if (filter.since !== undefined) {
+  const since =
+    filter.since === undefined ? undefined : canonicalizeTimestamp(filter.since);
+  const until =
+    filter.until === undefined ? undefined : canonicalizeTimestamp(filter.until);
+  // SQLite seeks on one bound a side of the index. A query starts from `until`
+  // going down and from `since` going up; given that bound and a cursor
+  // further in, it would seek to the bound and step over every row between
+  // the two, uncounted. So only the tighter of the two is sent.
+  const cursor = filter.cursor;
+  const cursorIsTighter =
+    cursor !== undefined &&
+    (descending
+      ? until === undefined || cursor.timestamp < until
+      : since === undefined || cursor.timestamp >= since);
+  if (since !== undefined && (descending || !cursorIsTighter)) {
     clauses.push("timestamp >= @since");
-    params["since"] = canonicalizeTimestamp(filter.since);
+    params["since"] = since;
   }
-  if (filter.until !== undefined) {
+  if (until !== undefined && (!descending || !cursorIsTighter)) {
     clauses.push("timestamp < @until");
-    params["until"] = canonicalizeTimestamp(filter.until);
+    params["until"] = until;
   }
-  if (filter.cursor !== undefined) {
+  if (cursor !== undefined && cursorIsTighter) {
     clauses.push(
       `(timestamp, id) ${descending ? "<" : ">"} (@cursor_timestamp, @cursor_id)`,
     );
-    params["cursor_timestamp"] = filter.cursor.timestamp;
-    params["cursor_id"] = filter.cursor.id;
+    params["cursor_timestamp"] = cursor.timestamp;
+    params["cursor_id"] = cursor.id;
   }
   if (filter.metadata_match !== undefined) {
     // Keys are checked against the whitelist before being written into the SQL
