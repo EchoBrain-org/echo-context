@@ -789,8 +789,8 @@ export const GUARANTEES = [
     violation: [
       text(
         'src/mcp/tools/get-atoms.ts',
-        'atoms[0] = projectAtom(ev, fieldsSet, PAGE_BYTES - pageBytes(i + 1) + clippedBytes);',
-        'atoms[0] = projectAtom(ev, fieldsSet, Number.MAX_SAFE_INTEGER + clippedBytes * 0);',
+        'atom = projectAtom(event, fieldsSet, room - (jsonByteLength(bare) + 1) + clippedBytes);',
+        'atom = projectAtom(event, fieldsSet, Number.MAX_SAFE_INTEGER + clippedBytes * 0);',
       ),
     ],
     tests: ['tests/mcp/get-atoms.test.ts'],
@@ -821,6 +821,49 @@ export const GUARANTEES = [
     violation: [text('src/mcp/wire-shape/match.ts', "    m.truncations.push('content');\n", '')],
     tests: [MATCH],
     proof: 'gives content the room metadata leaves',
+  },
+
+  {
+    id: 'atoms-memory-one-row',
+    rule: 'get_atoms holds one stored row and one result at a time, however many IDs it is given: it reads each body alone, and none past the page.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text(
+        'src/mcp/tools/get-atoms.ts',
+        '  const readBody = async (id: string): Promise<CaptureEvent | undefined> =>\n    (await storage.getByIds([id])).events[0];',
+        '  const bodies = new Map<string, CaptureEvent>();\n  for (let unread: readonly string[] = atom_ids; unread.length > 0; ) {\n    const read = await storage.getByIds(unread);\n    for (const body of read.events) bodies.set(body.id, body);\n    unread = read.remaining;\n  }\n  const readBody = async (id: string): Promise<CaptureEvent | undefined> => bodies.get(id);',
+      ),
+    ],
+    tests: ['tests/mcp/get-atoms.test.ts'],
+    proof: 'reads one row at a time and no row past the page',
+  },
+  {
+    id: 'reach-whole-atom',
+    rule: 'Nothing stored is out of reach of the tools: a turn larger than one result, tool calls and thinking included, is read whole through get_atoms.',
+    where: OWNER_EVIDENCE,
+    violation: [
+      text(
+        'src/mcp/tools/get-atoms.ts',
+        '      next_offset: whole < text.length ? whole : null,',
+        '      next_offset: null,',
+      ),
+    ],
+    tests: ['tests/mcp/get-atoms.test.ts'],
+    proof: 'reads an atom larger than one result whole, piece by piece',
+  },
+  {
+    id: 'reach-search-leaves-to-atoms',
+    rule: 'What a search match leaves out of its metadata is returned by get_atoms.',
+    where: OWNER_EVIDENCE,
+    violation: [
+      text(
+        'src/mcp/tools/get-atoms.ts',
+        "  const wantMetadata = fields === undefined || fields.has('metadata');",
+        "  const wantMetadata = fields === undefined;",
+      ),
+    ],
+    tests: ['tests/mcp/tools/search-memories.test.ts'],
+    proof: 'names what get_atoms holds',
   },
 
   // Capture: what a turn's event holds.

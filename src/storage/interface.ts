@@ -124,8 +124,10 @@ export interface Storage {
   query(filter?: QueryFilter): Promise<EventPage>;
   count(): Promise<number>;
   /** Events in the order of `ids`, repeats included; an id that is not
-   * stored is left out. Stops at the byte budget and says what remains. */
-  getByIds(ids: readonly EventId[]): Promise<EventsById>;
+   * stored is left out. Stops at the byte budget and says what remains.
+   * With `headers_only` each event is its id, source and timestamp, with
+   * empty content and no metadata: no row is read, and nothing remains. */
+  getByIds(ids: readonly EventId[], options?: { headers_only?: boolean }): Promise<EventsById>;
 
   getCaptureCheckpoint(key: CaptureCheckpointKey): Promise<CaptureCheckpoint | null>;
 

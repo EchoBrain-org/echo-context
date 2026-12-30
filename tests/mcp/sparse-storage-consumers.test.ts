@@ -767,7 +767,7 @@ describe('bounded sparse-scan MCP consumers', () => {
     expect(new Set(returnedIds)).toEqual(new Set(expectedIds));
   });
 
-  it('reads a get_atoms request that exceeds one storage read, in request order', async () => {
+  it('reads a get_atoms request larger than one storage read a row at a time, in request order', async () => {
     const storage = new TestStorage();
     const ids = await appendLargeInheritedTurns(storage, 9);
     const getByIds = vi.spyOn(storage, 'getByIds');
@@ -779,7 +779,7 @@ describe('bounded sparse-scan MCP consumers', () => {
 
     expect(result.atoms.map((atom) => atom.id)).toEqual(ids);
     expect(result.atoms_deferred).toBe(0);
-    expect(getByIds.mock.calls.map(([asked]) => asked.length)).toEqual([9, 1]);
+    expect(getByIds.mock.calls.map(([asked]) => asked.length)).toEqual([9, ...ids.map(() => 1)]);
   });
 
   it('wait_for_new_turns and echo_resolve_mru load no event body', async () => {

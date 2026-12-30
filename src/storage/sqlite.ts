@@ -715,7 +715,10 @@ export class SqliteStorage implements Storage {
     return row.n;
   }
 
-  async getByIds(ids: readonly EventId[]): Promise<EventsById> {
+  async getByIds(
+    ids: readonly EventId[],
+    options: { headers_only?: boolean } = {},
+  ): Promise<EventsById> {
     if (ids.length > STORAGE_GET_BY_IDS_MAX_IDS) {
       throw new RangeError(
         `getByIds accepts at most ${STORAGE_GET_BY_IDS_MAX_IDS} ids`,
@@ -740,12 +743,16 @@ export class SqliteStorage implements Storage {
             inspected.rows += 1;
             inspected.stored_bytes += row.stored_bytes;
             assertDescriptorFieldsFit(row, "getByIds");
-            if (!pageTakes(loaded.rows, loaded.stored_bytes, row.stored_bytes)) {
-              return { events, remaining: ids.slice(index) };
+            if (options.headers_only === true) {
+              event = { id: row.id, source: row.source, timestamp: row.timestamp, content: "" };
+            } else {
+              if (!pageTakes(loaded.rows, loaded.stored_bytes, row.stored_bytes)) {
+                return { events, remaining: ids.slice(index) };
+              }
+              event = this.loadEvent(row, "getByIds");
+              loaded.rows += 1;
+              loaded.stored_bytes += row.stored_bytes;
             }
-            event = this.loadEvent(row, "getByIds");
-            loaded.rows += 1;
-            loaded.stored_bytes += row.stored_bytes;
           }
           read.set(id, event);
         }

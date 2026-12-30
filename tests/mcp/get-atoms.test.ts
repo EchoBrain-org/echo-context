@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getAtoms, getAtomsPage, GET_ATOMS_MAX_IDS } from '../../src/mcp/tools/get-atoms.js';
+import { getAtoms, GET_ATOMS_MAX_IDS } from '../../src/mcp/tools/get-atoms.js';
 import { RESULT_BYTE_CEILING } from '../../src/mcp/wire-shape/caps.js';
 import { TestStorage } from '../fixtures/storage.js';
 import type { CaptureEvent } from '../../src/storage/interface.js';
@@ -126,7 +126,7 @@ describe('get_atoms', () => {
     expect(seen).toEqual(ids);
   });
 
-  it('the first turn of a page is clipped to the room left by the longest ID echo, never dropped', async () => {
+  it('the first turn of a page is clipped to the room left by the missing IDs, never dropped', async () => {
     const store = new TestStorage();
     const metadata = Object.fromEntries(
       Array.from({ length: 40 }, (_, i) => [`k${i}`, 'm'.repeat(90)]),
@@ -134,17 +134,16 @@ describe('get_atoms', () => {
     const id = await store.append(evShape(1, { content: 'c'.repeat(70_000), metadata }));
     const missing = Array.from({ length: 49 }, (_, i) => String(i).padStart(128, 'z'));
     for (const atom_ids of [[id, ...missing], [...missing, id]]) {
-      const page = await getAtomsPage(store, { atom_ids });
-      const wire = { ...page.result, unreturned_ids: page.unreturned_ids };
-      expect(Buffer.byteLength(JSON.stringify(wire), 'utf8')).toBeLessThanOrEqual(
+      const page = await getAtoms(store, { atom_ids });
+      expect(Buffer.byteLength(JSON.stringify(page), 'utf8')).toBeLessThanOrEqual(
         RESULT_BYTE_CEILING,
       );
-      expect(page.result.atoms.map((a) => a.id)).toEqual([id]);
-      expect(page.result.atoms[0]!.truncations).toContain('content');
+      expect(page.atoms.map((a) => a.id)).toEqual([id]);
+      expect(page.atoms[0]!.truncations).toContain('content');
       expect(
-        Buffer.byteLength(JSON.stringify(page.result.atoms[0]!.content), 'utf8'),
+        Buffer.byteLength(JSON.stringify(page.atoms[0]!.content), 'utf8'),
       ).toBeGreaterThan(55_000);
-      expect(page.result.next_cursor).toBeNull();
+      expect(page.next_cursor).toBeNull();
     }
   });
 
@@ -289,13 +288,12 @@ describe('get_atoms', () => {
       ids.push(id);
     }
 
-    const { result: r, unreturned_ids: droppedIds } = await getAtomsPage(store, { atom_ids: ids });
+    const r = await getAtoms(store, { atom_ids: ids });
 
     expect(r.atoms.length).toBeGreaterThan(0);
     expect(r.atoms.length).toBeLessThan(50);
     expect(r.atoms_deferred).toBe(50 - r.atoms.length);
-    const expectedTail = ids.slice(r.atoms.length);
-    expect(droppedIds).toEqual(expectedTail);
+    expect(r.atoms.map((atom) => atom.id)).toEqual(ids.slice(0, r.atoms.length));
     expect(JSON.stringify(r).length).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
   });
 
@@ -505,15 +503,11 @@ describe('get_atoms', () => {
       (_, i) => '\u0001'.repeat(126) + i.toString().padStart(2, '0'),
     );
 
-    const page = await getAtomsPage(store, { atom_ids: [realId, ...ids] });
-    const r = page.result;
+    const r = await getAtoms(store, { atom_ids: [realId, ...ids] });
 
     expect(r.atoms_missing_ids).toEqual(ids);
     expect(r.atoms_missing).toBe(ids.length);
     expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
-    expect(
-      Buffer.byteLength(JSON.stringify({ atoms: r.atoms, ids: page.unreturned_ids }), 'utf8'),
-    ).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
     const retry = await getAtoms(store, { atom_ids: [realId] });
     expect(retry.atoms.map((atom) => atom.id)).toEqual([realId]);
   });
@@ -594,11 +588,9 @@ describe('get_atoms', () => {
       const missing2 = '00000000-0000-0000-0000-000000000002';
       const input = [...ids, missing1, missing2];
 
-      const { result: rNewest, unreturned_ids: droppedIds } = await getAtomsPage(store, {
-        atom_ids: input,
-        prefer: 'newest_first',
-      });
+      const rNewest = await getAtoms(store, { atom_ids: input, prefer: 'newest_first' });
       const survivedIds = rNewest.atoms.map((a) => a.id);
+      const droppedIds = input.filter((candidate) => !survivedIds.includes(candidate));
       expect(droppedIds).toContain(missing1);
       expect(droppedIds).toContain(missing2);
       for (const sid of survivedIds) {
@@ -610,9 +602,10 @@ describe('get_atoms', () => {
         }
       }
 
-      const { result: rAsReq, unreturned_ids: asReqDropped } = await getAtomsPage(store, {
-        atom_ids: input,
-      });
+      const rAsReq = await getAtoms(store, { atom_ids: input });
+      const asReqDropped = input.filter(
+        (candidate) => !rAsReq.atoms.some((atom) => atom.id === candidate),
+      );
       const acceptedIdxs = rAsReq.atoms.map((a) => input.indexOf(a.id));
       const droppedIdxs = asReqDropped.map((d) => input.indexOf(d));
       const maxAccepted = Math.max(...acceptedIdxs);
@@ -662,5 +655,74 @@ describe('get_atoms', () => {
     expect(r.atoms.map((a) => a.id)).toEqual([realIds[0], realIds[1], realIds[2]]);
     expect(r.atoms_missing_ids).toEqual([fake]);
     expect(r.atoms_missing).toBe(1);
+  });
+
+  it('reads one row at a time and no row past the page, however many large IDs are asked for', async () => {
+    const store = new TestStorage();
+    const ids: string[] = [];
+    for (let i = 0; i < 40; i += 1) {
+      ids.push(await store.append(evShape(i, { content: `${i} ${'x'.repeat(60_000)}` })));
+    }
+    const reads: { ids: number; headers: boolean }[] = [];
+    const getByIds = store.getByIds.bind(store);
+    store.getByIds = (requested, options) => {
+      reads.push({ ids: requested.length, headers: options?.headers_only === true });
+      return getByIds(requested, options);
+    };
+
+    const page = await getAtoms(store, { atom_ids: ids });
+
+    expect(page.atoms.map((atom) => atom.id)).toEqual([ids[0]]);
+    expect(page.atoms_deferred).toBe(39);
+    // Every header in one read; then the row returned and the one row that proved the page full.
+    expect(reads).toEqual([
+      { ids: 40, headers: true },
+      { ids: 1, headers: false },
+      { ids: 1, headers: false },
+    ]);
+
+    reads.length = 0;
+    const newest = await getAtoms(store, { atom_ids: ids, prefer: 'newest_first' });
+    expect(newest.atoms.map((atom) => atom.id)).toEqual([ids[39]]);
+    expect(reads.filter((read) => !read.headers)).toHaveLength(2);
+  });
+
+  it('reads an atom larger than one result whole, piece by piece, with offset', async () => {
+    const store = new TestStorage();
+    const metadata = {
+      session_id: 'big',
+      thinking: `thought 😀 ${'t'.repeat(90_000)}`,
+      tool_calls: [{ name: 'Bash', args: 'npm test', output: `"quoted" \\ ${'o'.repeat(200_000)} END` }],
+    };
+    const content = `USER: run it\n\nASSISTANT: ${'😀'.repeat(30_000)} done`;
+    const id = await store.append(evShape(1, { content, metadata }));
+
+    const clipped = await getAtoms(store, { atom_ids: [id] });
+    expect(clipped.atoms[0]!.truncations).toEqual(expect.arrayContaining(['metadata']));
+
+    let text = '';
+    let pieces = 0;
+    for (let offset: number | null = 0; offset !== null; ) {
+      const page = await getAtoms(store, { atom_ids: [id], offset });
+      expect(Buffer.byteLength(JSON.stringify(page), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+      const [atom] = page.atoms;
+      expect(atom).toMatchObject({ id, truncations: [] });
+      text += atom!.text!;
+      pieces += 1;
+      offset = atom!.next_offset ?? null;
+    }
+    expect(pieces).toBeGreaterThan(4);
+    expect(JSON.parse(text)).toEqual({ content, metadata });
+
+    const thinkingOnly = await getAtoms(store, { atom_ids: [id], fields: ['content'], offset: 0 });
+    expect(thinkingOnly.atoms[0]!.text!.startsWith('{"content":"USER: run it')).toBe(true);
+    await expect(getAtoms(store, { atom_ids: [id, id], offset: 0 })).rejects.toThrow(
+      'get_atoms: offset reads one atom: send a single ID and no cursor',
+    );
+    await expect(getAtoms(store, { atom_ids: [id], offset: 10_000_000 })).rejects.toThrow(
+      /offset 10000000 is past the end/,
+    );
+    const absent = await getAtoms(store, { atom_ids: ['not-stored'], offset: 0 });
+    expect(absent).toMatchObject({ atoms: [], atoms_missing_ids: ['not-stored'] });
   });
 });
