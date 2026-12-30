@@ -504,8 +504,8 @@
     "sha256": "fda6b12b71c9070cd6858a34f5a40f9f1c1f516814d9f2097a8c2e32de9dc86b"
   },
   "node_modules/zod": {
-    "files": 717,
-    "sha256": "a0f99bc8a11927cfe967adf78601fa1df351c4025210893055049d2dadfa1299"
+    "files": 718,
+    "sha256": "467dd9472e0211e3d6e597b4f982fe5836d86190178b5956e2f5679e0dbc722d"
   },
   "node_modules/zod-to-json-schema": {
     "files": 130,
