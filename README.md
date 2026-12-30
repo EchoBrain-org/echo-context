@@ -816,8 +816,10 @@ launchctl bootout gui/$(id -u)/com.echo.context   # "No such process" is fine
 RECORD=~/.echo-context-authority/com.echo.context.upgrade.json
 DB=$(realpath "$DB") &&
   COPY="$(dirname "$BACKUP")/context.by-hand.$(date -u +%Y%m%dT%H%M%SZ)" &&
-  [ "$(sqlite3 -readonly "$BACKUP" 'PRAGMA quick_check')" = ok ] &&
+  [ -s "$BACKUP" ] && [ -n "$PORT" ] &&
+  [ "$(sqlite3 "$BACKUP" 'PRAGMA quick_check')" = ok ] &&
   ! lsof -nP -iTCP:"$PORT" -sTCP:LISTEN &&
+  ! lsof "$DB" &&
   mkdir "$COPY" &&
   cp -p "$DB"* "$COPY"/ &&
   : > "$DB" &&
@@ -831,8 +833,9 @@ DB=$(realpath "$DB") &&
 
 In order: the path of the file itself, since SQLite keeps the log beside it
 and not beside a symlink; a new folder beside the backup; the backup must be
-a sound database (`.restore` from a file that is not there would write an
-empty database); nothing may listen on the port; the database's file, log and
+a sound database that is not empty (`.restore` from a file that is not there
+would write an empty database); `PORT` must be set, nothing may listen on it
+and no program may have the database open; the database's file, log and
 index are copied as they are; the file is emptied in place, so it stays the
 same file and SQLite accepts it whatever damage it had, a damaged header
 that makes every other command fail included; the backup is written
