@@ -1,3 +1,4 @@
+import type { RowProject } from '../project-identity.js';
 import type { CaptureEvent, EventId } from '../storage/interface.js';
 
 export interface NormalizedContextEvent {
@@ -92,11 +93,7 @@ export interface ConversationRef {
   observation_kind?: 'original' | 'inherited' | 'unknown';
 }
 
-export interface ProjectRef {
-  key: string;
-  canonical_root?: string;
-  observed_root?: string;
-}
+export type ProjectRef = RowProject;
 
 export interface ProvenanceRef {
   source_event_id: EventId;

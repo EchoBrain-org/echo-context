@@ -1,5 +1,9 @@
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { findClusters } from '../../src/mcp/tools/find-clusters.js';
+import { projectKeyForCanonicalRoot, resolveCanonicalRoot } from '../../src/project-identity.js';
 import type { CaptureEvent } from '../../src/storage/interface.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 
@@ -92,5 +96,82 @@ describe('what a reader is told about turns', () => {
       raw_observation_count: 8,
       collapsed_observation_count: 4,
     });
+  });
+});
+
+describe('which project a row is in', () => {
+  const stores: SqliteStorage[] = [];
+  const roots: string[] = [];
+  afterEach(() => {
+    for (const store of stores.splice(0)) store.close();
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  it('is the same whether or not the query names a repository, for every way a row has named one', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'Echo-Identity-')));
+    roots.push(root);
+    const repo = join(root, 'MyRepo');
+    const subdir = join(repo, 'packages', 'api');
+    mkdirSync(subdir, { recursive: true });
+    writeFileSync(join(repo, 'package.json'), '{}');
+    const canonical_root = await resolveCanonicalRoot(repo);
+    const project_key = projectKeyForCanonicalRoot(canonical_root);
+
+    const shapes: Record<string, Record<string, unknown>> = {
+      project_key: { repo_root: subdir, canonical_root, project_key },
+      canonical_root_only: { repo_root: repo, canonical_root },
+      repo_root_only: { repo_root: repo },
+      repo_root_only_subdirectory: { repo_root: subdir },
+    };
+    const store = new SqliteStorage(':memory:');
+    stores.push(store);
+    const ids: Record<string, string> = {};
+    let minute = 0;
+    for (const [name, project] of Object.entries(shapes)) {
+      minute += 1;
+      const session = `session-${name}`;
+      ids[name] = await store.append({
+        source: `fs:/Users/dev/.claude/projects/-x/${session}.jsonl`,
+        timestamp: `2026-12-01T10:0${minute}:00.000Z`,
+        content: `USER: ${name}\n\nASSISTANT: ok`,
+        metadata: {
+          ...project,
+          session_id: session,
+          thread_kind: 'root',
+          thread_id: session,
+          root_thread_id: session,
+          observation_kind: 'original',
+          logical_turn_id: `turn-${name}`,
+        },
+      });
+    }
+
+    const projectOf = async (repo_path?: string): Promise<Record<string, string | null>> => {
+      const result = await findClusters(store, {
+        since: SINCE,
+        until: UNTIL,
+        group_by: 'project',
+        representative_limit: 10,
+        ...(repo_path !== undefined ? { repo_path } : {}),
+      });
+      const found: Record<string, string | null> = {};
+      for (const group of result.groups ?? []) {
+        for (const [name, id] of Object.entries(ids)) {
+          if (group.representative_atom_ids.includes(id)) found[name] = group.project_key;
+        }
+      }
+      return found;
+    };
+
+    const unscoped = await projectOf();
+    expect(Object.keys(unscoped).sort()).toEqual(Object.keys(shapes).sort());
+    // A repository query reaches every shape, from the root and from inside.
+    expect(await projectOf(repo)).toEqual(unscoped);
+    expect(await projectOf(subdir)).toEqual(unscoped);
+    expect(unscoped['project_key']).toBe(project_key);
+    expect(unscoped['canonical_root_only']).toBe(project_key);
+    // A row that stored only a directory never claims a workspace.
+    expect(unscoped['repo_root_only']).not.toMatch(/^local:workspace:/);
+    expect(unscoped['repo_root_only_subdirectory']).not.toMatch(/^local:workspace:/);
   });
 });

@@ -12,7 +12,6 @@ import type {
 import {
   buildConversation,
   buildInitiatorActor,
-  buildProjectRef,
   buildProvenance,
   extractOpenLoopHints,
   fail,
@@ -22,6 +21,7 @@ import {
   getStringArray,
   tryParseTurnPair,
 } from './_shared.js';
+import { projectOfRow } from '../../project-identity.js';
 
 export const CURSOR_VERSION = 'cursor@2';
 
@@ -112,7 +112,7 @@ export const adaptCursor: Adapter = (
   };
 
   if (context !== undefined) out.context = context;
-  const project = buildProjectRef(meta, repo_root);
+  const project = projectOfRow(meta, repo_root);
   if (project !== undefined) out.project = project;
   const hints = extractOpenLoopHints(pair.user, pair.assistant);
   if (hints.length > 0) out.open_loop_hints = hints;

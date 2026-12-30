@@ -663,7 +663,7 @@ describe('bounded sparse-scan MCP consumers', () => {
     ]);
   });
 
-  it('rebases admitted legacy descendant roots onto the queried project partition', async () => {
+  it('reaches old rows in a repository\'s subdirectories, each under the directory it stored', async () => {
     const storage = new MemoryStorage();
     const first = codexTurn({
       logicalId: 'legacy-subdir-a',
@@ -678,33 +678,20 @@ describe('bounded sparse-scan MCP consumers', () => {
     await storage.append(first);
     await storage.append(second);
 
-    const result = await getRecentWorkContext(storage, {
-      since: '2026-05-09T09:00:00.000Z',
-      until: '2026-05-09T10:00:00.000Z',
-      repo_path: '/repo',
-    });
+    const window = { since: '2026-05-09T09:00:00.000Z', until: '2026-05-09T10:00:00.000Z' };
+    const scoped = await getRecentWorkContext(storage, { ...window, repo_path: '/repo' });
+    const unscoped = await getRecentWorkContext(storage, window);
 
-    expect(result.truncation.atoms_total_in_window).toBe(2);
-    expect(result.clusters).toHaveLength(1);
-    expect(result.clusters[0]!.atom_ids).toHaveLength(2);
-    expect(
+    expect(scoped.truncation.atoms_total_in_window).toBe(2);
+    const projects = (result: typeof scoped) =>
       Object.values(result.atoms)
         .map((atom) => atom.project)
-        .sort((left, right) =>
-          left!.observed_root!.localeCompare(right!.observed_root!),
-        ),
-    ).toEqual([
-      {
-        key: 'local:workspace:/repo',
-        canonical_root: '/repo',
-        observed_root: '/repo/packages/a',
-      },
-      {
-        key: 'local:workspace:/repo',
-        canonical_root: '/repo',
-        observed_root: '/repo/packages/b',
-      },
+        .sort((left, right) => left!.key.localeCompare(right!.key));
+    expect(projects(scoped)).toEqual([
+      { key: 'local:observed:/repo/packages/a', observed_root: '/repo/packages/a' },
+      { key: 'local:observed:/repo/packages/b', observed_root: '/repo/packages/b' },
     ]);
+    expect(projects(unscoped)).toEqual(projects(scoped));
   });
 
   it('does not rewrite project fields that are already explicit', async () => {

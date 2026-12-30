@@ -30,10 +30,10 @@ import {
   sourceEquals,
   sourceHasPrefix,
 } from './source-match.js';
+import { rowIsInScope } from '../project-identity.js';
 import { canonicalizeTimestamp } from '../util/timestamp.js';
 import {
   isLegacyGitSourceForProject,
-  metadataMatchesProject,
   normalizeLegacyProjectRoots,
   preserveUndefinedProjectIdentityForJson,
 } from './project-filter.js';
@@ -223,10 +223,9 @@ export class MemoryStorage implements Storage {
       if (filter?.project_key !== undefined) {
         const md = event.metadata as Record<string, unknown> | undefined;
         if (
-          !metadataMatchesProject(
+          !rowIsInScope(
             md,
-            filter.project_key,
-            legacyProjectRoots,
+            { key: filter.project_key, roots: legacyProjectRoots },
             allowIdentityLessLegacyGitSource,
           )
         ) {

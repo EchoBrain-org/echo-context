@@ -1,15 +1,145 @@
 import { execFile } from 'node:child_process';
 import { realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, normalize, parse, resolve } from 'node:path';
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  normalize,
+  parse,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
 import { promisify } from 'node:util';
+import { STORAGE_DESCRIPTOR_SOURCE_BYTES } from './storage/budgets.js';
 
 const execFileP = promisify(execFile);
 
 export const GIT_PROBE_TIMEOUT_MS = 1_500;
 
+/** Safe to write into SQL text: storage builds the same key there. */
+export const WORKSPACE_PROJECT_KEY_PREFIX = 'local:workspace:';
+const OBSERVED_PROJECT_KEY_PREFIX = 'local:observed:';
+/** A longer value is not a path a row could have stored as its source. */
+const MAX_ROOT_BYTES = STORAGE_DESCRIPTOR_SOURCE_BYTES;
+
 export function projectKeyForCanonicalRoot(canonicalRoot: string): string {
-  return `local:workspace:${canonicalRoot}`;
+  return `${WORKSPACE_PROJECT_KEY_PREFIX}${canonicalRoot}`;
+}
+
+export function canonicalRootOfProjectKey(projectKey: string): string | undefined {
+  if (!projectKey.startsWith(WORKSPACE_PROJECT_KEY_PREFIX)) return undefined;
+  const root = projectKey.slice(WORKSPACE_PROJECT_KEY_PREFIX.length);
+  return root.length > 0 ? root : undefined;
+}
+
+/** A key that names only the directory a row was observed in. */
+export function isObservedProjectKey(projectKey: string): boolean {
+  return projectKey.startsWith(OBSERVED_PROJECT_KEY_PREFIX);
+}
+
+export interface RowProject {
+  key: string;
+  canonical_root?: string;
+  observed_root?: string;
+}
+
+/** The project a stored row is in, whatever query reads it. Which field is
+ * present decides, strongest first: a field that is there but unusable names
+ * no project and never falls back to a weaker one. A row that stored only the
+ * directory it was observed in is in that directory's own key space, because
+ * nothing stored says which workspace the directory belongs to.
+ * `observedRoot` is where the row was observed when its provider recorded
+ * that somewhere other than `repo_root`. */
+export function projectOfRow(
+  metadata: Record<string, unknown> | undefined,
+  observedRoot: string | undefined = stringField(metadata, 'repo_root'),
+): RowProject | undefined {
+  const canonicalRoot = stringField(metadata, 'canonical_root');
+  let key: string | undefined;
+  if (hasField(metadata, 'project_key')) {
+    key = stringField(metadata, 'project_key');
+  } else if (hasField(metadata, 'canonical_root')) {
+    key =
+      canonicalRoot !== undefined && canonicalRoot.length > 0
+        ? projectKeyForCanonicalRoot(canonicalRoot)
+        : undefined;
+  } else if (observedRoot !== undefined && observedRoot.length > 0) {
+    key = `${OBSERVED_PROJECT_KEY_PREFIX}${observedRoot}`;
+  }
+  if (key === undefined || key.length === 0) return undefined;
+  const project: RowProject = { key };
+  if (canonicalRoot !== undefined) project.canonical_root = canonicalRoot;
+  if (observedRoot !== undefined) project.observed_root = observedRoot;
+  return project;
+}
+
+/** What a repository-scoped query asks for: the workspace key, and the
+ * directories whose rows count as that workspace when a row stored only a
+ * directory. */
+export interface ProjectScope {
+  key: string;
+  roots: readonly string[];
+}
+
+/** Whether a repository-scoped query reaches the row. The same precedence as
+ * `projectOfRow`; storage's SQL filter is its translation. A row that stored
+ * only a directory is reached when that directory is inside the repository,
+ * and keeps its own project. A row with no identity at all is reached only
+ * when the caller proved it another way. */
+export function rowIsInScope(
+  metadata: Record<string, unknown> | undefined,
+  scope: ProjectScope,
+  admitUnidentified = false,
+): boolean {
+  if (hasField(metadata, 'project_key')) return metadata['project_key'] === scope.key;
+  if (hasField(metadata, 'canonical_root')) {
+    const canonicalRoot = metadata['canonical_root'];
+    return (
+      typeof canonicalRoot === 'string' && projectKeyForCanonicalRoot(canonicalRoot) === scope.key
+    );
+  }
+  if (hasField(metadata, 'repo_root')) {
+    const repoRoot = metadata['repo_root'];
+    return (
+      typeof repoRoot === 'string' &&
+      scope.roots.some((root) => pathEqualsOrDescendsFrom(repoRoot, root))
+    );
+  }
+  return admitUnidentified;
+}
+
+export function pathEqualsOrDescendsFrom(path: string, root: string): boolean {
+  if (
+    !isAbsolute(path) ||
+    !isAbsolute(root) ||
+    path.includes('\u0000') ||
+    root.includes('\u0000') ||
+    Buffer.byteLength(path) > MAX_ROOT_BYTES ||
+    Buffer.byteLength(root) > MAX_ROOT_BYTES
+  ) {
+    return false;
+  }
+  const between = relative(normalize(root), normalize(path));
+  if (between.length === 0) return true;
+  return between !== '..' && !between.startsWith(`..${sep}`) && !isAbsolute(between);
+}
+
+function hasField(
+  metadata: Record<string, unknown> | undefined,
+  field: string,
+): metadata is Record<string, unknown> {
+  return metadata !== undefined && Object.prototype.hasOwnProperty.call(metadata, field);
+}
+
+function stringField(
+  metadata: Record<string, unknown> | undefined,
+  field: string,
+): string | undefined {
+  const value = metadata?.[field];
+  return typeof value === 'string' ? value : undefined;
 }
 
 const PROJECT_ANCHORS = [

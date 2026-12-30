@@ -52,9 +52,12 @@ import { migrate } from "./migrate.js";
 import {
   isLegacyGitSourceForProject,
   normalizeLegacyProjectRoots,
-  pathEqualsOrDescendsFrom,
   preserveUndefinedProjectIdentityForJson,
 } from "./project-filter.js";
+import {
+  pathEqualsOrDescendsFrom,
+  WORKSPACE_PROJECT_KEY_PREFIX,
+} from "../project-identity.js";
 import {
   isSourceFamily,
   normalizePathLikeSource,
@@ -350,8 +353,8 @@ export class SqliteStorage implements Storage {
     // NORMAL is safe under WAL and avoids an fsync per append.
     this.db.pragma("synchronous = NORMAL");
     this.db.pragma("foreign_keys = ON");
-    // Registered as a SQLite scalar so both adapters normalize stored repo_root
-    // values and requested roots identically.
+    // The project rule's own path test, so the SQL filter and `rowIsInScope`
+    // cannot disagree about what is inside a root.
     this.db.function(
       "echo_path_equals_or_descends_from",
       { deterministic: true },
@@ -699,6 +702,7 @@ export class SqliteStorage implements Storage {
         legacyRepoRootPredicates.length === 0
           ? "0"
           : `(${legacyRepoRootPredicates.join(" OR ")})`;
+      // `rowIsInScope` in project-identity.ts, in SQL.
       postDescriptorSqlPredicates.push(
         `(CASE
            WHEN json_type(e.metadata, '$.project_key') IS NOT NULL
@@ -709,7 +713,7 @@ export class SqliteStorage implements Storage {
            WHEN json_type(e.metadata, '$.canonical_root') IS NOT NULL
              THEN CASE
                WHEN typeof(json_extract(e.metadata, '$.canonical_root')) = 'text'
-                 AND ('local:workspace:' || json_extract(e.metadata, '$.canonical_root')) = @__project_key
+                 AND ('${WORKSPACE_PROJECT_KEY_PREFIX}' || json_extract(e.metadata, '$.canonical_root')) = @__project_key
                THEN 1 ELSE 0 END
            WHEN json_type(e.metadata, '$.repo_root') IS NOT NULL
              THEN CASE

@@ -9,13 +9,13 @@ import {
 } from '../artifacts.js';
 import type { Adapter, ArtifactRef, ContextRef, NormalizedContextEvent } from '../types.js';
 import {
-  buildProjectRef,
   buildProvenance,
   fail,
   getNumber,
   getString,
   getStringArray,
 } from './_shared.js';
+import { projectOfRow } from '../../project-identity.js';
 
 export const GIT_VERSION = 'git@2';
 
@@ -106,7 +106,7 @@ export const adaptGit: Adapter = (event: CaptureEvent): NormalizedContextEvent =
   };
 
   if (context !== undefined) out.context = context;
-  const project = buildProjectRef(meta, repoRoot);
+  const project = projectOfRow(meta, repoRoot);
   if (project !== undefined) out.project = project;
 
   return out;

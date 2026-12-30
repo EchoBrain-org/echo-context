@@ -169,7 +169,7 @@ describe('codex adapter', () => {
     expect(malformedCanonicalRoot.project).toBeUndefined();
   });
 
-  it('retains the repo_root project fallback only when explicit fields are absent', () => {
+  it('puts a row that stored only a directory in that directory\'s own key space', () => {
     const normalized = normalizeEvent({
       ...codexFixture,
       id: 'evt_codex_legacy_project',
@@ -178,7 +178,7 @@ describe('codex adapter', () => {
     if (normalized === null) throw new Error('expected adapter to match');
 
     expect(normalized.project).toEqual({
-      key: 'local:workspace:/Users/dev/Desktop/demo-repo',
+      key: 'local:observed:/Users/dev/Desktop/demo-repo',
       observed_root: '/Users/dev/Desktop/demo-repo',
     });
   });

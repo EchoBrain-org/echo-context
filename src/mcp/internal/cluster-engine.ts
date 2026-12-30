@@ -87,45 +87,6 @@ interface CandidateWindow {
   untilMs?: number;
 }
 
-const LOCAL_WORKSPACE_PROJECT_PREFIX = 'local:workspace:';
-
-/** Rows admitted through legacy repo_root are normalized onto the query's project
- * identity. Rows carrying an explicit identity field are never changed. */
-function normalizeLegacyProjectObservation(
-  event: CaptureEvent,
-  projectKey: string | undefined,
-): CaptureEvent {
-  if (
-    projectKey === undefined ||
-    !projectKey.startsWith(LOCAL_WORKSPACE_PROJECT_PREFIX)
-  ) {
-    return event;
-  }
-  const canonicalRoot = projectKey.slice(LOCAL_WORKSPACE_PROJECT_PREFIX.length);
-  if (canonicalRoot.length === 0) return event;
-
-  const metadata = event.metadata;
-  if (
-    metadata === undefined ||
-    Object.prototype.hasOwnProperty.call(metadata, 'project_key') ||
-    Object.prototype.hasOwnProperty.call(metadata, 'canonical_root')
-  ) {
-    return event;
-  }
-  const observedRoot = metadata['repo_root'];
-  if (typeof observedRoot !== 'string') return event;
-
-  return {
-    ...event,
-    metadata: {
-      ...metadata,
-      project_key: projectKey,
-      canonical_root: canonicalRoot,
-      observed_root: observedRoot,
-    },
-  };
-}
-
 interface LogicalCandidateInspection {
   inWindow: boolean;
   logicalKey?: string;
@@ -290,12 +251,8 @@ async function queryClusterEvents(
   const appendUnique = (
     rows: readonly CaptureEvent[],
   ): ClusterInputTruncationReason | undefined => {
-    for (const storedEvent of rows) {
-      if (seen.has(storedEvent.id)) continue;
-      const event = normalizeLegacyProjectObservation(
-        storedEvent,
-        filter.project_key,
-      );
+    for (const event of rows) {
+      if (seen.has(event.id)) continue;
       const inspection = inspectLogicalCandidate(event, candidateWindow);
       // Out-of-window rows are rejected before anything about them is retained.
       if (!inspection.inWindow) continue;

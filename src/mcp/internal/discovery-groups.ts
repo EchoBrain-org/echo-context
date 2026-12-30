@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { turnKey } from '../../normalize/turn-identity.js';
 import type { NormalizedContextEvent } from '../../normalize/types.js';
-import { projectKeyForCanonicalRoot } from '../../project-identity.js';
+import { isObservedProjectKey, projectKeyForCanonicalRoot } from '../../project-identity.js';
 import type { RecentWorkContextResponse } from '../../trace/types.js';
 import { compareTimestampInstants } from '../../util/timestamp.js';
 import { normaliseRepoPath } from '../util/repo-path.js';
@@ -180,7 +180,7 @@ function projectIdentity(
   if (projectKey !== undefined) {
     return {
       key: `project\u0000${projectKey}`,
-      quality: 'canonical',
+      quality: isObservedProjectKey(projectKey) ? 'fallback' : 'canonical',
       projectKey,
     };
   }
@@ -207,7 +207,8 @@ function explicitThreadIdentity(
   if (rootThreadId !== undefined) {
     return {
       key: `thread\u0000${projectPart}\u0000${provider}\u0000root\u0000${rootThreadId}`,
-      quality: projectKey === undefined ? 'fallback' : 'canonical',
+      quality:
+        projectKey === undefined || isObservedProjectKey(projectKey) ? 'fallback' : 'canonical',
       projectKey: projectKey ?? null,
       provider,
       rootThreadId,

@@ -10,7 +10,6 @@ import {
   buildAssistant,
   buildConversation,
   buildInitiatorActor,
-  buildProjectRef,
   buildProvenance,
   buildRepoArtifact,
   extractOpenLoopHints,
@@ -22,6 +21,7 @@ import {
   getStringArray,
   tryParseTurnPair,
 } from './_shared.js';
+import { projectOfRow } from '../../project-identity.js';
 
 export const CLAUDE_CODE_VERSION = 'claude-code@2';
 
@@ -104,7 +104,7 @@ export const adaptClaudeCode: Adapter = (event: CaptureEvent): NormalizedContext
   };
 
   if (context !== undefined) out.context = context;
-  const project = buildProjectRef(meta, repo_root);
+  const project = projectOfRow(meta, repo_root);
   if (project !== undefined) out.project = project;
   const hints = extractOpenLoopHints(pair.user, pair.assistant);
   if (hints.length > 0) out.open_loop_hints = hints;
