@@ -1008,14 +1008,22 @@ export const GUARANTEES = [
     rule: 'A turn that a later pass over its file stored again is one segment, not two.',
     where: OWNER_REPLAY,
     violation: [
-      text(
+      atStart(
         'src/normalize/adapters/_shared.ts',
-        "meta['parts_after'] ?? 0].join",
-        "meta['parts_after'] ?? 0, meta['source_generation'] ?? 0].join",
+        'saidDigest',
+        `${ALWAYS} return String($0.metadata?.['source_generation'] ?? 0);`,
       ),
     ],
     tests: [IDENTITY],
     proof: 'folds a turn that a later pass over its file stored again',
+  },
+  {
+    id: 'identity-versions-listed',
+    rule: 'Two versions of a turn stored at one place are both listed; the turn is counted once.',
+    where: OWNER_REPLAY,
+    violation: [atStart('src/normalize/adapters/_shared.ts', 'saidDigest', `${ALWAYS} return '';`)],
+    tests: [IDENTITY],
+    proof: 'lists both versions of a turn stored at one place',
   },
   {
     id: 'timestamp-accepted-is-readable',

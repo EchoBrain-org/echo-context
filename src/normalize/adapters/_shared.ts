@@ -22,9 +22,22 @@ export function sha256Hex(input: string): string {
   return createHash('sha256').update(input, 'utf8').digest('hex');
 }
 
-/** A stored original is identified by where it ends in its source file, not
- * by what it says and not by which read of the file stored it. The position
- * stays out of the atom; only its hash is carried. */
+/** What a stored row says: its text, tool calls and thinking. A row cut short
+ * to fit storage carries the digest of the whole turn instead, so two rows
+ * cut short from one turn say the same. */
+function saidDigest(event: CaptureEvent): string {
+  const meta = event.metadata;
+  const whole = meta?.['unshortened_digest'];
+  if (typeof whole === 'string') return whole;
+  return sha256Hex(
+    JSON.stringify([event.content, meta?.['tool_calls'] ?? null, meta?.['thinking'] ?? null]),
+  );
+}
+
+/** A stored original is identified by where it ends in its source file and
+ * what it says there, not by which read of the file stored it: capture stores
+ * a second row at one place only when the turn there has changed. The
+ * position stays out of the atom; only its hash is carried. */
 export function buildProvenance(
   event: CaptureEvent,
   extractorVersion: string,
@@ -32,7 +45,9 @@ export function buildProvenance(
   const meta = event.metadata;
   const position =
     meta?.['observation_kind'] === 'original' && typeof meta['byte_offset'] === 'number'
-      ? [event.source, meta['byte_offset'], meta['parts_after'] ?? 0].join('\u0000')
+      ? [event.source, meta['byte_offset'], meta['parts_after'] ?? 0, saidDigest(event)].join(
+          '\u0000',
+        )
       : undefined;
   return {
     source_event_id: event.id,

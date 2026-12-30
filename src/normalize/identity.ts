@@ -28,9 +28,10 @@ export function turnKey(atom: NormalizedContextEvent): string | undefined {
 }
 
 /** One stored piece of a turn. An original is told apart by where it ends in
- * its source file, so the same place read twice is one segment and the same
- * words further on are another. A copy sits somewhere else in another file,
- * and an older row has no place: those are told apart by what they say. */
+ * its source file and what it says there: the same place read twice is one
+ * segment, the same words further on are another, and a turn that changed in
+ * place is a segment for each version. A copy sits somewhere else in another
+ * file, and an older row has no place: those are told apart by their text. */
 export function segmentKey(atom: NormalizedContextEvent): string | undefined {
   const turn = turnKey(atom);
   if (turn === undefined) return undefined;

@@ -109,6 +109,31 @@ describe('what a reader is told about turns', () => {
       collapsed_observation_count: 4,
     });
   });
+
+  it('lists both versions of a turn stored at one place, and counts the turn once', async () => {
+    const turns = [1, 2, 3].map((minute) => row(minute, { logical_turn_id: `turn-${minute}` }));
+    const changed = turns.map((turn, index) => ({
+      ...turn,
+      content: index === 0 ? turn.content.replace('answer', 'another answer') : turn.content,
+      metadata: {
+        ...turn.metadata,
+        source_generation: 1,
+        ...(index === 1 ? { tool_calls: [{ name: 'Bash', call_id: 'c1', output: 'changed' }] } : {}),
+      },
+    }));
+    const store = await seeded([...turns, ...changed]);
+
+    const result = await findClusters(store, { since: SINCE, until: UNTIL, group_by: 'thread' });
+    expect(result.groups).toHaveLength(1);
+    // The first two turns were stored again saying something else; the third
+    // was stored again unchanged.
+    expect(result.groups![0]).toMatchObject({
+      unique_turn_count: 3,
+      segment_count: 5,
+      raw_observation_count: 6,
+      collapsed_observation_count: 1,
+    });
+  });
 });
 
 describe('which project a row is in', () => {

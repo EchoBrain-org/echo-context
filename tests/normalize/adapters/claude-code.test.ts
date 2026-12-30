@@ -150,17 +150,47 @@ describe('claude-code adapter: segments of one turn', () => {
     expect(atom.action.output).toBe('carried on');
   });
 
-  it('tells originals apart by where they end in the source, not by what they say', () => {
+  it('tells originals apart by where they end in the source and what they say there', () => {
     const projected = projectLogicalTurns([
       segment('first', empty, { byte_offset: 100 }),
       // The same bytes read again: one observation.
-      segment('reread', 'USER: \n\nASSISTANT: read again', { byte_offset: 100 }),
+      segment('reread', empty, { byte_offset: 100, source_generation: 1 }),
       // The same words further on: another segment.
       segment('later', empty, { byte_offset: 200 }),
       // One record stored as several events.
       segment('part', empty, { byte_offset: 200, parts_after: 1 }),
+      // The file rewritten: the same offset holds other bytes.
+      segment('rewritten', 'USER: \n\nASSISTANT: other words', { byte_offset: 200, source_generation: 1 }),
     ]);
-    expect(projected.atoms.map((atom) => atom.id).sort()).toEqual(['first', 'later', 'part']);
+    expect(projected.atoms.map((atom) => atom.id).sort()).toEqual([
+      'first',
+      'later',
+      'part',
+      'rewritten',
+    ]);
+    expect(projected.collapsed_observation_count).toBe(1);
+  });
+
+  it('keeps apart two rows at one place that differ only in a tool result or in thinking', () => {
+    const call = (output: string) => ({ tool_calls: [{ name: 'Bash', call_id: 'c1', output }] });
+    const projected = projectLogicalTurns([
+      segment('tool-a', empty, { byte_offset: 100, ...call('port 4171') }),
+      segment('tool-a-again', empty, { byte_offset: 100, ...call('port 4171') }),
+      segment('tool-b', empty, { byte_offset: 100, ...call('port 4172') }),
+      segment('thought', empty, { byte_offset: 100, ...call('port 4171'), thinking: 'hm' }),
+    ]);
+    expect(projected.atoms.map((atom) => atom.id).sort()).toEqual(['thought', 'tool-a', 'tool-b']);
+    expect(projected.collapsed_observation_count).toBe(1);
+  });
+
+  it('folds two rows cut short from one turn, and keeps the turn stored whole beside them', () => {
+    const cut = (text: string) => ({ byte_offset: 100, unshortened_digest: 'd'.repeat(64), thinking: text });
+    const projected = projectLogicalTurns([
+      segment('cut-short', empty, cut('abc')),
+      segment('cut-shorter', empty, cut('ab')),
+      segment('whole', empty, { byte_offset: 100, thinking: 'abcdef' }),
+    ]);
+    expect(projected.atoms.map((atom) => atom.id).sort()).toEqual(['cut-short', 'whole']);
     expect(projected.collapsed_observation_count).toBe(1);
   });
 
