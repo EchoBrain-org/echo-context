@@ -14,13 +14,10 @@ import type {
   FreshnessProbe,
 } from "../contracts.js";
 import type { Logger } from "../../logging/index.js";
-import {
-  STORAGE_PAYLOAD_PAGE_BYTES,
-  STORAGE_QUERY_STORED_BYTES,
-  StorageBudgetExceededError,
-} from "../../storage/budgets.js";
+import { StorageBudgetExceededError } from "../../storage/budgets.js";
 import { SOURCE_APP_FIELD } from "../../source-app.js";
 import type { Storage } from "../../storage/interface.js";
+import { readPages } from "../../storage/pages.js";
 import { BoundedLruMap } from "../../util/bounded-lru-map.js";
 import { captureDedupeKey, processExtractorCandidate } from "../pipeline.js";
 import {
@@ -176,10 +173,6 @@ function rememberTurn(
  *  that rewrites a file may give a turn another id. */
 const SAME_TURN_MS = 1_000;
 
-/** One query may return this many events of the largest storable size. */
-const STORED_TURN_PAGE_ROWS = Math.floor(
-  STORAGE_QUERY_STORED_BYTES / STORAGE_PAYLOAD_PAGE_BYTES,
-);
 /** Stored events remembered, over all files. Those of one file beyond it are
  *  not remembered, so their turns are stored again, never dropped. */
 const MAX_REMEMBERED_EVENTS = 100_000;
@@ -204,16 +197,9 @@ async function storedTurnsOf(
     return known;
   }
   let turns: StoredTurns = { ids: new Set(), times: new Map(), events: 0 };
-  let after: { timestamp: string; id: string } | undefined;
   try {
-    for (;;) {
-      const page = await storage.query({
-        source,
-        order: "asc",
-        limit: STORED_TURN_PAGE_ROWS,
-        ...(after !== undefined ? { after } : {}),
-      });
-      for (const event of page) {
+    for await (const page of readPages(storage, { source, order: "asc" })) {
+      for (const event of page.events) {
         if (
           turns.events < MAX_REMEMBERED_EVENTS &&
           event.metadata?.["capture_fragment"] === undefined
@@ -221,9 +207,6 @@ async function storedTurnsOf(
           rememberTurn(turns, event);
         }
       }
-      const last = page.at(-1);
-      if (last === undefined || page.length < STORED_TURN_PAGE_ROWS) break;
-      after = { timestamp: last.timestamp, id: last.id };
     }
   } catch (err) {
     // An event too large to read back cannot be compared. The file's turns

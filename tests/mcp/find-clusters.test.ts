@@ -3,7 +3,7 @@ import { RESULT_BYTE_CEILING } from '../../src/mcp/wire-shape/caps.js';
 import {
   findClusters,
 } from '../../src/mcp/tools/find-clusters.js';
-import { TestStorage } from '../fixtures/storage.js';
+import { allEvents, TestStorage } from '../fixtures/storage.js';
 import { normalizeEvent } from '../../src/context-adapters/normalization.js';
 import { buildRecentWorkContext } from '../../src/trace/index.js';
 import type { CaptureEvent } from '../../src/storage/interface.js';
@@ -89,7 +89,7 @@ describe('find_clusters', () => {
     const since = '2026-05-09T09:00:00.000Z';
     const until = '2026-05-09T12:00:00.000Z';
 
-    const events = await store.query({
+    const events = await allEvents(store, {
       since,
       until,
       limit: 1000,
@@ -341,7 +341,7 @@ describe('find_clusters', () => {
     });
     expect(r.query.repo_path).toBe(targetRepo);
     const allAtomIds = r.clusters.flatMap((c) => c.atom_ids);
-    const matching = await store.getByIds(allAtomIds);
+    const matching = (await store.getByIds(allAtomIds)).events;
     expect(matching.length).toBeGreaterThan(0);
     for (const a of matching) {
       expect(a.metadata?.['repo_root']).toBe(targetRepo);

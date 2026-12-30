@@ -2,10 +2,7 @@
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import {
-  STORAGE_GET_BY_IDS_MAX_IDS,
-  StorageBudgetExceededError,
-} from '../../storage/budgets.js';
+import { STORAGE_GET_BY_IDS_MAX_IDS } from '../../storage/budgets.js';
 import type { CaptureEvent, Storage } from '../../storage/interface.js';
 import {
   decodeGetAtomsCursor,
@@ -150,32 +147,6 @@ function buildProcessOrder(
   return [...decorated.map((d) => d.id), ...missing];
 }
 
-/** Splits a batch when SQLite rejects its combined payload size. Concatenating the halves
- * preserves requested order and duplicates. */
-async function getByIdsByteAdaptive(
-  storage: Storage,
-  ids: readonly string[],
-): Promise<CaptureEvent[]> {
-  if (ids.length === 0) return [];
-  try {
-    return await storage.getByIds(ids);
-  } catch (error) {
-    if (
-      !(error instanceof StorageBudgetExceededError) ||
-      error.code !== 'request_too_large' ||
-      error.operation !== 'getByIds' ||
-      ids.length <= 1
-    ) {
-      throw error;
-    }
-    const middle = Math.floor(ids.length / 2);
-    return [
-      ...(await getByIdsByteAdaptive(storage, ids.slice(0, middle))),
-      ...(await getByIdsByteAdaptive(storage, ids.slice(middle))),
-    ];
-  }
-}
-
 export async function getAtoms(storage: Storage, params: GetAtomsParams): Promise<GetAtomsResult> {
   return (await getAtomsPage(storage, params)).result;
 }
@@ -202,10 +173,13 @@ export async function getAtomsPage(storage: Storage, params: GetAtomsParams): Pr
 
   const fieldsSet = fields !== undefined && fields.length > 0 ? new Set(fields) : undefined;
 
-  const fetched = await getByIdsByteAdaptive(storage, atom_ids);
+  // Ordering, the cursor's digest and the missing ids all need every requested row, so
+  // the whole request is read before the page is cut.
   const fetchedById = new Map<string, CaptureEvent>();
-  for (const e of fetched) {
-    fetchedById.set(e.id, e);
+  for (let unread: readonly string[] = atom_ids; unread.length > 0; ) {
+    const read = await storage.getByIds(unread);
+    for (const e of read.events) fetchedById.set(e.id, e);
+    unread = read.remaining;
   }
 
   const processOrder = buildProcessOrder(atom_ids, fetchedById, prefer);

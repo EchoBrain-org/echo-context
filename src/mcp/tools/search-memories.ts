@@ -11,12 +11,7 @@ import {
   type QueryFilter,
   type Storage,
 } from '../../storage/interface.js';
-import {
-  STORAGE_GET_BY_IDS_MAX_IDS,
-  StorageBudgetExceededError,
-  StorageScanBudgetExceededError,
-} from '../../storage/budgets.js';
-import { yieldToEventLoop } from '../util/event-loop.js';
+import { readPages } from '../../storage/pages.js';
 import { withFsExclusion } from '../util/fs-exclusion.js';
 import { assertIsoWithOffset, isoStringWithOffset } from '../util/iso8601.js';
 import {
@@ -174,17 +169,6 @@ function identityStub(event: CaptureEvent): ProjectedMatch {
   };
 }
 
-function sortDesc(events: CaptureEvent[]): CaptureEvent[] {
-  // Same order as storage: timestamp DESC, id DESC.
-  return [...events].sort((a, b) => {
-    if (a.timestamp < b.timestamp) return 1;
-    if (a.timestamp > b.timestamp) return -1;
-    if (a.id < b.id) return 1;
-    if (a.id > b.id) return -1;
-    return 0;
-  });
-}
-
 function eventBytes(event: CaptureEvent): number {
   let bytes =
     Buffer.byteLength(event.id, 'utf8') +
@@ -207,146 +191,40 @@ interface ManifestWindow {
   truncated: boolean;
 }
 
-interface StorageQueryPage {
-  rows: CaptureEvent[];
-  rowLimit: number;
-  resume: QueryFilter['before'];
-  scanBudgetExhausted: boolean;
-}
-
-function isRequestTooLarge(
-  error: unknown,
-  operation: 'query' | 'getByIds',
-): error is StorageBudgetExceededError {
-  return (
-    error instanceof StorageBudgetExceededError &&
-    error.code === 'request_too_large' &&
-    error.operation === operation
-  );
-}
-
-async function hydrateSearchIdBatch(
+async function loadBoundedManifestWindow(
   storage: Storage,
-  ids: readonly string[],
-): Promise<CaptureEvent[]> {
-  if (ids.length === 0) return [];
-  try {
-    return await storage.getByIds(ids);
-  } catch (error) {
-    if (!isRequestTooLarge(error, 'getByIds') || ids.length <= 1) throw error;
-    const middle = Math.floor(ids.length / 2);
-    return [
-      ...(await hydrateSearchIdBatch(storage, ids.slice(0, middle))),
-      ...(await hydrateSearchIdBatch(storage, ids.slice(middle))),
-    ];
-  }
-}
-
-async function hydrateSearchMatches(
-  storage: Storage,
-  ids: readonly string[],
-): Promise<CaptureEvent[]> {
-  const rows: CaptureEvent[] = [];
-  for (let offset = 0; offset < ids.length; offset += STORAGE_GET_BY_IDS_MAX_IDS) {
-    rows.push(
-      ...(await hydrateSearchIdBatch(
-        storage,
-        ids.slice(offset, offset + STORAGE_GET_BY_IDS_MAX_IDS),
-      )),
-    );
-  }
-  return rows;
-}
-
-/** Retries the same keyset page with a smaller row limit when the byte budget rejects it.
- * The caller advances only after a successful page, so no row is skipped. */
-async function queryStoragePage(
-  storage: Storage,
-  filter: QueryFilter,
-  rowLimit = filter.limit ?? SEARCH_SCAN_PAGE_ROWS,
-): Promise<StorageQueryPage> {
-  try {
-    return {
-      rows: sortDesc(await storage.query({ ...filter, limit: rowLimit })),
-      rowLimit,
-      resume: undefined,
-      scanBudgetExhausted: false,
-    };
-  } catch (err) {
-    if (isRequestTooLarge(err, 'query') && rowLimit > 1) {
-      return queryStoragePage(storage, filter, Math.max(1, Math.floor(rowLimit / 2)));
-    }
-    if (!(err instanceof StorageScanBudgetExceededError) || err.order !== 'desc') throw err;
-    if (err.matched_ids.length > SEARCH_SCAN_PAGE_ROWS) {
-      throw new RangeError(
-        `storage scan returned ${err.matched_ids.length} matches for a ${SEARCH_SCAN_PAGE_ROWS}-row page`,
-      );
-    }
-    return {
-      rows: sortDesc(await hydrateSearchMatches(storage, err.matched_ids)),
-      rowLimit,
-      resume: err.resume_cursor,
-      scanBudgetExhausted: true,
-    };
-  }
-}
-
-async function loadBoundedManifestWindow(storage: Storage): Promise<ManifestWindow> {
+  signal: AbortSignal | undefined,
+): Promise<ManifestWindow> {
   const events: CaptureEvent[] = [];
-  let before: QueryFilter['before'];
-  let byteSafePageRows = SEARCH_MANIFEST_PAGE_ROWS;
-  for (let page = 0; page < SEARCH_MANIFEST_MAX_PAGES; page += 1) {
-    const storagePage = await queryStoragePage(
-      storage,
-      {
-        source: GRANOLA_SIGNAL_INDEX_SOURCE,
-        ...(before !== undefined ? { before } : {}),
-      },
-      byteSafePageRows,
-    );
-    byteSafePageRows = Math.min(byteSafePageRows, storagePage.rowLimit);
-    const ordered = storagePage.rows;
-    events.push(...ordered);
-    if (storagePage.scanBudgetExhausted) {
+  const pages = readPages(
+    storage,
+    { source: GRANOLA_SIGNAL_INDEX_SOURCE, limit: SEARCH_MANIFEST_PAGE_ROWS },
+    signal,
+  );
+  for await (const page of pages) {
+    events.push(...page.events);
+    if (events.length >= SEARCH_MANIFEST_PAGE_ROWS * SEARCH_MANIFEST_MAX_PAGES) {
       return { events, truncated: true };
     }
-    if (ordered.length < storagePage.rowLimit) {
-      return { events, truncated: false };
-    }
-    const last = ordered[ordered.length - 1]!;
-    before = { timestamp: last.timestamp, id: last.id };
   }
-  return { events, truncated: true };
+  return { events, truncated: false };
 }
 
-/** Scans keyset pages newest first until the result is full or the range ends. Only
- * matching rows are retained: at most `limitApplied`, or one result's worth of bytes,
- * plus the one further match that proves there is more. */
+/** Reads newest first until the result is full or the range ends. Only matching rows are
+ * retained: at most `limitApplied`, or one result's worth of bytes, plus the one further
+ * match that proves there is more. */
 async function scanPages(
   storage: Storage,
-  baseFilter: QueryFilter,
+  filter: QueryFilter,
   limitApplied: number,
-  pageRows: number,
   predicate: (event: CaptureEvent) => boolean,
   signal: AbortSignal | undefined,
 ): Promise<ScanResult> {
   const matches: CaptureEvent[] = [];
   let matchedBytes = 0;
   let limit = limitApplied;
-  let before = baseFilter.before;
-  let byteSafePageRows = pageRows;
-
-  for (;;) {
-    const page = await queryStoragePage(
-      storage,
-      {
-        ...baseFilter,
-        ...(before !== undefined ? { before } : {}),
-      },
-      byteSafePageRows,
-    );
-    byteSafePageRows = Math.min(byteSafePageRows, page.rowLimit);
-    for (const row of page.rows) {
+  for await (const page of readPages(storage, filter, signal)) {
+    for (const row of page.events) {
       if (!predicate(row)) continue;
       matches.push(row);
       if (matches.length > limit) {
@@ -356,18 +234,8 @@ async function scanPages(
       matchedBytes += eventBytes(row);
       if (matchedBytes > RESULT_BYTE_CEILING) limit = matches.length;
     }
-
-    if (page.scanBudgetExhausted) {
-      before = page.resume;
-    } else {
-      const last = page.rows[page.rows.length - 1];
-      if (last === undefined || page.rows.length < page.rowLimit) {
-        return { matches, next_cursor: null };
-      }
-      before = { timestamp: last.timestamp, id: last.id };
-    }
-    await yieldToEventLoop(signal);
   }
+  return { matches, next_cursor: null };
 }
 
 function metadataMatchValuesContain(expected: MetadataMatchValue, actual: string): boolean {
@@ -500,10 +368,7 @@ export async function searchMemories(
     }
   }
 
-  let before: { timestamp: string; id: string } | undefined;
-  if (cursor !== undefined) {
-    before = decodeCursor(cursor);
-  }
+  const position = cursor !== undefined ? decodeCursor(cursor) : undefined;
 
   const filter: QueryFilter = withFsExclusion({});
   if (source !== undefined) filter.source = source;
@@ -521,7 +386,7 @@ export async function searchMemories(
   filter.exclude_capture_fragments = true;
   if (since !== undefined) filter.since = since;
   if (until !== undefined) filter.until = until;
-  if (before !== undefined) filter.before = before;
+  if (position !== undefined) filter.cursor = position;
   if (storageMetadataMatch !== undefined) filter.metadata_match = storageMetadataMatch;
   if (resolvedRepoPath !== null) {
     filter.project_key = resolvedRepoPath.project_key;
@@ -537,7 +402,7 @@ export async function searchMemories(
   let currentGranolaSignalIds: Set<string> | null = null;
   let manifestWindowTruncated = false;
   if (restrictToCurrentGranolaSignals) {
-    const window = await loadBoundedManifestWindow(storage);
+    const window = await loadBoundedManifestWindow(storage, signal);
     manifestWindowTruncated = window.truncated;
     currentGranolaSignalIds = new Set<string>();
     for (const manifest of resolveCurrentGranolaSignalRuns(window.events).values()) {
@@ -547,13 +412,13 @@ export async function searchMemories(
   // A recency-only request needs no predicate, so its page is sized to the limit plus one.
   const filtersAfterStorage =
     query !== undefined || metadata_match !== undefined || restrictToCurrentGranolaSignals;
+  filter.limit = filtersAfterStorage
+    ? SEARCH_SCAN_PAGE_ROWS
+    : Math.min(limitApplied + 1, SEARCH_SCAN_PAGE_ROWS);
   const { matches: kept, next_cursor } = await scanPages(
     storage,
     filter,
     limitApplied,
-    filtersAfterStorage
-      ? SEARCH_SCAN_PAGE_ROWS
-      : Math.min(limitApplied + 1, SEARCH_SCAN_PAGE_ROWS),
     (event) => {
       if (query !== undefined && !queryMatches(event, query)) return false;
       if (metadata_match !== undefined && !matchesMetadata(event, metadata_match)) return false;

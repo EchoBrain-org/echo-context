@@ -30,7 +30,7 @@ async function assertReplayContract(storage: Storage): Promise<void> {
   );
   expect(enrichedReplay).toBe(first);
   expect(await storage.count()).toBe(1);
-  expect((await storage.getByIds([first]))[0]?.content).toBe(EVENT.content);
+  expect(((await storage.getByIds([first])).events)[0]?.content).toBe(EVENT.content);
 }
 
 describe('append replay dedupe', () => {
@@ -65,7 +65,7 @@ describe('append replay dedupe', () => {
     );
     expect(changedReplay).toBe(first);
     expect(await replayStore.count()).toBe(1);
-    expect((await replayStore.getByIds([first]))[0]?.timestamp).toBe(EVENT.timestamp);
+    expect(((await replayStore.getByIds([first])).events)[0]?.timestamp).toBe(EVENT.timestamp);
     replayStore.close();
   });
 

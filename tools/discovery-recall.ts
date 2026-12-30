@@ -17,7 +17,8 @@ import { findClusters, type FindClustersResult } from '../src/mcp/tools/find-clu
 import { getAtoms, GET_ATOMS_MAX_IDS } from '../src/mcp/tools/get-atoms.js';
 import { searchMemories } from '../src/mcp/tools/search-memories.js';
 import type { CaptureEvent } from '../src/storage/interface.js';
-import { MemoryStorage } from '../src/storage/memory.js';
+import { readPages } from '../src/storage/pages.js';
+import { SqliteStorage } from '../src/storage/sqlite.js';
 
 type Provider = 'codex' | 'claude';
 
@@ -61,7 +62,7 @@ function meta(event: CaptureEvent, key: string): unknown {
 }
 
 async function reachableIds(
-  store: MemoryStorage,
+  store: SqliteStorage,
   params: { since: string; until: string; repo_path?: string },
 ): Promise<{ ids: Set<string>; groups: number; warnings: string[] }> {
   const ids = new Set<string>();
@@ -94,7 +95,7 @@ async function reachableIds(
  * their continuations, plus one follow-up read per turn whose text came back
  * clipped. */
 async function readCost(
-  store: MemoryStorage,
+  store: SqliteStorage,
   ids: string[],
 ): Promise<{ calls: number; clipped: number; missing: number }> {
   let calls = 0;
@@ -115,7 +116,7 @@ async function readCost(
 }
 
 /** Calls a literal search needs before it can say "no match anywhere". */
-async function searchCost(store: MemoryStorage): Promise<number> {
+async function searchCost(store: SqliteStorage): Promise<number> {
   let calls = 0;
   let cursor: string | null | undefined;
   do {
@@ -129,18 +130,11 @@ async function searchCost(store: MemoryStorage): Promise<number> {
   return calls;
 }
 
-/** Every stored event, oldest first. One query returns a bounded page, so
- * walk the keyset until it is empty. */
-async function allEvents(store: MemoryStorage): Promise<CaptureEvent[]> {
+/** Every stored event, oldest first. */
+async function allEvents(store: SqliteStorage): Promise<CaptureEvent[]> {
   const events: CaptureEvent[] = [];
-  let before: { timestamp: string; id: string } | undefined;
-  for (;;) {
-    const page = await store.query(before === undefined ? {} : { before });
-    if (page.length === 0) return events.reverse();
-    events.push(...page);
-    const oldest = page.at(-1)!;
-    before = { timestamp: oldest.timestamp, id: oldest.id };
-  }
+  for await (const page of readPages(store, { order: 'asc' })) events.push(...page.events);
+  return events;
 }
 
 async function runCase(provider: Provider, fileList: string): Promise<CaseReport> {
@@ -164,7 +158,7 @@ async function runCase(provider: Provider, fileList: string): Promise<CaseReport
     copyFileSync(file, target);
     for (const extra of files.slice(1)) copyFileSync(extra, join(dirname(target), basename(extra)));
 
-    const store = new MemoryStorage();
+    const store = new SqliteStorage(':memory:');
     const handle =
       provider === 'codex'
         ? await startCodexExtractor(store, { sessionsPrefix: prefix })

@@ -11,7 +11,6 @@ import { SqliteStorage } from '../../src/storage/sqlite.js';
 import {
   STORAGE_MAX_SCANNED_ROWS,
   STORAGE_PAYLOAD_PAGE_BYTES,
-  StorageScanBudgetExceededError,
 } from '../../src/storage/budgets.js';
 
 function timestampForRank(rank: number): string {
@@ -68,7 +67,7 @@ describe('search_memories bounded storage scan', () => {
     for (const [filter] of query.mock.calls) {
       expect(filter?.limit).toBe(SEARCH_SCAN_PAGE_ROWS);
     }
-    expect(query.mock.calls[1]![0]?.before).toBeDefined();
+    expect(query.mock.calls[1]![0]?.cursor).toBeDefined();
   });
 
   it('scans a long range to its end in one call, one row-limited page at a time', async () => {
@@ -135,26 +134,38 @@ describe('search_memories bounded storage scan', () => {
     expect(result.warnings).toEqual([]);
   });
 
-  it('resumes past an empty storage scan window within the same call', async () => {
+  it('reads full pages again once it is past a run of large rows', async () => {
+    const storage = new TestStorage();
+    const large = 'x'.repeat(STORAGE_PAYLOAD_PAGE_BYTES - 1_024);
+    for (let rank = 0; rank < 9; rank += 1) {
+      await storage.append({ source: 'git:/repo', timestamp: timestampForRank(rank), content: large });
+    }
+    for (let rank = 9; rank < 1_009; rank += 1) {
+      await storage.append({ source: 'git:/repo', timestamp: timestampForRank(rank), content: 'small' });
+    }
+    const query = vi.spyOn(storage, 'query');
+
+    const result = await searchMemories(storage, { query: 'needle' });
+
+    expect(result.matches).toEqual([]);
+    expect(result.next_cursor).toBeNull();
+    // Eight large rows fill the first page by their bytes. The other 1,001
+    // rows are read 128 to a page.
+    expect(query).toHaveBeenCalledTimes(1 + Math.ceil(1_001 / SEARCH_SCAN_PAGE_ROWS));
+  });
+
+  it('reads on past a page that inspected its fill of rows and matched none', async () => {
     const storage = new TestStorage();
     const needleId = await storage.append({
       source: 'git:/needle/repo',
       timestamp: timestampForRank(1),
-      content: 'needle beyond the descriptor window',
+      content: 'needle beyond the first page',
     });
     const queryImpl = storage.query.bind(storage);
     const resume = { timestamp: timestampForRank(0), id: 'resume' };
-    const query = vi.spyOn(storage, 'query').mockImplementation(async (filter) => {
-      if (filter?.before === undefined) {
-        throw new StorageScanBudgetExceededError({
-          order: 'desc',
-          scanned_rows: STORAGE_MAX_SCANNED_ROWS,
-          matched_ids: [],
-          resume_cursor: resume,
-        });
-      }
-      return queryImpl(filter);
-    });
+    const query = vi.spyOn(storage, 'query').mockImplementation(async (filter) =>
+      filter?.cursor === undefined ? { events: [], next: resume } : queryImpl(filter),
+    );
 
     const result = await searchMemories(storage, {
       source_prefix: 'git:/needle',
@@ -166,7 +177,7 @@ describe('search_memories bounded storage scan', () => {
     expect(result.next_cursor).toBeNull();
     expect(result.warnings).toEqual([]);
     expect(query).toHaveBeenCalledTimes(2);
-    expect(query.mock.calls[1]![0]?.before).toEqual(resume);
+    expect(query.mock.calls[1]![0]?.cursor).toEqual(resume);
   });
 
   it('stops between pages when the request is cancelled', async () => {
@@ -191,41 +202,8 @@ describe('search_memories bounded storage scan', () => {
     expect(query).toHaveBeenCalledTimes(1);
   });
 
-  it('hydrates storage-scan matches in bounded exact-fetch chunks', async () => {
+  it('does not load or return raw fragments', async () => {
     const storage = new TestStorage();
-    const ids: string[] = [];
-    for (let rank = 0; rank < 101; rank += 1) {
-      ids.push(
-        await storage.append({
-          source: 'git:/repo',
-          timestamp: timestampForRank(rank),
-          content: `noise-${rank}`,
-        }),
-      );
-    }
-    const resume = { timestamp: timestampForRank(101), id: 'resume' };
-    vi.spyOn(storage, 'query').mockRejectedValueOnce(
-      new StorageScanBudgetExceededError({
-        order: 'desc',
-        scanned_rows: STORAGE_MAX_SCANNED_ROWS,
-        matched_ids: ids,
-        resume_cursor: resume,
-      }),
-    );
-    const getByIds = vi.spyOn(storage, 'getByIds');
-
-    const result = await searchMemories(storage, { query: 'absent', limit: 1 });
-
-    expect(result.matches).toEqual([]);
-    expect(result.next_cursor).toBeNull();
-    expect(getByIds.mock.calls.map(([chunk]) => chunk.length)).toEqual([100, 1]);
-  });
-
-  it.each([
-    ['memory', () => new TestStorage()],
-    ['sqlite', () => new SqliteStorage(':memory:')],
-  ] as const)('does not load or return raw fragments (%s)', async (_name, open) => {
-    const storage = open();
     const blob = 'A'.repeat(STORAGE_PAYLOAD_PAGE_BYTES - 1_024);
     for (let rank = 0; rank < 6; rank += 1) {
       await storage.append({

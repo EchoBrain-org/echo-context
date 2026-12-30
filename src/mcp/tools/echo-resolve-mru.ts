@@ -5,11 +5,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { isInheritedCopy } from '../../normalize/identity.js';
 import type { CaptureEvent, QueryFilter, Storage } from '../../storage/interface.js';
-import {
-  StorageBudgetExceededError,
-  StorageScanBudgetExceededError,
-} from '../../storage/budgets.js';
-import { yieldToEventLoop } from '../util/event-loop.js';
+import { readPages } from '../../storage/pages.js';
 import { withFsExclusion } from '../util/fs-exclusion.js';
 import {
   assertAbsoluteRepoPath,
@@ -48,73 +44,18 @@ export interface EchoResolveMruParams {
 
 const SOURCE_APP_SET = new Set<string>(SOURCE_APP_NAMES);
 
-async function hydrateFirstEligibleMatch(
-  storage: Storage,
-  ids: readonly string[],
-): Promise<CaptureEvent | null> {
-  // One id at a time keeps each payload request byte-safe and preserves storage order.
-  for (const id of ids) {
-    const [row] = await storage.getByIds([id]);
-    if (row !== undefined && !isInheritedCopy(row.metadata)) return row;
-  }
-  return null;
-}
-
-interface MruCandidatePage {
-  rows: CaptureEvent[];
-  rowLimit: number;
-}
-
-/** Fetches a small descending page, halving it at the same cursor when the payload
- * exceeds the byte budget. */
-async function queryMruCandidatePage(
-  storage: Storage,
-  filter: QueryFilter,
-  before: QueryFilter['before'],
-  rowLimit = ECHO_RESOLVE_MRU_PAGE_ROWS,
-): Promise<MruCandidatePage> {
-  try {
-    return {
-      rows: await storage.query({ ...filter, before, limit: rowLimit }),
-      rowLimit,
-    };
-  } catch (error) {
-    if (
-      error instanceof StorageBudgetExceededError &&
-      error.code === 'request_too_large' &&
-      error.operation === 'query' &&
-      rowLimit > 1
-    ) {
-      return queryMruCandidatePage(storage, filter, before, Math.max(1, Math.floor(rowLimit / 2)));
-    }
-    throw error;
-  }
-}
-
-// Newest non-fs eligible row matching the filter.
+// Newest row matching the filter that is not an inherited copy.
 async function newestMatching(
   storage: Storage,
   filter: QueryFilter,
   signal: AbortSignal | undefined,
 ): Promise<CaptureEvent | null> {
-  let before = filter.before;
-  for (;;) {
-    try {
-      const page = await queryMruCandidatePage(storage, filter, before);
-      const eligible = page.rows.find((row) => !isInheritedCopy(row.metadata));
-      if (eligible !== undefined) return eligible;
-      if (page.rows.length < page.rowLimit) return null;
-      const last = page.rows[page.rows.length - 1];
-      if (last === undefined) return null;
-      before = { timestamp: last.timestamp, id: last.id };
-    } catch (error) {
-      if (!(error instanceof StorageScanBudgetExceededError)) throw error;
-      const admitted = await hydrateFirstEligibleMatch(storage, error.matched_ids);
-      if (admitted !== null) return admitted;
-      before = error.resume_cursor;
-    }
-    await yieldToEventLoop(signal);
+  const pages = readPages(storage, { ...filter, limit: ECHO_RESOLVE_MRU_PAGE_ROWS }, signal);
+  for await (const page of pages) {
+    const eligible = page.events.find((row) => !isInheritedCopy(row.metadata));
+    if (eligible !== undefined) return eligible;
   }
+  return null;
 }
 
 async function resolveAppNameEntry(

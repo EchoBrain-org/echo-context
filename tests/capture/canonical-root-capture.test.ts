@@ -34,7 +34,7 @@ import type {
   CaptureEvent,
   EventId,
 } from "../../src/storage/interface.js";
-import { TestStorage } from "../fixtures/storage.js";
+import { allEvents, TestStorage } from "../fixtures/storage.js";
 import {
   resetAllowlist,
   restoreFsPaths,
@@ -190,7 +190,7 @@ describe("canonical_root capture stamping", () => {
     ]);
     await waitFor(async () => (await storage.count()) >= 1);
 
-    const event = (await storage.query({ order: "asc" }))[0]!;
+    const event = (await allEvents(storage, { order: "asc" }))[0]!;
     const metadata = event.metadata as Record<string, unknown>;
     expect(metadata["repo_root"]).toBe(nestedCwd);
     const canonicalRoot = await canonicalizePath(repo);
@@ -218,7 +218,7 @@ describe("canonical_root capture stamping", () => {
     ]);
     await waitFor(async () => (await storage.count()) >= 1);
 
-    const event = (await storage.query({ order: "asc" }))[0]!;
+    const event = (await allEvents(storage, { order: "asc" }))[0]!;
     const metadata = event.metadata as Record<string, unknown>;
     expect(metadata["cwd"]).toBe(repo);
     expect(metadata["repo_root"]).toBe(repo);
@@ -258,7 +258,7 @@ describe("canonical_root capture stamping", () => {
     await waitFor(async () => (await storage.count()) >= 2);
 
     expect(realpathSync(linkedRepo)).toBe(realpathSync(secondRepo));
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     expect(events).toHaveLength(2);
     for (const event of events) {
       expect(event.metadata?.["canonical_root"]).toBe(expectedRoot);
@@ -296,7 +296,7 @@ describe("canonical_root capture stamping", () => {
     await waitFor(async () => (await storage.count()) >= 2);
 
     expect(realpathSync(linkedRepo)).toBe(realpathSync(secondRepo));
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     expect(events).toHaveLength(2);
     for (const event of events) {
       expect(event.metadata?.["canonical_root"]).toBe(expectedRoot);
@@ -330,7 +330,7 @@ describe("canonical_root capture stamping", () => {
     );
     await waitFor(async () => (await storage.count()) >= 1);
 
-    const event = (await storage.query({ order: "asc" }))[0]!;
+    const event = (await allEvents(storage, { order: "asc" }))[0]!;
     const metadata = event.metadata as Record<string, unknown>;
     const resolvedRepoPath = await resolveRepoPath(linkedRepo);
     expect(resolvedRepoPath.project_key).toBe(metadata["project_key"]);

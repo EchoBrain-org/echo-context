@@ -3,12 +3,9 @@
 import { normalizeEvent } from '../../context-adapters/normalization.js';
 import { isInheritedCopy, segmentKey } from '../../normalize/identity.js';
 import type { NormalizedContextEvent } from '../../normalize/types.js';
-import {
-  eventStoredBytes,
-  StorageBudgetExceededError,
-  StorageScanBudgetExceededError,
-} from '../../storage/budgets.js';
+import { eventStoredBytes } from '../../storage/budgets.js';
 import type { CaptureEvent, QueryFilter, Storage } from '../../storage/interface.js';
+import { readPages } from '../../storage/pages.js';
 import {
   buildRecentWorkContext,
   DEFAULT_WINDOW_HOURS,
@@ -20,7 +17,6 @@ import type {
   RecentWorkContextResponse,
   ResponseFormat,
 } from '../../trace/types.js';
-import { yieldToEventLoop } from '../util/event-loop.js';
 import { withFsExclusion } from '../util/fs-exclusion.js';
 import { assertIsoWithOffset } from '../util/iso8601.js';
 import {
@@ -144,79 +140,7 @@ function inspectLogicalCandidate(
   return { inWindow: true, logicalKey: `raw\u0000${event.id}` };
 }
 
-function isRequestTooLarge(
-  error: unknown,
-  operation: 'query' | 'getByIds',
-): error is StorageBudgetExceededError {
-  return (
-    error instanceof StorageBudgetExceededError &&
-    error.code === 'request_too_large' &&
-    error.operation === operation
-  );
-}
-
-interface AdaptiveQueryPage {
-  rows: CaptureEvent[];
-  rowLimit: number;
-}
-
-/** Retries the same keyset boundary with a smaller row limit until a page fits the byte
- * budget. The caller advances only after a successful page, so no row is skipped. */
-async function queryClusterPage(
-  storage: Storage,
-  filter: QueryFilter,
-  rowLimit: number,
-): Promise<AdaptiveQueryPage> {
-  try {
-    return {
-      rows: await storage.query({ ...filter, limit: rowLimit }),
-      rowLimit,
-    };
-  } catch (error) {
-    if (!isRequestTooLarge(error, 'query') || rowLimit <= 1) throw error;
-    return queryClusterPage(storage, filter, Math.max(1, Math.floor(rowLimit / 2)));
-  }
-}
-
 type ClusterInputTruncationReason = 'raw_observations' | 'raw_bytes' | 'storage_pages';
-type ClusterRowConsumer = (
-  rows: readonly CaptureEvent[],
-) => ClusterInputTruncationReason | undefined;
-
-async function hydrateClusterIdBatch(
-  storage: Storage,
-  ids: readonly string[],
-  consume: ClusterRowConsumer,
-): Promise<ClusterInputTruncationReason | undefined> {
-  if (ids.length === 0) return undefined;
-  try {
-    return consume(await storage.getByIds(ids));
-  } catch (error) {
-    if (!isRequestTooLarge(error, 'getByIds') || ids.length <= 1) throw error;
-    const middle = Math.floor(ids.length / 2);
-    const leftReason = await hydrateClusterIdBatch(storage, ids.slice(0, middle), consume);
-    if (leftReason !== undefined) return leftReason;
-    return hydrateClusterIdBatch(storage, ids.slice(middle), consume);
-  }
-}
-
-/** Hydrates matches in byte-budgeted batches so the hydrated set stays under the
- * retained-byte ceiling. */
-async function hydrateClusterMatches(
-  storage: Storage,
-  ids: readonly string[],
-  consume: ClusterRowConsumer,
-): Promise<ClusterInputTruncationReason | undefined> {
-  for (let offset = 0; offset < ids.length; offset += 100) {
-    const reason = await hydrateClusterIdBatch(
-      storage,
-      ids.slice(offset, offset + 100),
-      consume,
-    );
-    if (reason !== undefined) return reason;
-  }
-  return undefined;
-}
 
 function captureEventStoredBytes(event: CaptureEvent): number {
   const encodedMetadata =
@@ -228,12 +152,6 @@ function captureEventStoredBytes(event: CaptureEvent): number {
     content: event.content,
     metadataJson: encodedMetadata,
   });
-}
-
-interface ClusterLaneScan {
-  filter: QueryFilter;
-  order: 'asc' | 'desc';
-  maxPages?: number;
 }
 
 /** Reads cluster input through two lanes: first the indexed `[since, until)` observation
@@ -248,7 +166,6 @@ async function queryClusterEvents(
 ): Promise<ClusterStoragePage> {
   const events: CaptureEvent[] = [];
   const normalized = new Map<CaptureEvent, Normalized>();
-  const seen = new Set<string>();
   const logicalCandidates = new Set<string>();
   const candidateWindow: CandidateWindow = {
     ...(filter.since !== undefined
@@ -260,16 +177,15 @@ async function queryClusterEvents(
   };
   let retainedBytes = 0;
 
-  const appendUnique = (
+  const retain = (
     rows: readonly CaptureEvent[],
   ): ClusterInputTruncationReason | undefined => {
     for (const event of rows) {
-      if (seen.has(event.id)) continue;
+      if (logicalCandidates.size >= requested) break;
       const read = normalizeStored(event);
       const inspection = inspectLogicalCandidate(event, read, candidateWindow);
       // Out-of-window rows are rejected before anything about them is retained.
       if (!inspection.inWindow) continue;
-      seen.add(event.id);
       if (events.length >= CLUSTER_MAX_RAW_OBSERVATIONS) {
         return 'raw_observations';
       }
@@ -288,73 +204,22 @@ async function queryClusterEvents(
   };
 
   const scanLane = async (
-    lane: ClusterLaneScan,
+    lane: QueryFilter,
+    maxPages?: number,
   ): Promise<ClusterInputTruncationReason | undefined> => {
-    let cursor = lane.order === 'desc' ? lane.filter.before : lane.filter.after;
-    let byteSafePageRows = CLUSTER_STORAGE_PAGE_ROWS;
-    const consume: ClusterRowConsumer = appendUnique;
-
-    for (let pages = 0; ; pages += 1) {
-      if (lane.maxPages !== undefined && pages >= lane.maxPages) return 'storage_pages';
-      const remaining = requested - logicalCandidates.size;
-      if (remaining <= 0) return undefined;
-      const pageLimit = Math.min(
-        byteSafePageRows,
-        CLUSTER_STORAGE_PAGE_ROWS,
-        Math.max(remaining, Math.min(requested, 100)),
-      );
-      try {
-        const page = await queryClusterPage(
-          storage,
-          {
-            ...lane.filter,
-            ...(lane.order === 'desc' ? { before: cursor } : { after: cursor }),
-          },
-          pageLimit,
-        );
-        byteSafePageRows = Math.min(byteSafePageRows, page.rowLimit);
-        const truncationReason = consume(page.rows);
-        if (truncationReason !== undefined) {
-          return logicalCandidates.size < requested
-            ? truncationReason
-            : undefined;
-        }
-        if (
-          logicalCandidates.size >= requested ||
-          page.rows.length < page.rowLimit
-        ) {
-          return undefined;
-        }
-        const last = page.rows[page.rows.length - 1];
-        if (last === undefined) return undefined;
-        cursor = { timestamp: last.timestamp, id: last.id };
-      } catch (error) {
-        if (!(error instanceof StorageScanBudgetExceededError)) throw error;
-        const truncationReason = await hydrateClusterMatches(
-          storage,
-          error.matched_ids,
-          consume,
-        );
-        if (truncationReason !== undefined) {
-          return logicalCandidates.size < requested
-            ? truncationReason
-            : undefined;
-        }
-        cursor = error.resume_cursor;
-      }
-      await yieldToEventLoop(signal);
+    const limit = Math.min(CLUSTER_STORAGE_PAGE_ROWS, requested);
+    let pages = 0;
+    for await (const page of readPages(storage, { ...lane, limit }, signal)) {
+      const truncationReason = retain(page.events);
+      if (logicalCandidates.size >= requested) return undefined;
+      if (truncationReason !== undefined) return truncationReason;
+      pages += 1;
+      if (page.next !== null && pages === maxPages) return 'storage_pages';
     }
+    return undefined;
   };
 
-  const onTimeFilter: QueryFilter = {
-    ...filter,
-    order: 'desc',
-  };
-  delete onTimeFilter.after;
-  const onTimeTruncationReason = await scanLane({
-    filter: onTimeFilter,
-    order: 'desc',
-  });
+  const onTimeTruncationReason = await scanLane({ ...filter, order: 'desc' });
 
   let delayedTruncationReason: ClusterInputTruncationReason | undefined;
   if (
@@ -362,19 +227,9 @@ async function queryClusterEvents(
     logicalCandidates.size < requested &&
     filter.until !== undefined
   ) {
-    const delayedFilter: QueryFilter = {
-      ...filter,
-      since: filter.until,
-      order: 'asc',
-    };
-    delete delayedFilter.until;
-    delete delayedFilter.before;
-    delete delayedFilter.after;
-    delayedTruncationReason = await scanLane({
-      filter: delayedFilter,
-      order: 'asc',
-      maxPages: CLUSTER_DELAYED_LANE_MAX_PAGES,
-    });
+    const delayed: QueryFilter = { ...filter, since: filter.until, order: 'asc' };
+    delete delayed.until;
+    delayedTruncationReason = await scanLane(delayed, CLUSTER_DELAYED_LANE_MAX_PAGES);
   }
 
   events.sort(compareCaptureEventsNewestFirst);

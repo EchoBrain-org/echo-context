@@ -10,7 +10,6 @@ import {
   type SearchResult,
 } from '../src/mcp/tools/search-memories.js';
 import {
-  STORAGE_DESCRIPTOR_PAGE_ROWS,
   STORAGE_MAX_SCANNED_ROWS,
   type StorageSelectPageObservation,
 } from '../src/storage/budgets.js';
@@ -20,6 +19,7 @@ import { SqliteStorage } from '../src/storage/sqlite.js';
 // report a null candidate-order probe; the scenario fixture/timing stays the
 // same, which keeps before/after comparisons apples-to-apples.
 const FIXTURE_TIMESTAMP = '2026-08-01T00:00:00.000Z';
+const PROBE_PAGE_ROWS = 256;
 const WARMUP_RUNS = 5;
 const SAMPLE_RUNS = 30;
 
@@ -228,7 +228,7 @@ function probeCandidateOrder(root: string): CandidateOrderProbe | null {
     const columns = db.pragma('table_xinfo(events)') as Array<{ name: string }>;
     if (!columns.some((column) => column.name === 'source_app')) return null;
 
-    const broadFamilyRows = STORAGE_DESCRIPTOR_PAGE_ROWS * 4;
+    const broadFamilyRows = PROBE_PAGE_ROWS * 4;
     const insert = db.prepare(
       `INSERT INTO events (id, source, timestamp, content)
        VALUES (?, ?, ?, 'broad app')`,
@@ -254,7 +254,7 @@ function probeCandidateOrder(root: string): CandidateOrderProbe | null {
                   WHERE source_app = 'codex'
                     AND echo_probe(source) = 1
                   ORDER BY timestamp DESC, id DESC
-                  LIMIT ${STORAGE_DESCRIPTOR_PAGE_ROWS}`;
+                  LIMIT ${PROBE_PAGE_ROWS}`;
     const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{
       detail: string;
     }>;
@@ -262,7 +262,7 @@ function probeCandidateOrder(root: string): CandidateOrderProbe | null {
     const details = plan.map((row) => row.detail);
     const probe: CandidateOrderProbe = {
       broad_family_rows: broadFamilyRows,
-      page_limit: STORAGE_DESCRIPTOR_PAGE_ROWS,
+      page_limit: PROBE_PAGE_ROWS,
       candidate_rows_returned: rows.length,
       candidate_rows_visited: visits,
       uses_expected_index: details.some((detail) =>

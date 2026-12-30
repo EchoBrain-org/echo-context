@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { canonicalizeTimestamp, processCandidate } from '../../src/capture/pipeline.js';
 import { CAPTURED_SOURCES } from '../../src/capture/sources.js';
-import { TestStorage } from '../fixtures/storage.js';
+import { allEvents, TestStorage } from '../fixtures/storage.js';
 import { resetAllowlist } from '../fixtures/allowlist.js';
 import { captureStdout } from '../fixtures/stdout.js';
 
@@ -48,7 +48,7 @@ describe('processCandidate', () => {
       const after = await storage.count();
       expect(after).toBe(before + 1);
 
-      const all = await storage.query({ order: 'asc' });
+      const all = await allEvents(storage, { order: 'asc' });
       expect(all).toHaveLength(1);
       expect(all[0]!.id).toBe(result.id);
       expect(all[0]!.source).toBe('api:github');
@@ -68,7 +68,7 @@ describe('processCandidate', () => {
       );
 
       expect(result.accepted).toBe(true);
-      const [evt] = await storage.query({ order: 'asc' });
+      const [evt] = await allEvents(storage, { order: 'asc' });
       expect(evt!.metadata).toEqual({ repo: 'echo', kind: 'issue' });
     });
 
@@ -84,7 +84,7 @@ describe('processCandidate', () => {
       expect(result.accepted).toBe(true);
       if (!result.accepted) throw new Error('unreachable');
       expect(result.id).not.toBe('caller-supplied-id');
-      const [evt] = await storage.query({ order: 'asc' });
+      const [evt] = await allEvents(storage, { order: 'asc' });
       expect(evt!.id).toBe(result.id);
     });
   });
@@ -160,7 +160,7 @@ describe('processCandidate', () => {
         validEvent({ source: 'api:github', timestamp: '2026-05-08T07:00:00.000Z' }),
         storage,
       );
-      const [evt] = await storage.query();
+      const [evt] = await allEvents(storage);
       expect(evt!.timestamp).toBe('2026-05-08T07:00:00.000Z');
     });
 
@@ -169,7 +169,7 @@ describe('processCandidate', () => {
         validEvent({ source: 'api:github', timestamp: '2026-05-08T14:00:00.000+07:00' }),
         storage,
       );
-      const [evt] = await storage.query();
+      const [evt] = await allEvents(storage);
       expect(evt!.timestamp).toBe('2026-05-08T07:00:00.000Z');
     });
 
@@ -178,7 +178,7 @@ describe('processCandidate', () => {
         validEvent({ source: 'api:github', timestamp: '2026-05-08T00:00:00.000-07:00' }),
         storage,
       );
-      const [evt] = await storage.query();
+      const [evt] = await allEvents(storage);
       expect(evt!.timestamp).toBe('2026-05-08T07:00:00.000Z');
     });
 
@@ -187,7 +187,7 @@ describe('processCandidate', () => {
         validEvent({ source: 'api:github', timestamp: '2026-05-08T00:18:26.123-07:00' }),
         storage,
       );
-      const [evt] = await storage.query();
+      const [evt] = await allEvents(storage);
       expect(evt!.timestamp).toBe('2026-05-08T07:18:26.123Z');
     });
 
@@ -196,7 +196,7 @@ describe('processCandidate', () => {
         validEvent({ source: 'api:github', timestamp: '2026-05-08T07:00:00' }),
         storage,
       );
-      const [evt] = await storage.query();
+      const [evt] = await allEvents(storage);
       expect(evt!.timestamp).toBe('2026-05-08T07:00:00.000Z');
     });
   });

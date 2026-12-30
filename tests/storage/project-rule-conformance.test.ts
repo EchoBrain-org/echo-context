@@ -6,10 +6,10 @@ import {
   rowIsInScope,
   type ProjectScope,
 } from '../../src/project-identity.js';
-import { StorageScanBudgetExceededError } from '../../src/storage/budgets.js';
 import type { QueryFilter } from '../../src/storage/interface.js';
 import { normalizeLegacyProjectRoots } from '../../src/storage/project-filter.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
+import { allEvents } from '../fixtures/storage.js';
 
 // The row-to-project rule is written once, in project-identity.ts. Storage's
 // SQL filter is its only translation. Every combination of the three identity
@@ -62,21 +62,7 @@ interface Row {
 }
 
 async function allMatching(storage: SqliteStorage, filter: QueryFilter): Promise<Set<string>> {
-  const ids = new Set<string>();
-  let before: QueryFilter['before'];
-  for (;;) {
-    try {
-      const page = await storage.query({ ...filter, limit: 200, ...(before ? { before } : {}) });
-      for (const event of page) ids.add(event.id);
-      const last = page.at(-1);
-      if (last === undefined || page.length < 200) return ids;
-      before = { timestamp: last.timestamp, id: last.id };
-    } catch (error) {
-      if (!(error instanceof StorageScanBudgetExceededError)) throw error;
-      for (const id of error.matched_ids) ids.add(id);
-      before = error.resume_cursor;
-    }
-  }
+  return new Set((await allEvents(storage, { ...filter, limit: 200 })).map((event) => event.id));
 }
 
 describe('the row-to-project rule and its SQL translation', () => {
@@ -142,7 +128,7 @@ describe('the row-to-project rule and its SQL translation', () => {
 
   it('normalization reports the project the rule gives, and none where it gives none', async () => {
     for (const row of rows) {
-      const [event] = await storage.getByIds([row.id]);
+      const [event] = (await storage.getByIds([row.id])).events;
       const atom = normalizeEvent(event!);
       expect(atom?.project, JSON.stringify(row.metadata)).toEqual(projectOfRow(row.metadata));
     }

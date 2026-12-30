@@ -4,24 +4,58 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  STORAGE_DEFAULT_ROW_LIMIT,
   STORAGE_DESCRIPTOR_ID_BYTES,
-  STORAGE_DESCRIPTOR_PAGE_ROWS,
   STORAGE_DESCRIPTOR_SOURCE_BYTES,
   STORAGE_DESCRIPTOR_TIMESTAMP_BYTES,
   STORAGE_GET_BY_IDS_MAX_IDS,
-  STORAGE_MAX_DESCRIPTOR_PAGES,
   STORAGE_MAX_ROW_LIMIT,
   STORAGE_MAX_SCANNED_ROWS,
   STORAGE_PAYLOAD_PAGE_BYTES,
-  STORAGE_PAYLOAD_PAGE_ROWS,
   STORAGE_QUERY_STORED_BYTES,
   type StorageSelectPageObservation,
 } from '../../src/storage/budgets.js';
+import type { CaptureEvent, QueryFilter } from '../../src/storage/interface.js';
 import { normalizePathLikeSource } from '../../src/storage/source-match.js';
-import { SqliteStorage } from '../../src/storage/sqlite.js';
+import { buildEventScan, SqliteStorage } from '../../src/storage/sqlite.js';
+import { allEvents } from '../fixtures/storage.js';
 
 function timestampAt(second: number): string {
   return new Date(Date.UTC(2026, 0, 1) + second * 1_000).toISOString();
+}
+
+/** A storage that records what each read inspected and what it loaded. */
+function observed(path: string): {
+  storage: SqliteStorage;
+  inspected: () => number;
+  loaded: () => StorageSelectPageObservation[];
+  reset: () => void;
+} {
+  const observations: StorageSelectPageObservation[] = [];
+  const storage = new SqliteStorage(path, {
+    onSelectPage: (observation) => observations.push(observation),
+  });
+  return {
+    storage,
+    inspected: () =>
+      observations
+        .filter((item) => item.phase === 'descriptor')
+        .reduce((rows, item) => rows + item.rows, 0),
+    loaded: () => observations.filter((item) => item.phase === 'payload'),
+    reset: () => {
+      observations.length = 0;
+    },
+  };
+}
+
+function storedBytes(event: CaptureEvent): number {
+  return (
+    Buffer.byteLength(event.id) +
+    Buffer.byteLength(event.source) +
+    Buffer.byteLength(event.timestamp) +
+    Buffer.byteLength(event.content) +
+    (event.metadata === undefined ? 0 : Buffer.byteLength(JSON.stringify(event.metadata)))
+  );
 }
 
 describe('SqliteStorage hard read budgets', () => {
@@ -83,175 +117,137 @@ describe('SqliteStorage hard read budgets', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('applies a finite default and hard maximum row cap', async () => {
+  it('applies a finite default and hard maximum row cap to a page', async () => {
     const storage = new SqliteStorage(dbPath);
-    expect(await storage.query()).toHaveLength(1_000);
-    expect(await storage.query({ limit: Number.MAX_SAFE_INTEGER })).toHaveLength(
+    const byDefault = await storage.query();
+    expect(byDefault.events).toHaveLength(STORAGE_DEFAULT_ROW_LIMIT);
+    expect(byDefault.next).toEqual({
+      timestamp: byDefault.events.at(-1)!.timestamp,
+      id: byDefault.events.at(-1)!.id,
+    });
+    expect((await storage.query({ limit: Number.MAX_SAFE_INTEGER })).events).toHaveLength(
       STORAGE_MAX_ROW_LIMIT,
     );
+    expect(await storage.query({ limit: 0 })).toEqual({ events: [], next: null });
     storage.close();
   });
 
   it('uses the normalized exact-source index to reach a sparse old path directly', async () => {
-    const observations: StorageSelectPageObservation[] = [];
-    const storage = new SqliteStorage(dbPath, {
-      onSelectPage: (observation) => observations.push(observation),
-    });
-    const rows = await storage.query({ source: 'fs:\\wanted\\session.jsonl', limit: 1 });
-    expect(rows.map((row) => row.id)).toEqual(['wanted']);
-    expect(observations.filter((item) => item.phase === 'descriptor')).toHaveLength(1);
-    expect(observations.find((item) => item.phase === 'descriptor')?.rows).toBe(1);
+    const { storage, inspected } = observed(dbPath);
+    const page = await storage.query({ source: 'fs:\\wanted\\session.jsonl', limit: 1 });
+    expect(page.events.map((row) => row.id)).toEqual(['wanted']);
+    expect(inspected()).toBe(1);
     storage.close();
   });
 
-  it('keeps an arbitrary sparse source-prefix scan bounded and resumable', async () => {
-    const observations: StorageSelectPageObservation[] = [];
-    const storage = new SqliteStorage(dbPath, {
-      onSelectPage: (observation) => observations.push(observation),
-    });
-    let failure: unknown;
-    try {
-      await storage.query({ source_prefix: 'fs:/wanted', limit: 1 });
-    } catch (error) {
-      failure = error;
-    }
-    expect(failure).toMatchObject({
-      code: 'scan_budget_exceeded',
-      scanned_rows: STORAGE_MAX_SCANNED_ROWS,
-      matched_ids: [],
-      order: 'desc',
-    });
-    const resume = (failure as { resume_cursor: { timestamp: string; id: string } })
-      .resume_cursor;
-    expect(observations.filter((item) => item.phase === 'descriptor')).toHaveLength(
-      STORAGE_MAX_DESCRIPTOR_PAGES,
-    );
-    expect(observations.every((item) => item.rows <= STORAGE_DESCRIPTOR_PAGE_ROWS)).toBe(true);
-    expect(observations.filter((item) => item.phase === 'payload')).toHaveLength(0);
+  it('ends a sparse source-prefix scan at the scan budget with a cursor to read on from', async () => {
+    const { storage, inspected, loaded } = observed(dbPath);
+    const first = await storage.query({ source_prefix: 'fs:/wanted', limit: 1 });
+    expect(first.events).toEqual([]);
+    expect(first.next).not.toBeNull();
+    expect(inspected()).toBe(STORAGE_MAX_SCANNED_ROWS);
+    expect(loaded()).toHaveLength(0);
 
     const resumed = await storage.query({
       source_prefix: 'fs:/wanted',
-      before: resume,
+      cursor: first.next!,
       limit: 1,
     });
-    expect(resumed.map((row) => row.id)).toEqual(['wanted']);
+    expect(resumed.events.map((row) => row.id)).toEqual(['wanted']);
     storage.close();
   });
 
   it('uses the app index to reach a sparse old app directly', async () => {
-    const observations: StorageSelectPageObservation[] = [];
-    const storage = new SqliteStorage(dbPath, {
-      onSelectPage: (observation) => observations.push(observation),
-    });
-
-    const rows = await storage.query({
+    const { storage, inspected, loaded } = observed(dbPath);
+    const page = await storage.query({
       source_app: 'codex',
       source_prefix: 'fs:/benchmark-home/.codex/sessions',
       limit: 1,
     });
-
-    expect(rows.map((row) => row.id)).toEqual(['codex-wanted']);
-    expect(observations.filter((item) => item.phase === 'descriptor')).toHaveLength(1);
-    expect(observations.find((item) => item.phase === 'descriptor')?.rows).toBe(2);
-    expect(observations.filter((item) => item.phase === 'payload')).toHaveLength(1);
+    expect(page.events.map((row) => row.id)).toEqual(['codex-wanted']);
+    expect(inspected()).toBe(2);
+    expect(loaded()).toHaveLength(1);
     storage.close();
   });
 
   it('uses the app index to prove an app is absent', async () => {
-    const observations: StorageSelectPageObservation[] = [];
-    const storage = new SqliteStorage(dbPath, {
-      onSelectPage: (observation) => observations.push(observation),
+    const { storage, inspected, loaded } = observed(dbPath);
+    expect(await storage.query({ source_app: 'granola', limit: 1 })).toEqual({
+      events: [],
+      next: null,
     });
-
-    expect(
-      await storage.query({
-        source_app: 'granola',
-        limit: 1,
-      }),
-    ).toEqual([]);
-    expect(observations.filter((item) => item.phase === 'descriptor')).toHaveLength(1);
-    expect(observations.find((item) => item.phase === 'descriptor')?.rows).toBe(0);
-    expect(observations.filter((item) => item.phase === 'payload')).toHaveLength(0);
+    expect(inspected()).toBe(0);
+    expect(loaded()).toHaveLength(0);
     storage.close();
   });
 
-  it('keeps a broad app candidate page on the ordered app index', () => {
-    const planPath = join(dir, 'source-app-plan.db');
-    new SqliteStorage(planPath).close();
-    const db = new Database(planPath);
-    const insert = db.prepare(
-      `INSERT INTO events (id, source, timestamp, content)
-       VALUES (?, ?, ?, 'wide family')`,
-    );
-    const seed = db.transaction(() => {
-      for (let i = 0; i < STORAGE_DESCRIPTOR_PAGE_ROWS * 4; i += 1) {
-        insert.run(
-          `wide-${i.toString().padStart(5, '0')}`,
-          `fs:/home/.codex/sessions/${i}.jsonl`,
-          timestampAt(i),
-        );
-      }
-    });
-    seed();
-
-    let visits = 0;
-    db.function('echo_probe', (source: unknown) => {
-      void source;
-      visits += 1;
-      return 1;
-    });
-    const candidateSql = `SELECT rowid, id, source, timestamp
-                            FROM events
-                           WHERE source_app = 'codex'
-                             AND echo_probe(source) = 1
-                           ORDER BY timestamp DESC, id DESC
-                           LIMIT ${STORAGE_DESCRIPTOR_PAGE_ROWS}`;
-    const plan = db.prepare(`EXPLAIN QUERY PLAN ${candidateSql}`).all() as Array<{
-      detail: string;
-    }>;
-    const rows = db.prepare(candidateSql).all();
-
-    expect(rows).toHaveLength(STORAGE_DESCRIPTOR_PAGE_ROWS);
-    expect(visits).toBe(STORAGE_DESCRIPTOR_PAGE_ROWS);
-    expect(plan.map((row) => row.detail).join('\n')).toMatch(
-      /idx_events_source_app_timestamp_id/,
-    );
-    expect(plan.map((row) => row.detail).join('\n')).not.toMatch(/TEMP B-TREE FOR ORDER BY/);
+  it('steps every query in index order, never sorting the rows it might return', () => {
+    const db = new Database(dbPath, { readonly: true });
+    db.function('echo_path_equals_or_descends_from', { varargs: true }, () => 0);
+    const cursor = { timestamp: timestampAt(10), id: 'noise-00010' };
+    const shapes: Array<[QueryFilter, RegExp]> = [
+      [{}, /idx_events_timestamp_id/],
+      [{ order: 'asc', cursor }, /idx_events_timestamp_id/],
+      [{ since: timestampAt(1), until: timestampAt(9), cursor }, /idx_events_timestamp_id/],
+      [{ source: 'fs:/wanted/session.jsonl', cursor }, /idx_events_source_key_timestamp_id/],
+      [{ source: 'fs:/wanted/session.jsonl', order: 'asc' }, /idx_events_source_key_timestamp_id/],
+      [{ source: 'git:repo', cursor }, /idx_events_source_timestamp_id/],
+      [{ source_app: 'codex', cursor }, /idx_events_source_app_timestamp_id/],
+      [{ source_app: 'codex', order: 'asc', since: timestampAt(1) }, /idx_events_source_app_timestamp_id/],
+      [{ source_prefix: 'fs:/wanted', project_key: 'local:workspace:/wanted' }, /idx_events_timestamp_id/],
+      [
+        { metadata_match: { session_id: 's' }, exclude_metadata_surface: ['fs'], exclude_capture_fragments: true },
+        /idx_events_timestamp_id/,
+      ],
+    ];
+    for (const [filter, index] of shapes) {
+      const scan = buildEventScan(filter);
+      const plan = (
+        db.prepare(`EXPLAIN QUERY PLAN ${scan.sql}`).all(scan.params) as Array<{ detail: string }>
+      )
+        .map((row) => row.detail)
+        .join('\n');
+      expect(plan, JSON.stringify(filter)).toMatch(index);
+      expect(plan, JSON.stringify(filter)).not.toMatch(/TEMP B-TREE/);
+    }
     db.close();
   });
 
-  it('bounds sparse JSON metadata work to the same resumable descriptor window', async () => {
-    const observations: StorageSelectPageObservation[] = [];
-    const storage = new SqliteStorage(dbPath, {
-      onSelectPage: (observation) => observations.push(observation),
-    });
-    let failure: unknown;
-    try {
-      await storage.query({
-        metadata_match: { composer_id: 'wanted' },
-        exclude_metadata_surface: ['fs'],
-        limit: 1,
-      });
-    } catch (error) {
-      failure = error;
-    }
-    expect(failure).toMatchObject({
-      code: 'scan_budget_exceeded',
-      scanned_rows: STORAGE_MAX_SCANNED_ROWS,
-    });
-    const resume = (failure as { resume_cursor: { timestamp: string; id: string } })
-      .resume_cursor;
-    expect(observations.filter((item) => item.phase === 'descriptor')).toHaveLength(
-      STORAGE_MAX_DESCRIPTOR_PAGES,
-    );
-    expect(observations.filter((item) => item.phase === 'payload')).toHaveLength(0);
-    const resumed = await storage.query({
+  it('stops scanning when a page is full', async () => {
+    const { storage, inspected } = observed(dbPath);
+    // The newest row is the only one of its kind: finding the next would
+    // inspect every other row.
+    const page = await storage.query({ metadata_match: { composer_id: 'other-home' }, limit: 1 });
+    expect(page.events.map((row) => row.id)).toEqual(['other-home-codex']);
+    expect(page.next).toEqual({ timestamp: page.events[0]!.timestamp, id: 'other-home-codex' });
+    expect(inspected()).toBe(1);
+    storage.close();
+  });
+
+  it('ends a sparse metadata scan at the scan budget, and says when the range itself ends', async () => {
+    const { storage, inspected, loaded, reset } = observed(dbPath);
+    const filter: QueryFilter = {
       metadata_match: { composer_id: 'wanted' },
       exclude_metadata_surface: ['fs'],
-      before: resume,
       limit: 1,
-    });
-    expect(resumed.map((row) => row.id)).toEqual(['wanted']);
+    };
+    const first = await storage.query(filter);
+    expect(first.events).toEqual([]);
+    expect(first.next).not.toBeNull();
+    expect(inspected()).toBe(STORAGE_MAX_SCANNED_ROWS);
+    expect(loaded()).toHaveLength(0);
+
+    const resumed = await storage.query({ ...filter, cursor: first.next! });
+    expect(resumed.events.map((row) => row.id)).toEqual(['wanted']);
+
+    // 8,195 rows, none matching: one full scan budget, then the three left.
+    reset();
+    const none: QueryFilter = { metadata_match: { composer_id: 'nobody' } };
+    const budget = await storage.query(none);
+    expect(budget).toMatchObject({ events: [] });
+    expect(budget.next).not.toBeNull();
+    expect(await storage.query({ ...none, cursor: budget.next! })).toEqual({ events: [], next: null });
+    expect(inspected()).toBe(STORAGE_MAX_SCANNED_ROWS + 3);
     storage.close();
   });
 
@@ -309,6 +305,13 @@ describe('SqliteStorage hard read budgets', () => {
       operation: 'getByIds',
       field: 'id',
     });
+    await expect(
+      storage.query({ cursor: { timestamp: timestampAt(0), id: 'i'.repeat(STORAGE_DESCRIPTOR_ID_BYTES + 1) } }),
+    ).rejects.toMatchObject({
+      code: 'descriptor_field_too_large',
+      operation: 'query',
+      field: 'id',
+    });
     expect(await storage.count()).toBe(0);
     expect(observations).toHaveLength(0);
     storage.close();
@@ -334,7 +337,7 @@ describe('SqliteStorage hard read budgets', () => {
       timestamp: 'z'.repeat(STORAGE_DESCRIPTOR_TIMESTAMP_BYTES + 1),
     },
   ] as const)(
-    'rejects a legacy oversized $field descriptor before any payload SELECT',
+    'refuses a legacy oversized $field without loading the row',
     async ({ field, id, source, timestamp }) => {
       const poisonPath = join(dir, `legacy-${field}-descriptor.db`);
       new SqliteStorage(poisonPath).close();
@@ -345,17 +348,20 @@ describe('SqliteStorage hard read budgets', () => {
       ).run(id, source, timestamp);
       db.close();
 
-      const observations: StorageSelectPageObservation[] = [];
-      const storage = new SqliteStorage(poisonPath, {
-        onSelectPage: (observation) => observations.push(observation),
-      });
+      const { storage, loaded } = observed(poisonPath);
       await expect(storage.query({ limit: 1 })).rejects.toMatchObject({
         code: 'descriptor_field_too_large',
         operation: 'query',
         field,
       });
-      expect(observations.filter((item) => item.phase === 'descriptor')).toHaveLength(1);
-      expect(observations.filter((item) => item.phase === 'payload')).toHaveLength(0);
+      if (field !== 'id') {
+        await expect(storage.getByIds([id])).rejects.toMatchObject({
+          code: 'descriptor_field_too_large',
+          operation: 'getByIds',
+          field,
+        });
+      }
+      expect(loaded()).toHaveLength(0);
       storage.close();
     },
   );
@@ -413,7 +419,7 @@ describe('SqliteStorage hard read budgets', () => {
     unchanged.close();
   });
 
-  it('never selects a legacy oversized event payload into JS', async () => {
+  it('refuses a stored event over the event budget in a query and in a fetch by id, without loading it', async () => {
     const poisonPath = join(dir, 'legacy-poison.db');
     new SqliteStorage(poisonPath).close();
     const db = new Database(poisonPath);
@@ -422,95 +428,148 @@ describe('SqliteStorage hard read budgets', () => {
        VALUES ('poison', 'git:poison', ?, ?)`,
     ).run(timestampAt(0), 'x'.repeat(STORAGE_PAYLOAD_PAGE_BYTES + 1));
     db.close();
-    const observations: StorageSelectPageObservation[] = [];
-    const storage = new SqliteStorage(poisonPath, {
-      onSelectPage: (observation) => observations.push(observation),
-    });
+    const { storage, loaded } = observed(poisonPath);
     await expect(storage.query({ source: 'git:poison', limit: 1 })).rejects.toMatchObject({
       code: 'event_too_large',
       operation: 'query',
     });
-    expect(observations.filter((item) => item.phase === 'descriptor')).toHaveLength(1);
-    expect(observations.filter((item) => item.phase === 'payload')).toHaveLength(0);
-    storage.close();
-  });
-
-  it('fails explicitly on aggregate stored-byte overflow before any payload SELECT', async () => {
-    const observations: StorageSelectPageObservation[] = [];
-    const storage = new SqliteStorage(':memory:', {
-      onSelectPage: (observation) => observations.push(observation),
-    });
-    const content = 'x'.repeat(Math.floor(STORAGE_QUERY_STORED_BYTES / 9) + 1_024);
-    for (let i = 0; i < 9; i += 1) {
-      await storage.append({ source: 'git:large', timestamp: timestampAt(i), content });
-    }
-    await expect(storage.query({ limit: 9 })).rejects.toMatchObject({
-      code: 'request_too_large',
-      operation: 'query',
-    });
-    expect(observations.filter((item) => item.phase === 'payload')).toHaveLength(0);
-    storage.close();
-  });
-
-  it('fails a fetch by id on aggregate stored-byte overflow before any payload SELECT', async () => {
-    const observations: StorageSelectPageObservation[] = [];
-    const storage = new SqliteStorage(':memory:', {
-      onSelectPage: (observation) => observations.push(observation),
-    });
-    const content = 'x'.repeat(Math.floor(STORAGE_QUERY_STORED_BYTES / 9) + 1_024);
-    const ids: string[] = [];
-    for (let i = 0; i < 9; i += 1) {
-      ids.push(await storage.append({ source: 'git:large', timestamp: timestampAt(i), content }));
-    }
-    expect(await storage.getByIds(ids.slice(0, 8))).toHaveLength(8);
-    observations.length = 0;
-
-    await expect(storage.getByIds(ids)).rejects.toMatchObject({
-      code: 'request_too_large',
+    await expect(storage.getByIds(['poison'])).rejects.toMatchObject({
+      code: 'event_too_large',
       operation: 'getByIds',
     });
-    expect(observations.filter((item) => item.phase === 'payload')).toHaveLength(0);
+    expect(loaded()).toHaveLength(0);
     storage.close();
   });
 
-  it('bounds every query/getByIds payload page by rows and stored bytes', async () => {
-    const observations: StorageSelectPageObservation[] = [];
-    const storage = new SqliteStorage(':memory:', {
-      onSelectPage: (observation) => observations.push(observation),
-    });
-    const ids: string[] = [];
-    for (let i = 0; i < 70; i += 1) {
-      ids.push(
-        await storage.append({
-          source: 'git:paged',
-          timestamp: timestampAt(i),
-          content: 'x'.repeat(60 * 1_024),
-        }),
-      );
-    }
-    expect(await storage.query({ limit: 70 })).toHaveLength(70);
-    expect(await storage.getByIds(ids)).toHaveLength(70);
-
-    const payloadPages = observations.filter((item) => item.phase === 'payload');
-    expect(new Set(payloadPages.map((item) => item.operation))).toEqual(
-      new Set(['query', 'getByIds']),
+  describe('events that together exceed a page', () => {
+    // Eight events of exactly the event budget fill a page to its last byte.
+    const source = 'git:large';
+    const idBytes = 36;
+    const content = 'x'.repeat(
+      STORAGE_PAYLOAD_PAGE_BYTES - idBytes - source.length - timestampAt(0).length,
     );
-    for (const page of payloadPages) {
-      expect(page.rows).toBeLessThanOrEqual(STORAGE_PAYLOAD_PAGE_ROWS);
-      expect(page.stored_bytes).toBeLessThanOrEqual(STORAGE_PAYLOAD_PAGE_BYTES);
-    }
-    storage.close();
+    let storage: SqliteStorage;
+    let loaded: () => StorageSelectPageObservation[];
+    let reset: () => void;
+    const ids: string[] = [];
+
+    beforeAll(async () => {
+      ({ storage, loaded, reset } = observed(':memory:'));
+      for (let i = 0; i < 9; i += 1) {
+        ids.push(await storage.append({ source, timestamp: timestampAt(i), content }));
+      }
+    });
+    afterAll(() => storage.close());
+
+    it.each(['desc', 'asc'] as const)(
+      'a %s page holds what fits its byte budget and the next page has the rest',
+      async (order) => {
+        reset();
+        const expected = order === 'asc' ? ids : [...ids].reverse();
+        const first = await storage.query({ order, limit: 9 });
+        expect(first.events.map((event) => event.id)).toEqual(expected.slice(0, 8));
+        expect(first.events.reduce((bytes, event) => bytes + storedBytes(event), 0)).toBe(
+          STORAGE_QUERY_STORED_BYTES,
+        );
+        expect(first.next).toEqual({ timestamp: first.events[7]!.timestamp, id: expected[7] });
+
+        const rest = await storage.query({ order, limit: 9, cursor: first.next! });
+        expect(rest.events.map((event) => event.id)).toEqual(expected.slice(8));
+        expect(rest.next).toBeNull();
+        for (const page of loaded()) {
+          expect(page.stored_bytes).toBeLessThanOrEqual(STORAGE_QUERY_STORED_BYTES);
+        }
+      },
+    );
+
+    it('a fetch by id returns what fits its byte budget and says which ids remain', async () => {
+      reset();
+      const request = [ids[3]!, 'missing', ids[3]!, ...ids, ids[0]!];
+      const first = await storage.getByIds(request);
+      // ids[3] is read once however often it is asked for, so eight distinct
+      // events fit: ids[3] and ids[0..7].
+      expect(first.events.map((event) => event.id)).toEqual([ids[3], ids[3], ...ids.slice(0, 8)]);
+      expect(first.remaining).toEqual([ids[8], ids[0]]);
+      const rest = await storage.getByIds(first.remaining);
+      expect(rest.events.map((event) => event.id)).toEqual([ids[8], ids[0]]);
+      expect(rest.remaining).toEqual([]);
+      for (const page of loaded()) {
+        expect(page.stored_bytes).toBeLessThanOrEqual(STORAGE_QUERY_STORED_BYTES);
+      }
+    });
   });
 
-  it('rejects oversized getByIds input before issuing any SELECT', async () => {
-    const observations: StorageSelectPageObservation[] = [];
-    const storage = new SqliteStorage(':memory:', {
-      onSelectPage: (observation) => observations.push(observation),
-    });
+  it.each(['desc', 'asc'] as const)(
+    'pages every matching row exactly once (%s), through shared timestamps, large rows and rows stored between pages',
+    async (order) => {
+      const storage = new SqliteStorage(':memory:');
+      const large = 'x'.repeat(3 * 1024 * 1024);
+      const stored: Array<{ id: string; timestamp: string }> = [];
+      const add = async (second: number, kind: string, content = 'small'): Promise<void> => {
+        const timestamp = timestampAt(second);
+        const id = await storage.append({
+          source: 'git:paged',
+          timestamp,
+          content,
+          metadata: { session_id: kind },
+        });
+        if (kind === 'wanted') stored.push({ id, timestamp });
+      };
+      // Three timestamps of 120 rows each; a third of the rows match, and
+      // thirty of those are large enough that eleven fill a page.
+      for (let n = 0; n < 360; n += 1) {
+        const wanted = n % 3 === 0;
+        await add(Math.floor(n / 120), wanted ? 'wanted' : 'other', wanted && n % 36 === 0 ? large : 'small');
+      }
+      const inOrder = (): string[] =>
+        [...stored]
+          .sort((a, b) => {
+            const byTime = a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1 : 0;
+            const byId = a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+            return (byTime !== 0 ? byTime : byId) * (order === 'asc' ? 1 : -1);
+          })
+          .map((row) => row.id);
+      const before = inOrder();
+
+      const filter: QueryFilter = { order, limit: 7, metadata_match: { session_id: 'wanted' } };
+      const seen: string[] = [];
+      let pages = 0;
+      let cursor: QueryFilter['cursor'];
+      for (;;) {
+        const page = await storage.query(cursor === undefined ? filter : { ...filter, cursor });
+        expect(page.events.length).toBeLessThanOrEqual(7);
+        expect(page.events.reduce((bytes, event) => bytes + storedBytes(event), 0)).toBeLessThanOrEqual(
+          STORAGE_QUERY_STORED_BYTES,
+        );
+        seen.push(...page.events.map((event) => event.id));
+        pages += 1;
+        if (pages === 3) {
+          // Stored between pages: one row behind the cursor, one at the
+          // cursor's own timestamp, one ahead of everything read so far.
+          await add(order === 'asc' ? -1 : 3, 'wanted');
+          await add(order === 'asc' ? 0 : 2, 'wanted');
+          await add(order === 'asc' ? 3 : -1, 'wanted');
+        }
+        if (page.next === null) break;
+        cursor = page.next;
+      }
+
+      const [behind, tied, ahead] = stored.slice(-3).map((row) => row.id);
+      expect(new Set(seen).size).toBe(seen.length);
+      expect(seen.filter((id) => id !== tied && id !== ahead)).toEqual(before);
+      expect(seen.at(-1)).toBe(ahead);
+      expect(seen).not.toContain(behind);
+      expect((await allEvents(storage, filter)).map((event) => event.id)).toEqual(inOrder());
+      storage.close();
+    },
+  );
+
+  it('rejects oversized getByIds input before reading anything', async () => {
+    const { storage, inspected } = observed(':memory:');
     await expect(
       storage.getByIds(Array.from({ length: STORAGE_GET_BY_IDS_MAX_IDS + 1 }, (_, i) => `${i}`)),
     ).rejects.toThrow(/at most 100 ids/);
-    expect(observations).toHaveLength(0);
+    expect(inspected()).toBe(0);
     storage.close();
   });
 });

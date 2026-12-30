@@ -22,7 +22,7 @@ import {
   MAX_SEGMENT_TEXT_CHARS,
 } from "../../../src/capture/extractors/_shared.js";
 import type { CaptureEvent, EventId } from "../../../src/storage/interface.js";
-import { TestStorage } from "../../fixtures/storage.js";
+import { allEvents, TestStorage } from "../../fixtures/storage.js";
 import {
   resetAllowlist,
   restoreFsPaths,
@@ -1554,7 +1554,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     handle = await startClaudeCodeExtractor(storage, { projectsPrefix });
     await waitFor(async () => (await storage.count()) >= 1);
 
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     expect(events).toHaveLength(1);
     expect(events[0]!.source).toBe(`fs:${path}`);
   });
@@ -1599,7 +1599,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     handle = await startClaudeCodeExtractor(storage, { projectsPrefix });
     await handle.initialCatchUp;
 
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     expect(events.map((event) => event.content)).toEqual([
       "USER: Q1\n\nASSISTANT: A1",
       "USER: Q2\n\nASSISTANT: A2",
@@ -1634,7 +1634,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
       MAX_JSONL_READ_BYTES - 10 - Buffer.byteLength(lines("")),
     );
     writeFileSync(path, lines(answer));
-    const stored = () => flaky.query({ order: "asc", limit: 500 });
+    const stored = () => allEvents(flaky, { order: "asc", limit: 500 });
     const checkpointOf = () =>
       flaky.getCaptureCheckpoint({ extractor: "claude_code", resource: path });
 
@@ -1724,7 +1724,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     const firstSegment = `USER: oversized question\n\nASSISTANT: ${huge}\n\n${huge}`;
     const firstSegmentEnd = oversizedBytes.lastIndexOf("\n", -2) + 1;
     const query = () =>
-      flaky.query({ source: `fs:${path}`, order: "asc", limit: 500 });
+      allEvents(flaky, { source: `fs:${path}`, order: "asc", limit: 500 });
     const checkpointOf = () =>
       flaky.getCaptureCheckpoint({ extractor: "claude_code", resource: path });
 
@@ -1816,7 +1816,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
       userText("s1", "u1", "Q1", "2026-04-30T10:00:00Z"),
       assistantText("s1", "a1", "partial answer", "2026-04-30T10:00:01Z"),
     ]);
-    const query = () => flaky.query({ source: `fs:${path}`, order: "asc" });
+    const query = () => allEvents(flaky, { source: `fs:${path}`, order: "asc" });
 
     // A file still being written keeps its open turn unread.
     const flaky = new AppendThenFailStorage("partial answer");
@@ -1906,7 +1906,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
       state: "healthy",
       errorCount: 0,
     });
-    const events = await storage.query({
+    const events = await allEvents(storage, {
       source: `fs:${path}`,
       order: "asc",
       limit: 500,
@@ -1944,7 +1944,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     await handle.initialCatchUp;
     expect(
       (
-        await storage.query({ source: `fs:${path}`, order: "asc", limit: 500 })
+        await allEvents(storage, { source: `fs:${path}`, order: "asc", limit: 500 })
       ).map((event) => event.id),
     ).toEqual(ids);
   }, 20_000);
@@ -1960,7 +1960,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     ]);
     await waitFor(async () => (await storage.count()) >= 1);
 
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     expect(events).toHaveLength(1);
     const evt = events[0]!;
     expect(evt.source).toBe(`fs:${path}`);
@@ -2026,7 +2026,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     // The unanswered prompt is stored, the unanswered injected line is
     // dropped; neither path may put the text in a log line.
     expect(
-      (await storage.query({ order: "asc" })).map((event) => event.content),
+      (await allEvents(storage, { order: "asc" })).map((event) => event.content),
     ).toEqual([
       `USER: ${sentinel}\n\nASSISTANT: `,
       "USER: safe prompt\n\nASSISTANT: safe answer",
@@ -2075,7 +2075,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     // would skip this replacement. Persisted identity must force a replay.
     handle = await startClaudeCodeExtractor(storage, { projectsPrefix });
     await waitFor(async () => (await storage.count()) >= 3);
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     expect(
       events.some((event) => event.content === "USER: Q1\n\nASSISTANT: A1"),
     ).toBe(true);
@@ -2107,7 +2107,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     handle = await startClaudeCodeExtractor(storage, { projectsPrefix });
     await waitFor(async () => (await storage.count()) === 2);
 
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     expect(
       events.filter((event) => event.content === "USER: Q1\n\nASSISTANT: A1"),
     ).toHaveLength(1);
@@ -2146,12 +2146,12 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
 
     handle = await startClaudeCodeExtractor(storage, { projectsPrefix });
     await waitFor(async () =>
-      (await storage.query({ order: "asc" })).some(
+      (await allEvents(storage, { order: "asc" })).some(
         (event) => event.content === "USER: NEW2\n\nASSISTANT: A2",
       ),
     );
 
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     const first = events.filter(
       (event) => event.content === "USER: Q1\n\nASSISTANT: A1",
     );
@@ -2186,7 +2186,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
 
     handle = await startClaudeCodeExtractor(storage, { projectsPrefix });
     await waitFor(async () =>
-      (await storage.query({ order: "asc" })).some((event) =>
+      (await allEvents(storage, { order: "asc" })).some((event) =>
         event.content.startsWith("USER: NEW"),
       ),
     );
@@ -2224,7 +2224,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     handle = await startClaudeCodeExtractor(storage, { projectsPrefix });
     await handle.initialCatchUp;
     await waitFor(async () =>
-      (await storage.query({ order: "asc" })).some((event) =>
+      (await allEvents(storage, { order: "asc" })).some((event) =>
         event.content.startsWith("USER: NEW"),
       ),
     );
@@ -2255,7 +2255,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
 
     handle = await startClaudeCodeExtractor(storage, { projectsPrefix });
     await waitFor(async () =>
-      (await storage.query({ order: "asc" })).some((event) =>
+      (await allEvents(storage, { order: "asc" })).some((event) =>
         event.content.startsWith("USER: NEW"),
       ),
     );
@@ -2306,7 +2306,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
 
     handle = await startClaudeCodeExtractor(storage, { projectsPrefix });
     await waitFor(async () => {
-      const hasNew = (await storage.query({ order: "asc" })).some((event) =>
+      const hasNew = (await allEvents(storage, { order: "asc" })).some((event) =>
         event.content.startsWith("USER: NEW second"),
       );
       const checkpoint = await storage.getCaptureCheckpoint({
@@ -2325,7 +2325,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
         "generation"
       ],
     ).toBe(1);
-    const eventsAfter = await storage.query({ order: "asc" });
+    const eventsAfter = await allEvents(storage, { order: "asc" });
     expect(
       eventsAfter.filter(
         (event) =>
@@ -2390,7 +2390,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     ]);
     await waitFor(async () => (await storage.count()) >= 1);
 
-    const evt = (await storage.query({ order: "asc" }))[0]!;
+    const evt = (await allEvents(storage, { order: "asc" }))[0]!;
     expect((evt.metadata as Record<string, unknown>)["repo_root"]).toBe(
       "/Users/x/proj",
     );
@@ -2452,7 +2452,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     ]);
     await waitFor(async () => (await storage.count()) >= 1);
 
-    const evt = (await storage.query({ order: "asc" }))[0]!;
+    const evt = (await allEvents(storage, { order: "asc" }))[0]!;
     expect(
       (evt.metadata as Record<string, unknown>)["files_referenced"],
     ).toEqual(["/proj/a.ts", "/proj/b.ts", "/proj/lib"]);
@@ -2469,7 +2469,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     ]);
     await waitFor(async () => (await storage.count()) >= 1);
 
-    const evt = (await storage.query({ order: "asc" }))[0]!;
+    const evt = (await allEvents(storage, { order: "asc" }))[0]!;
     expect(evt.metadata as Record<string, unknown>).not.toHaveProperty(
       "files_referenced",
     );
@@ -2499,13 +2499,13 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
       userText("s1", "u4", "Q4"),
     ]);
     await waitFor(async () =>
-      (await storage.query({ order: "asc" })).some(
+      (await allEvents(storage, { order: "asc" })).some(
         (event) =>
           (event.metadata as Record<string, unknown>)["turn_index"] === 2,
       ),
     );
 
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     expect(events).toHaveLength(3);
     // Same-ms timestamps tie-break on id, so index by turn_index.
     const byTurn = new Map(
@@ -2555,7 +2555,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     ]);
     await waitFor(async () => (await storage.count()) >= 2);
 
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     expect(events).toHaveLength(2);
     const fresh = events.find((e) => e.content.includes("Q2"))!;
     expect(fresh.content).toBe("USER: Q2\n\nASSISTANT: A2");
@@ -2580,7 +2580,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
 
     await waitFor(async () => (await storage.count()) >= 1);
 
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     expect(events).toHaveLength(1);
     expect(events[0]!.source).toBe(`fs:${subagentPath}`);
     expect(events[0]!.content).toBe("USER: Q1\n\nASSISTANT: A1");
@@ -2604,7 +2604,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
 
     await waitFor(async () => (await storage.count()) >= 1);
 
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     expect(events).toHaveLength(1);
     expect(events[0]!.source).toBe(`fs:${path}`);
     expect(events[0]!.content).toBe("USER: Q1\n\nASSISTANT: A1");
@@ -2649,7 +2649,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     );
     await waitFor(async () => (await storage.count()) >= 1);
 
-    const evt = (await storage.query({ order: "asc" }))[0]!;
+    const evt = (await allEvents(storage, { order: "asc" }))[0]!;
     const md = evt.metadata as Record<string, unknown>;
     const gs = md["git_state"] as Record<string, unknown>;
     expect(gs).toBeDefined();
@@ -2705,7 +2705,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     );
     await waitFor(async () => (await storage.count()) >= 1);
 
-    const evt = (await storage.query({ order: "asc" }))[0]!;
+    const evt = (await allEvents(storage, { order: "asc" }))[0]!;
     const md = evt.metadata as Record<string, unknown>;
     expect(md["branch"]).toBe("feature/x");
     expect(md["permission_mode"]).toBe("auto");
@@ -2737,7 +2737,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     ]);
     await waitFor(async () => (await flaky.count()) >= 3);
 
-    const events = await flaky.query({ order: "asc" });
+    const events = await allEvents(flaky, { order: "asc" });
     expect(
       events.filter((e) => e.content === "USER: Q1\n\nASSISTANT: A1"),
     ).toHaveLength(1);

@@ -54,6 +54,7 @@ const CLAUDE = 'src/capture/extractors/claude-code.ts';
 const LAUNCHD = 'src/runtime/launchd.ts';
 const SERVER = 'src/mcp/server.ts';
 const SQLITE = 'src/storage/sqlite.ts';
+const PAGES = 'src/storage/pages.ts';
 const CALLS = 'src/mcp/request-log.ts';
 const TURN_META = 'src/capture/extractors/_turn_meta.ts';
 const SEARCH = 'src/mcp/tools/search-memories.ts';
@@ -113,7 +114,10 @@ const REREAD_BY_POSITION = [
 ];
 
 // A scan that never looks at the request's abort signal.
-const SCAN_IGNORES_CANCEL = [atStart('src/mcp/util/event-loop.ts', 'yieldToEventLoop', `${ALWAYS} $0 = undefined;`)];
+const SCAN_IGNORES_CANCEL = [atStart(PAGES, 'readPages', `${ALWAYS} $2 = undefined;`)];
+
+// A read that takes every row, whatever the bytes it already holds.
+const PAGE_TAKES_ANYTHING = [atStart(SQLITE, 'pageTakes', `${ALWAYS} return true;`)];
 
 // Two things keep a re-read from storing history again: a file is known by
 // its inode alone, and a turn already stored for the file is left alone.
@@ -493,38 +497,72 @@ export const GUARANTEES = [
     proof: 'forgets the branch of the oldest directory',
   },
   {
-    id: 'memory-payload-page',
-    rule: 'Stored payloads are fetched a bounded page at a time.',
+    id: 'page-byte-budget',
+    rule: 'A page of a query never holds more than its byte budget.',
     where: AGENTS_MEMORY,
-    violation: [
-      text(SQLITE, 'page.length >= STORAGE_PAYLOAD_PAGE_ROWS ||', 'page.length >= STORAGE_PAYLOAD_PAGE_ROWS * 1_000_000 ||'),
-    ],
+    violation: PAGE_TAKES_ANYTHING,
     tests: [BUDGETS],
-    proof: 'bounds every query/getByIds payload page',
+    proof: 'page holds what fits its byte budget and the next page has the rest',
   },
   {
-    id: 'memory-query-bytes',
-    rule: 'One query reads a bounded number of stored bytes.',
+    id: 'fetch-byte-budget',
+    rule: 'A fetch by id never returns more than its byte budget, and says which ids it left.',
+    where: AGENTS_MEMORY,
+    violation: PAGE_TAKES_ANYTHING,
+    tests: [BUDGETS],
+    proof: 'a fetch by id returns what fits its byte budget and says which ids remain',
+  },
+  {
+    id: 'event-budget-refused',
+    rule: 'A stored event over the event budget is refused, never loaded, by a query and by a fetch by id.',
     where: AGENTS_MEMORY,
     violation: [
-      text(
+      atStart(
         SQLITE,
-        /\n\s+STORAGE_QUERY_STORED_BYTES\n\s+\) \{\n\s+throw new StorageBudgetExceededError\(\{\n\s+code: "request_too_large",\n\s+operation: "query"/,
-        '\n          Number.MAX_SAFE_INTEGER\n        ) {\n          throw new StorageBudgetExceededError({\n            code: "request_too_large",\n            operation: "query"',
+        'SqliteStorage.loadEvent',
+        `${ALWAYS} return rowToEvent(this.payloadStmt.get($0.event_rowid) as EventRow);`,
       ),
     ],
     tests: [BUDGETS],
-    proof: 'fails explicitly on aggregate stored-byte overflow before any payload SELECT',
+    proof: 'refuses a stored event over the event budget in a query and in a fetch by id',
   },
   {
-    id: 'memory-id-fetch-bytes',
-    rule: 'One fetch by id reads a bounded number of stored bytes.',
+    id: 'page-scan-budget',
+    rule: 'One query inspects a bounded number of rows, then ends its page with a cursor.',
+    where: AGENTS_MEMORY,
+    violation: [atStart(SQLITE, 'scanEnds', `${ALWAYS} $2 = 0;`)],
+    tests: [BUDGETS],
+    proof: 'ends a sparse source-prefix scan at the scan budget with a cursor to read on from',
+  },
+  {
+    id: 'page-full-stops',
+    rule: 'A page that has its rows stops reading; it does not look for the next match.',
+    where: AGENTS_MEMORY,
+    violation: [atStart(SQLITE, 'scanEnds', `${ALWAYS} { if ($0 === $1) { $1 += 1; } }`)],
+    tests: [BUDGETS],
+    proof: 'stops scanning when a page is full',
+  },
+  {
+    id: 'page-exactly-once',
+    rule: 'Paging returns every matching row exactly once, through rows that share a timestamp and rows stored between pages.',
     where: AGENTS_MEMORY,
     violation: [
-      text(SQLITE, 'if (requestedBytes > STORAGE_QUERY_STORED_BYTES) {', 'if (requestedBytes > Number.MAX_SAFE_INTEGER) {'),
+      atStart(
+        SQLITE,
+        'buildEventScan',
+        `if ($0?.cursor !== undefined) { $0 = { ...$0, cursor: { ...$0.cursor, id: $0.order === 'asc' ? '\\uffff' : '' } }; }`,
+      ),
     ],
     tests: [BUDGETS],
-    proof: 'fails a fetch by id on aggregate stored-byte overflow',
+    proof: 'pages every matching row exactly once',
+  },
+  {
+    id: 'page-index-order',
+    rule: 'A query steps rows in index order; it never sorts the rows it might return.',
+    where: AGENTS_MEMORY,
+    violation: [text(SQLITE, 'FROM events e INDEXED BY ${index}', 'FROM events e NOT INDEXED -- ${index}')],
+    tests: [BUDGETS],
+    proof: 'steps every query in index order',
   },
   {
     id: 'memory-request-body',
@@ -571,7 +609,7 @@ export const GUARANTEES = [
     rule: 'A search reads storage a bounded page at a time, however large the limit.',
     where: AGENTS_MEMORY,
     violation: [
-      text(SEARCH, ': Math.min(limitApplied + 1, SEARCH_SCAN_PAGE_ROWS),', ': limitApplied + 1,'),
+      text(SEARCH, ': Math.min(limitApplied + 1, SEARCH_SCAN_PAGE_ROWS);', ': limitApplied + 1;'),
     ],
     tests: [SEARCH_SCAN],
     proof: 'keeps one result of matches, however large the limit',
@@ -608,7 +646,7 @@ export const GUARANTEES = [
     id: 'scan-clusters-delayed-lane',
     rule: 'Looking for late-captured rows reads a bounded number of pages after the window, not the rest of the ledger.',
     where: AGENTS_MEMORY,
-    violation: [text(ENGINE, '      maxPages: CLUSTER_DELAYED_LANE_MAX_PAGES,\n', '')],
+    violation: [text(ENGINE, 'scanLane(delayed, CLUSTER_DELAYED_LANE_MAX_PAGES)', 'scanLane(delayed)')],
     tests: [SCANS],
     proof: 'does not let 4,001 newer observations starve a historical on-time target',
   },

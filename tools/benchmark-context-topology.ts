@@ -3,7 +3,7 @@ import { pathToFileURL } from 'node:url';
 import { findClusters, type FindClustersResult } from '../src/mcp/tools/find-clusters.js';
 import { getAtoms, GET_ATOMS_MAX_IDS } from '../src/mcp/tools/get-atoms.js';
 import type { CaptureEvent } from '../src/storage/interface.js';
-import { MemoryStorage } from '../src/storage/memory.js';
+import { SqliteStorage } from '../src/storage/sqlite.js';
 
 const SINCE = '2026-07-22T10:00:00.000Z';
 const UNTIL = '2026-07-22T14:00:00.000Z';
@@ -41,7 +41,7 @@ const PROJECTS: readonly ProjectFixture[] = [
 ] as const;
 
 export interface ForkStormFixture {
-  store: MemoryStorage;
+  store: SqliteStorage;
   rawObservations: number;
   expectedLogicalTurns: number;
   expectedCollapsedCopies: number;
@@ -166,7 +166,7 @@ export async function buildForkStormFixture(copyMultiplier = 1): Promise<ForkSto
   if (!Number.isInteger(copyMultiplier) || copyMultiplier < 1) {
     throw new RangeError('copyMultiplier must be a positive integer');
   }
-  const store = new MemoryStorage();
+  const store = new SqliteStorage(':memory:');
   let globalTurn = 0;
   let rawObservations = 0;
   let collapsedCopies = 0;
@@ -216,7 +216,7 @@ function percentile(samples: readonly number[], fraction: number): number {
 }
 
 async function hydrateAll(
-  store: MemoryStorage,
+  store: SqliteStorage,
   result: FindClustersResult,
 ): Promise<number> {
   const ids = [...new Set(result.clusters.flatMap((cluster) => cluster.atom_ids))];
@@ -237,7 +237,7 @@ async function hydrateAll(
 }
 
 async function collectGroupedMembership(
-  store: MemoryStorage,
+  store: SqliteStorage,
   result: FindClustersResult,
 ): Promise<{ pages: number; ids: string[] }> {
   const ids: string[] = [];

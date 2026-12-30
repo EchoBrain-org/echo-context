@@ -24,7 +24,7 @@ import {
 } from "../../../src/capture/extractors/_shared.js";
 import { projectLogicalTurns } from "../../../src/normalize/logical-turns.js";
 import type { CaptureEvent, EventId } from "../../../src/storage/interface.js";
-import { TestStorage } from "../../fixtures/storage.js";
+import { allEvents, TestStorage } from "../../fixtures/storage.js";
 import {
   resetAllowlist,
   restoreFsPaths,
@@ -2724,7 +2724,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     handle = await startCodexExtractor(storage, { sessionsPrefix });
     await waitFor(async () => (await storage.count()) >= 1);
 
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     expect(events).toHaveLength(1);
     expect(events[0]!.source).toBe(`fs:${path}`);
   });
@@ -2743,7 +2743,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
 
     await waitFor(async () => (await storage.count()) >= 1);
 
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     expect(events).toHaveLength(1);
     expect(events[0]!.source).toBe(`fs:${path}`);
     expect(events[0]!.content).toBe("USER: q1\n\nASSISTANT: a1");
@@ -2772,7 +2772,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     handle = await startCodexExtractor(storage, { sessionsPrefix });
     await handle.initialCatchUp;
 
-    const events = await storage.query({ source: `fs:${path}`, order: "asc" });
+    const events = await allEvents(storage, { source: `fs:${path}`, order: "asc" });
     const atoms = events.map((event) => {
       const atom = normalizeEvent(event);
       if (atom === null) throw new Error("expected Codex event to normalize");
@@ -2807,7 +2807,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     handle = await startCodexExtractor(storage, { sessionsPrefix });
     await handle.initialCatchUp;
 
-    const events = await storage.query({ source: `fs:${path}`, order: "asc" });
+    const events = await allEvents(storage, { source: `fs:${path}`, order: "asc" });
     const atoms = events.map((event) => {
       const atom = normalizeEvent(event);
       if (atom === null) throw new Error("expected Codex event to normalize");
@@ -2838,7 +2838,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     await handle.initialCatchUp;
     // The same bytes read a second time, as a re-read of the file stores
     // them: one observation of the turn, under another event id.
-    const [first] = await storage.query({ source: `fs:${path}` });
+    const [first] = await allEvents(storage, { source: `fs:${path}` });
     await storage.append({
       source: first!.source,
       timestamp: "2026-07-22T15:00:00Z",
@@ -2846,7 +2846,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
       metadata: { ...first!.metadata, observed_at: "2026-07-22T15:00:00Z" },
     });
 
-    const events = await storage.query({ source: `fs:${path}`, order: "asc" });
+    const events = await allEvents(storage, { source: `fs:${path}`, order: "asc" });
     const atoms = events.map((event) => {
       const atom = normalizeEvent(event);
       if (atom === null) throw new Error("expected Codex event to normalize");
@@ -2889,7 +2889,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     const firstSegment = `USER: oversized question\n\nASSISTANT: ${huge}\n\n${huge}`;
     const firstSegmentEnd = oversizedBytes.lastIndexOf("\n", -2) + 1;
     const query = () =>
-      flaky.query({ source: `fs:${path}`, order: "asc", limit: 500 });
+      allEvents(flaky, { source: `fs:${path}`, order: "asc", limit: 500 });
     const checkpointOf = () =>
       flaky.getCaptureCheckpoint({ extractor: "codex", resource: path });
 
@@ -3006,7 +3006,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
       userMsg("Q1", at(1), turnId),
       assistantMsg("partial answer", at(2), turnId),
     ]);
-    const query = () => flaky.query({ source: `fs:${path}`, order: "asc" });
+    const query = () => allEvents(flaky, { source: `fs:${path}`, order: "asc" });
 
     // A file still being written keeps its open turn unread.
     const flaky = new AppendThenFailStorage("partial answer");
@@ -3095,7 +3095,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
       state: "healthy",
       errorCount: 0,
     });
-    const events = await storage.query({
+    const events = await allEvents(storage, {
       source: `fs:${path}`,
       order: "asc",
       limit: 500,
@@ -3161,7 +3161,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     handle = await startCodexExtractor(storage, { sessionsPrefix });
     await handle.initialCatchUp;
 
-    const events = await storage.query({ source: `fs:${path}`, order: "asc" });
+    const events = await allEvents(storage, { source: `fs:${path}`, order: "asc" });
     expect(events).toHaveLength(1);
     expect(events[0]?.content).toBe(
       "USER: fresh after legacy checkpoint\n\nASSISTANT: captured once",
@@ -3228,7 +3228,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
       userMsg("q2"),
     ]);
     await waitFor(async () => (await storage.count()) >= 1);
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     expect(events).toHaveLength(1);
     const evt = events[0]!;
     expect(evt.source).toBe(`fs:${path}`);
@@ -3278,7 +3278,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     // can make the cold-start scan notice the atomic replacement.
     handle = await startCodexExtractor(storage, { sessionsPrefix });
     await waitFor(async () => (await storage.count()) >= 3);
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     expect(
       events.some((event) => event.content === "USER: Q1\n\nASSISTANT: A1"),
     ).toBe(true);
@@ -3312,7 +3312,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     handle = await startCodexExtractor(storage, { sessionsPrefix });
     await waitFor(async () => (await storage.count()) === 2);
 
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     expect(
       events.filter((event) => event.content === "USER: q1\n\nASSISTANT: a1"),
     ).toHaveLength(1);
@@ -3354,12 +3354,12 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
 
     handle = await startCodexExtractor(storage, { sessionsPrefix });
     await waitFor(async () =>
-      (await storage.query({ order: "asc" })).some(
+      (await allEvents(storage, { order: "asc" })).some(
         (event) => event.content === "USER: NEW2\n\nASSISTANT: a2",
       ),
     );
 
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     const first = events.filter(
       (event) => event.content === "USER: q1\n\nASSISTANT: a1",
     );
@@ -3403,7 +3403,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     await new Promise((resolve) => setTimeout(resolve, 150));
 
     expect(readFileSync(path).length).toBe(initialSize);
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     expect(events.some((event) => event.content.startsWith("USER: NEW"))).toBe(
       true,
     );
@@ -3436,7 +3436,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     handle = await startCodexExtractor(storage, { sessionsPrefix });
     await handle.initialCatchUp;
     await waitFor(async () =>
-      (await storage.query({ order: "asc" })).some((event) =>
+      (await allEvents(storage, { order: "asc" })).some((event) =>
         event.content.startsWith("USER: NEW"),
       ),
     );
@@ -3482,7 +3482,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
 
     handle = await startCodexExtractor(storage, { sessionsPrefix });
     await waitFor(async () =>
-      (await storage.query({ order: "asc" })).some((event) =>
+      (await allEvents(storage, { order: "asc" })).some((event) =>
         event.content.startsWith("USER: NEW"),
       ),
     );
@@ -3570,7 +3570,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
 
     handle = await startCodexExtractor(storage, { sessionsPrefix });
     await waitFor(async () => {
-      const hasNew = (await storage.query({ order: "asc" })).some((event) =>
+      const hasNew = (await allEvents(storage, { order: "asc" })).some((event) =>
         event.content.startsWith("USER: NEW second"),
       );
       const checkpoint = await storage.getCaptureCheckpoint({
@@ -3589,7 +3589,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
         "generation"
       ],
     ).toBe(1);
-    const eventsAfter = await storage.query({ order: "asc" });
+    const eventsAfter = await allEvents(storage, { order: "asc" });
     expect(
       eventsAfter.filter(
         (event) =>
@@ -3609,7 +3609,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     appendJsonl(path, [userMsg("q2"), assistantMsg("a2"), taskComplete()]);
     appendJsonl(path, [userMsg("q3"), assistantMsg("a3"), taskComplete()]);
     await waitFor(async () => (await storage.count()) >= 3, 4000);
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     // Rapid appends can collide on timestamp, so compare as a set.
     expect(new Set(events.map((e) => e.content))).toEqual(
       new Set([
@@ -3653,7 +3653,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
       userMsg("q2"),
     ]);
     await waitFor(async () => (await storage.count()) >= 1);
-    const evt = (await storage.query({ order: "asc" }))[0]!;
+    const evt = (await allEvents(storage, { order: "asc" }))[0]!;
     const md = evt.metadata as Record<string, unknown>;
     expect(md["git"]).toEqual({
       sha: "abc1234deadbeef",
@@ -3716,7 +3716,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     writeJsonl(path, lines);
 
     await waitFor(async () => (await storage.count()) >= 1);
-    const evt = (await storage.query({ order: "asc" }))[0]!;
+    const evt = (await allEvents(storage, { order: "asc" }))[0]!;
     const md = evt.metadata as Record<string, unknown>;
     const calls = md["tool_calls"] as { call_id: string; output: string }[];
     expect(calls.map((call) => call.call_id)).toEqual([
@@ -3781,7 +3781,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     appendJsonl(path, [assistantMsg("a2"), userMsg("q3")]);
     await waitFor(async () => (await storage.count()) >= 2);
 
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     const fresh = events.find((e) => e.content.includes("a2"));
     expect(fresh).toBeDefined();
     const md = fresh!.metadata as Record<string, unknown>;
@@ -3925,7 +3925,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     ]);
     await waitFor(async () => (await storage.count()) >= 2);
 
-    let events = await storage.query({ source: `fs:${path}`, order: "asc" });
+    let events = await allEvents(storage, { source: `fs:${path}`, order: "asc" });
     const firstFresh = events.find((event) =>
       event.content.includes("review complete"),
     );
@@ -3980,7 +3980,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     ]);
     await waitFor(async () => (await storage.count()) >= 3);
 
-    events = await storage.query({ source: `fs:${path}`, order: "asc" });
+    events = await allEvents(storage, { source: `fs:${path}`, order: "asc" });
     expect(events).toHaveLength(3);
     const afterRestart = events.find((event) =>
       event.content.includes("restart verified"),
@@ -4131,7 +4131,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     ]);
     await waitFor(async () => (await storage.count()) >= 2);
 
-    const events = await storage.query({ source: `fs:${path}`, order: "asc" });
+    const events = await allEvents(storage, { source: `fs:${path}`, order: "asc" });
     const fresh = events.find((event) =>
       event.content.includes("captured conservatively"),
     );
@@ -4157,7 +4157,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
       userMsg("q2"),
     ]);
     await waitFor(async () => (await storage.count()) >= 1);
-    const evt = (await storage.query({ order: "asc" }))[0]!;
+    const evt = (await allEvents(storage, { order: "asc" }))[0]!;
     const md = evt.metadata as Record<string, unknown>;
     expect(md["cwd"]).toBe("/Users/x/proj");
     expect(md["repo_root"]).toBe("/Users/x/proj");
@@ -4179,7 +4179,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     appendJsonl(path, [assistantMsg("a3"), userMsg("q4")]);
     await waitFor(async () => (await storage.count()) >= 3);
 
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     expect(events).toHaveLength(3);
     for (const e of events) {
       expect((e.metadata as Record<string, unknown>)["cwd"]).toBe(
@@ -4222,7 +4222,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     appendJsonl(path, [assistantMsg("a2"), userMsg("q3")]);
     await waitFor(async () => (await storage.count()) >= 2);
 
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     const fresh = events.find((e) => e.content.includes("a2"));
     expect(fresh).toBeDefined();
     expect((fresh!.metadata as Record<string, unknown>)["cwd"]).toBe(
@@ -4243,7 +4243,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     appendJsonl(path, [assistantMsg("a2"), userMsg("q3")]);
     await waitFor(async () => (await storage.count()) >= 2);
 
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     expect(events).toHaveLength(2);
     // Same-second timestamps tie-break on id, so identify by
     // metadata.turn_index.
@@ -4290,7 +4290,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     appendJsonl(path, [assistantMsg("new-a"), userMsg("q3")]);
     await waitFor(async () => (await storage.count()) >= 2);
 
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     const fresh = events.find((e) => e.content.includes("new-a"));
     expect(fresh).toBeDefined();
     expect((fresh!.metadata as Record<string, unknown>)["turn_index"]).toBe(1);
@@ -4317,7 +4317,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     appendJsonl(path, [assistantMsg("a3"), userMsg("q4")]);
     await waitFor(async () => (await flaky.count()) >= 3);
 
-    const events = await flaky.query({ order: "asc" });
+    const events = await allEvents(flaky, { order: "asc" });
     expect(
       events.filter((e) => e.content === "USER: q1\n\nASSISTANT: a1"),
     ).toHaveLength(1);

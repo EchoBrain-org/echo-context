@@ -38,7 +38,7 @@ describe('QueryFilter.metadata_match', () => {
         metadata: { composer_id: 'COMP-1', session_id: 'S-X' },
       },
     ]);
-    const got = await store.query({ metadata_match: { composer_id: 'COMP-1' } });
+    const got = (await store.query({ metadata_match: { composer_id: 'COMP-1' } })).events;
     expect(got.map((e) => e.content)).toEqual(['C', 'A']);
   });
 
@@ -63,9 +63,9 @@ describe('QueryFilter.metadata_match', () => {
         metadata: { composer_id: 'COMP-1', session_id: 'S-X' },
       },
     ]);
-    const got = await store.query({
+    const got = (await store.query({
       metadata_match: { composer_id: 'COMP-1', session_id: 'S-X' },
-    });
+    })).events;
     expect(got.map((e) => e.content)).toEqual(['C']);
   });
 
@@ -89,8 +89,8 @@ describe('QueryFilter.metadata_match', () => {
         content: 'B',
       },
     ]);
-    const baseline = await store.query({});
-    const withEmpty = await store.query({ metadata_match: {} });
+    const baseline = (await store.query({})).events;
+    const withEmpty = (await store.query({ metadata_match: {} })).events;
     expect(withEmpty.map((e) => e.content)).toEqual(baseline.map((e) => e.content));
   });
 
@@ -108,7 +108,7 @@ describe('QueryFilter.metadata_match', () => {
         metadata: { composer_id: 'COMP-X' },
       },
     ]);
-    const got = await store.query({ metadata_match: { composer_id: 'COMP-X' } });
+    const got = (await store.query({ metadata_match: { composer_id: 'COMP-X' } })).events;
     expect(got.map((e) => e.content)).toEqual(['has-md']);
   });
 
@@ -183,10 +183,10 @@ describe('QueryFilter.metadata_match', () => {
       },
     ]);
 
-    const got = await store.query({
+    const got = (await store.query({
       project_key: projectKey,
       legacy_project_roots: ['/repo-a/', '/workspace-link'],
-    });
+    })).events;
 
     expect(got.map((event) => event.content)).toEqual([
       'normalized-caller-alias',
@@ -226,19 +226,19 @@ describe('QueryFilter.metadata_match', () => {
       ...poisonedRows,
     ]);
 
-    const exact = await store.query({
+    const exact = (await store.query({
       source,
       project_key: projectKey,
       legacy_project_roots: ['/repo-a'],
       limit: 1,
-    });
+    })).events;
     expect(exact.map((event) => event.content)).toEqual(['metadata-less-legacy']);
 
-    const prefix = await store.query({
+    const prefix = (await store.query({
       source_prefix: 'git:',
       project_key: projectKey,
       legacy_project_roots: ['/repo-a'],
-    });
+    })).events;
     expect(prefix).toEqual([]);
   });
 
@@ -264,10 +264,10 @@ describe('QueryFilter.metadata_match', () => {
       },
     ]);
 
-    const got = await store.query({
+    const got = (await store.query({
       project_key: 'local:workspace:/repo-a',
       legacy_project_roots: ['/repo-a/./'],
-    });
+    })).events;
 
     expect(got.map((event) => event.content)).toEqual(['normalized-descendant']);
   });
@@ -300,14 +300,14 @@ describe('QueryFilter.metadata_match', () => {
       }),
     ]);
 
-    const got = await store.query({
+    const got = (await store.query({
       source,
       project_key: 'local:workspace:/repo-a',
       legacy_project_roots: ['/repo-a'],
-    });
+    })).events;
 
     expect(got.map((event) => event.content)).toEqual(['identity-less-legacy']);
-    expect((await store.getByIds(malformedIds)).map((event) => event.metadata)).toEqual([
+    expect(((await store.getByIds(malformedIds)).events).map((event) => event.metadata)).toEqual([
       { project_key: null, repo_root: '/repo-a' },
       { canonical_root: null, repo_root: '/repo-a' },
       { repo_root: null },
@@ -324,10 +324,10 @@ describe('QueryFilter.metadata_match', () => {
       },
     ]);
 
-    const got = await store.query({
+    const got = (await store.query({
       project_key: 'local:workspace:/repo-a',
       legacy_project_roots: ['/repo-a/', '/repo-a'],
-    });
+    })).events;
     expect(got.map((event) => event.content)).toEqual(['legacy']);
   });
 

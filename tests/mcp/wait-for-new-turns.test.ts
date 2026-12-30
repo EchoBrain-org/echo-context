@@ -127,7 +127,7 @@ describe('wait_for_new_turns — happy path', () => {
       { pollIntervalMs: 50 },
     );
     expect(r.turn_ids).toHaveLength(1);
-    const [atom] = await store.getByIds(r.turn_ids);
+    const [atom] = (await store.getByIds(r.turn_ids)).events;
     expect(atom!.source).toBe('fs:/A');
     expect(r.timed_out).toBe(false);
   });
@@ -143,7 +143,7 @@ describe('wait_for_new_turns — happy path', () => {
       { pollIntervalMs: 50 },
     );
     expect(r.turn_ids).toHaveLength(1);
-    const [atom] = await store.getByIds(r.turn_ids);
+    const [atom] = (await store.getByIds(r.turn_ids)).events;
     expect(atom!.content).toContain('after turn');
   });
 
@@ -157,7 +157,7 @@ describe('wait_for_new_turns — happy path', () => {
       { pollIntervalMs: 50 },
     );
     expect(r.turn_ids).toHaveLength(1);
-    const [atom] = await store.getByIds(r.turn_ids);
+    const [atom] = (await store.getByIds(r.turn_ids)).events;
     expect(atom!.content).toContain('after turn');
   });
 
@@ -360,9 +360,9 @@ describe('wait_for_new_turns — stateless (acceptance #3 — 3 parallel calls w
       waitForNewTurns(store, { sources: ['fs:/C'], since, timeout: 1 }, { pollIntervalMs: 30 }),
     ]);
 
-    const [atomA] = await store.getByIds(rA.turn_ids);
-    const [atomB] = await store.getByIds(rB.turn_ids);
-    const [atomC] = await store.getByIds(rC.turn_ids);
+    const [atomA] = (await store.getByIds(rA.turn_ids)).events;
+    const [atomB] = (await store.getByIds(rB.turn_ids)).events;
+    const [atomC] = (await store.getByIds(rC.turn_ids)).events;
     expect(atomA!.source).toBe('fs:/A');
     expect(atomB!.source).toBe('fs:/B');
     expect(atomC!.source).toBe('fs:/C');
@@ -427,7 +427,7 @@ describe('wait_for_new_turns repo_path (item 037 / AC5)', () => {
       },
       { pollIntervalMs: 30 },
     );
-    const atoms = await store.getByIds(r.turn_ids);
+    const atoms = (await store.getByIds(r.turn_ids)).events;
     expect(atoms.map((a) => a.content)).toEqual(['in repo a']);
   });
 
@@ -465,7 +465,7 @@ describe('wait_for_new_turns repo_path (item 037 / AC5)', () => {
       },
       { pollIntervalMs: 30 },
     );
-    const atoms = await store.getByIds(r.turn_ids);
+    const atoms = (await store.getByIds(r.turn_ids)).events;
     expect(atoms.map((a) => a.content)).toEqual(['normalised']);
   });
 });
@@ -542,7 +542,7 @@ describe('wait_for_new_turns — AC4 IDs-only response shape', () => {
       { pollIntervalMs: 30 },
     );
     expect(w.turn_ids).toEqual([idA, idB]);
-    const atoms = await store.getByIds(w.turn_ids);
+    const atoms = (await store.getByIds(w.turn_ids)).events;
     expect(atoms.map((a) => a.content)).toEqual(['pre-038 body A', 'pre-038 body B']);
   });
 });

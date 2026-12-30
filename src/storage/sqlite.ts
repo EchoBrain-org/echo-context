@@ -11,8 +11,11 @@ import {
   type CaptureCheckpointKey,
   type CaptureEvent,
   type EventId,
+  type EventPage,
+  type EventsById,
   type QueryFilter,
   type Storage,
+  type StorageCursor,
 } from "./interface.js";
 import {
   CAPTURE_CHECKPOINT_CURSOR_BYTES,
@@ -33,17 +36,14 @@ import {
   eventStoredBytes,
   STORAGE_DESCRIPTOR_FIELD_BUDGETS,
   STORAGE_DESCRIPTOR_ID_BYTES,
-  STORAGE_DESCRIPTOR_PAGE_ROWS,
   STORAGE_DESCRIPTOR_SOURCE_BYTES,
   STORAGE_DESCRIPTOR_TIMESTAMP_BYTES,
   STORAGE_GET_BY_IDS_MAX_IDS,
-  STORAGE_MAX_DESCRIPTOR_PAGES,
+  STORAGE_MAX_SCANNED_ROWS,
   STORAGE_PAYLOAD_PAGE_BYTES,
-  STORAGE_PAYLOAD_PAGE_ROWS,
   STORAGE_QUERY_STORED_BYTES,
   StorageBudgetExceededError,
   StorageDescriptorFieldExceededError,
-  StorageScanBudgetExceededError,
   type SqliteStorageOptions,
   type StoragePayloadOperation,
   type StorageSelectPageObservation,
@@ -84,7 +84,9 @@ interface EventRow {
   metadata: string | null;
 }
 
+/** What a read learns of a row before deciding to load it. */
 interface RawEventDescriptor {
+  event_rowid: number;
   id: string | null;
   id_bytes: number;
   source: string | null;
@@ -147,15 +149,6 @@ function assertDescriptorFieldsFit<T extends RawEventDescriptor>(
       });
     }
   }
-}
-
-function assertCursorDescriptorFields(
-  operation: StoragePayloadOperation,
-  cursor: { timestamp: string; id: string } | undefined,
-): void {
-  if (cursor === undefined) return;
-  assertStorageDescriptorField(operation, "timestamp", cursor.timestamp);
-  assertStorageDescriptorField(operation, "id", cursor.id);
 }
 
 function rowToEvent(row: EventRow): CaptureEvent {
@@ -268,37 +261,230 @@ const CAPTURE_CHECKPOINT_COLUMNS = `
 // An embedding stored by an older version stays in its column; nothing reads
 // it, so it is neither loaded nor counted.
 const EVENT_PAYLOAD_COLUMNS = "id, source, timestamp, content, metadata";
-const EVENT_STORED_BYTES_SQL = `(
-  length(CAST(id AS BLOB)) +
-  length(CAST(source AS BLOB)) +
-  length(CAST(timestamp AS BLOB)) +
-  length(CAST(content AS BLOB)) +
-  COALESCE(length(CAST(metadata AS BLOB)), 0)
-)`;
-const QUALIFIED_EVENT_STORED_BYTES_SQL = `(
-  length(CAST(e.id AS BLOB)) +
-  length(CAST(e.source AS BLOB)) +
-  length(CAST(e.timestamp AS BLOB)) +
-  length(CAST(e.content AS BLOB)) +
-  COALESCE(length(CAST(e.metadata AS BLOB)), 0)
-)`;
 
-/** An oversized descriptor crosses into JS only as NULL plus its byte length. */
+/** `octet_length` reads a value's size from the row header, so sizing a row
+ * does not read it. An embedding stored by an older version is never read
+ * and so is not counted. */
 const EVENT_DESCRIPTOR_COLUMNS_SQL = `
-  CASE WHEN length(CAST(id AS BLOB)) <= ${STORAGE_DESCRIPTOR_ID_BYTES} THEN id ELSE NULL END AS id,
-  length(CAST(id AS BLOB)) AS id_bytes,
-  CASE WHEN length(CAST(source AS BLOB)) <= ${STORAGE_DESCRIPTOR_SOURCE_BYTES} THEN source ELSE NULL END AS source,
-  length(CAST(source AS BLOB)) AS source_bytes,
-  CASE WHEN length(CAST(timestamp AS BLOB)) <= ${STORAGE_DESCRIPTOR_TIMESTAMP_BYTES} THEN timestamp ELSE NULL END AS timestamp,
-  length(CAST(timestamp AS BLOB)) AS timestamp_bytes`;
+  rowid AS event_rowid,
+  CASE WHEN octet_length(id) <= ${STORAGE_DESCRIPTOR_ID_BYTES} THEN id ELSE NULL END AS id,
+  octet_length(id) AS id_bytes,
+  CASE WHEN octet_length(source) <= ${STORAGE_DESCRIPTOR_SOURCE_BYTES} THEN source ELSE NULL END AS source,
+  octet_length(source) AS source_bytes,
+  CASE WHEN octet_length(timestamp) <= ${STORAGE_DESCRIPTOR_TIMESTAMP_BYTES} THEN timestamp ELSE NULL END AS timestamp,
+  octet_length(timestamp) AS timestamp_bytes,
+  (
+    octet_length(id) +
+    octet_length(source) +
+    octet_length(timestamp) +
+    octet_length(content) +
+    COALESCE(octet_length(metadata), 0)
+  ) AS stored_bytes`;
 
-const EVENT_CANDIDATE_DESCRIPTOR_COLUMNS_SQL = `
-  CASE WHEN length(CAST(id AS BLOB)) <= ${STORAGE_DESCRIPTOR_ID_BYTES} THEN id ELSE NULL END AS descriptor_id,
-  length(CAST(id AS BLOB)) AS id_bytes,
-  CASE WHEN length(CAST(source AS BLOB)) <= ${STORAGE_DESCRIPTOR_SOURCE_BYTES} THEN source ELSE NULL END AS descriptor_source,
-  length(CAST(source AS BLOB)) AS source_bytes,
-  CASE WHEN length(CAST(timestamp AS BLOB)) <= ${STORAGE_DESCRIPTOR_TIMESTAMP_BYTES} THEN timestamp ELSE NULL END AS descriptor_timestamp,
-  length(CAST(timestamp AS BLOB)) AS timestamp_bytes`;
+/** One query as SQL. The clauses an index can serve are in WHERE; the rest
+ * are a column, so a row that fails them still counts as inspected and the
+ * statement can be stepped a row at a time in index order. */
+export interface EventScan {
+  sql: string;
+  params: Record<string, unknown>;
+  rowLimit: number;
+  /** Decided in JS on the row's source, after SQL. */
+  sourcePrefix: string | undefined;
+}
+
+export function buildEventScan(filter: QueryFilter = {}): EventScan {
+  if (filter.source !== undefined && filter.source_prefix !== undefined) {
+    throw new Error(
+      "QueryFilter.source and source_prefix are mutually exclusive",
+    );
+  }
+  if (filter.source !== undefined) {
+    assertStorageDescriptorField("query", "source", filter.source);
+  }
+  if (filter.source_prefix !== undefined) {
+    assertStorageDescriptorField("query", "source", filter.source_prefix);
+  }
+  if (filter.source_app !== undefined) {
+    assertStorageDescriptorField("query", "source", filter.source_app);
+  }
+  if (filter.since !== undefined) {
+    assertStorageDescriptorField("query", "timestamp", filter.since);
+  }
+  if (filter.until !== undefined) {
+    assertStorageDescriptorField("query", "timestamp", filter.until);
+  }
+  if (
+    filter.project_key === undefined &&
+    filter.legacy_project_roots !== undefined
+  ) {
+    throw new RangeError("QueryFilter.legacy_project_roots requires project_key");
+  }
+  let legacyProjectRoots: string[] = [];
+  let allowIdentityLessLegacyGitSource = false;
+  if (filter.project_key !== undefined) {
+    assertStorageDescriptorField("query", "source", filter.project_key);
+    legacyProjectRoots = normalizeLegacyProjectRoots(
+      filter.project_key,
+      filter.legacy_project_roots,
+    );
+    for (const root of legacyProjectRoots) {
+      assertStorageDescriptorField("query", "source", root);
+    }
+    allowIdentityLessLegacyGitSource =
+      filter.source !== undefined &&
+      isLegacyGitSourceForProject(filter.source, legacyProjectRoots);
+  }
+  if (filter.cursor !== undefined) {
+    assertStorageDescriptorField("query", "timestamp", filter.cursor.timestamp);
+    assertStorageDescriptorField("query", "id", filter.cursor.id);
+  }
+  const rowLimit = cappedStorageRowLimit(filter.limit);
+  const descending = filter.order !== "asc";
+  const clauses: string[] = [];
+  const postFilters: string[] = [];
+  const params: Record<string, unknown> = {};
+  // Naming the index holds the statement to stepping rows in order. Left to
+  // choose, SQLite reads and sorts the whole table for a query with no LIMIT.
+  let index = "idx_events_timestamp_id";
+  if (filter.source_app !== undefined) {
+    index = "idx_events_source_app_timestamp_id";
+    clauses.push("source_app = @source_app");
+    params["source_app"] = filter.source_app;
+  }
+  if (filter.source !== undefined) {
+    const normalizedSource = normalizePathLikeSource(filter.source);
+    if (normalizedSource === null) {
+      index = "idx_events_source_timestamp_id";
+      clauses.push("source = @source");
+      params["source"] = filter.source;
+    } else {
+      index = "idx_events_source_key_timestamp_id";
+      clauses.push("source_key = @source_key");
+      params["source_key"] = normalizedSource;
+    }
+  }
+  if (filter.since !== undefined) {
+    clauses.push("timestamp >= @since");
+    params["since"] = canonicalizeTimestamp(filter.since);
+  }
+  if (filter.until !== undefined) {
+    clauses.push("timestamp < @until");
+    params["until"] = canonicalizeTimestamp(filter.until);
+  }
+  if (filter.cursor !== undefined) {
+    clauses.push(
+      `(timestamp, id) ${descending ? "<" : ">"} (@cursor_timestamp, @cursor_id)`,
+    );
+    params["cursor_timestamp"] = filter.cursor.timestamp;
+    params["cursor_id"] = filter.cursor.id;
+  }
+  if (filter.metadata_match !== undefined) {
+    // Keys are checked against the whitelist before being written into the SQL
+    // text; values are always bound.
+    for (const key of Object.keys(filter.metadata_match)) {
+      if (!METADATA_MATCH_KEY_WHITELIST.has(key)) {
+        throw new Error(
+          `QueryFilter.metadata_match key "${key}" is not on the whitelist (${[
+            ...METADATA_MATCH_KEY_WHITELIST,
+          ].join(", ")})`,
+        );
+      }
+    }
+    // Sorted so the same key set always yields the same SQL text and statement
+    // cache entry.
+    const matchKeys = Object.keys(filter.metadata_match).sort();
+    matchKeys.forEach((key, i) => {
+      const placeholder = `__metadata_match_${i}`;
+      postFilters.push(
+        `json_extract(e.metadata, '$.${key}') = @${placeholder}`,
+      );
+      params[placeholder] = filter.metadata_match![key];
+    });
+  }
+  if (filter.project_key !== undefined) {
+    const legacyRepoRootPredicates = legacyProjectRoots.map((root, index) => {
+      const rootParam = `__legacy_project_root_${index}`;
+      params[rootParam] = root;
+      return `echo_path_equals_or_descends_from(
+                json_extract(e.metadata, '$.repo_root'),
+                @${rootParam}
+              ) = 1`;
+    });
+    const legacyRepoRootMatch =
+      legacyRepoRootPredicates.length === 0
+        ? "0"
+        : `(${legacyRepoRootPredicates.join(" OR ")})`;
+    // `rowIsInScope` in project-identity.ts, in SQL.
+    postFilters.push(
+      `(CASE
+         WHEN json_type(e.metadata, '$.project_key') IS NOT NULL
+           THEN CASE
+             WHEN typeof(json_extract(e.metadata, '$.project_key')) = 'text'
+               AND json_extract(e.metadata, '$.project_key') = @__project_key
+             THEN 1 ELSE 0 END
+         WHEN json_type(e.metadata, '$.canonical_root') IS NOT NULL
+           THEN CASE
+             WHEN typeof(json_extract(e.metadata, '$.canonical_root')) = 'text'
+               AND ('${WORKSPACE_PROJECT_KEY_PREFIX}' || json_extract(e.metadata, '$.canonical_root')) = @__project_key
+             THEN 1 ELSE 0 END
+         WHEN json_type(e.metadata, '$.repo_root') IS NOT NULL
+           THEN CASE
+             WHEN typeof(json_extract(e.metadata, '$.repo_root')) = 'text'
+               AND length(CAST(json_extract(e.metadata, '$.repo_root') AS BLOB)) <= ${STORAGE_DESCRIPTOR_SOURCE_BYTES}
+               AND ${legacyRepoRootMatch}
+             THEN 1 ELSE 0 END
+         ELSE ${allowIdentityLessLegacyGitSource ? "1" : "0"}
+       END) = 1`,
+    );
+    params["__project_key"] = filter.project_key;
+  }
+  if (
+    filter.exclude_metadata_surface !== undefined &&
+    filter.exclude_metadata_surface.length > 0
+  ) {
+    const placeholders: string[] = [];
+    filter.exclude_metadata_surface.forEach((surface, i) => {
+      const key = `__exclude_surface_${i}`;
+      placeholders.push(`@${key}`);
+      params[key] = surface;
+    });
+    postFilters.push(
+      `COALESCE(json_extract(e.metadata, '$.surface'), '') NOT IN (${placeholders.join(", ")})`,
+    );
+  }
+  if (filter.exclude_capture_fragments === true) {
+    postFilters.push(
+      "json_extract(e.metadata, '$.capture_fragment') IS NULL",
+    );
+  }
+  const direction = descending ? "DESC" : "ASC";
+  return {
+    sql: `SELECT ${EVENT_DESCRIPTOR_COLUMNS_SQL},
+                 ${postFilters.length === 0 ? "1" : `(${postFilters.join(" AND ")})`} AS post_filter_matches
+          FROM events e INDEXED BY ${index}
+          ${clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : ""}
+          ORDER BY e.timestamp ${direction}, e.id ${direction}`,
+    params,
+    rowLimit,
+    sourcePrefix:
+      filter.source_prefix !== undefined && filter.source_prefix.length > 0
+        ? filter.source_prefix
+        : undefined,
+  };
+}
+
+/** Whether a query stops reading: its page has its rows, or it has inspected
+ * as many rows as one call may. */
+function scanEnds(held: number, rowLimit: number, inspected: number): boolean {
+  return held === rowLimit || inspected === STORAGE_MAX_SCANNED_ROWS;
+}
+
+/** Whether a read that holds `held` events of `heldBytes` stored bytes takes
+ * one more of `rowBytes`. The first is always taken, so a read that stops
+ * here has moved past where it started. */
+function pageTakes(held: number, heldBytes: number, rowBytes: number): boolean {
+  return held === 0 || heldBytes + rowBytes <= STORAGE_QUERY_STORED_BYTES;
+}
 
 export class SqliteStorage implements Storage {
   private readonly db: Database.Database;
@@ -308,8 +494,9 @@ export class SqliteStorage implements Storage {
   private readonly countStmt: Database.Statement;
   private readonly getCaptureCheckpointStmt: Database.Statement;
   private readonly upsertCaptureCheckpointStmt: Database.Statement;
-  private readonly queryStmtCache = new Map<string, Database.Statement>();
-  private readonly payloadStmtCache = new Map<number, Database.Statement>();
+  private readonly descriptorByIdStmt: Database.Statement;
+  private readonly payloadStmt: Database.Statement;
+  private readonly scanStmtCache = new Map<string, Database.Statement>();
   private readonly onSelectPage:
     ((observation: StorageSelectPageObservation) => void) | undefined;
 
@@ -367,6 +554,12 @@ export class SqliteStorage implements Storage {
       "SELECT 1 FROM events WHERE id = ?",
     );
     this.countStmt = this.db.prepare(`SELECT COUNT(*) AS n FROM events`);
+    this.descriptorByIdStmt = this.db.prepare(
+      `SELECT ${EVENT_DESCRIPTOR_COLUMNS_SQL} FROM events WHERE id = ?`,
+    );
+    this.payloadStmt = this.db.prepare(
+      `SELECT ${EVENT_PAYLOAD_COLUMNS} FROM events WHERE rowid = ?`,
+    );
     this.getCaptureCheckpointStmt = this.db.prepare(
       `SELECT ${CAPTURE_CHECKPOINT_COLUMNS}
        FROM capture_checkpoints
@@ -438,14 +631,23 @@ export class SqliteStorage implements Storage {
     return id;
   }
 
-  private observeSelectPage(observation: StorageSelectPageObservation): void {
-    this.onSelectPage?.(observation);
+  private observeRead(
+    operation: StoragePayloadOperation,
+    inspected: { rows: number; stored_bytes: number },
+    loaded: { rows: number; stored_bytes: number },
+  ): void {
+    if (this.onSelectPage === undefined) return;
+    this.onSelectPage({ operation, phase: "descriptor", ...inspected });
+    if (loaded.rows > 0) {
+      this.onSelectPage({ operation, phase: "payload", ...loaded });
+    }
   }
 
-  private assertPayloadRowFits(
-    descriptor: EventDescriptor,
+  /** Loads one row, or refuses it. The sizes were read without the row. */
+  private loadEvent(
+    descriptor: RawEventDescriptor,
     operation: StoragePayloadOperation,
-  ): void {
+  ): CaptureEvent {
     if (descriptor.stored_bytes > STORAGE_PAYLOAD_PAGE_BYTES) {
       throw new StorageBudgetExceededError({
         code: "event_too_large",
@@ -454,392 +656,54 @@ export class SqliteStorage implements Storage {
         budget_bytes: STORAGE_PAYLOAD_PAGE_BYTES,
       });
     }
+    return rowToEvent(this.payloadStmt.get(descriptor.event_rowid) as EventRow);
   }
 
-  /** Fetch admitted payloads in pages bounded by rows and stored bytes. */
-  private fetchPayloadRows(
-    descriptors: readonly EventDescriptor[],
-    operation: StoragePayloadOperation,
-  ): Map<EventId, EventRow> {
-    const pages: EventDescriptor[][] = [];
-    let page: EventDescriptor[] = [];
-    let pageBytes = 0;
-
-    const flush = (): void => {
-      if (page.length === 0) return;
-      pages.push(page);
-      page = [];
-      pageBytes = 0;
-    };
-
-    for (const descriptor of descriptors) {
-      this.assertPayloadRowFits(descriptor, operation);
-      if (
-        page.length >= STORAGE_PAYLOAD_PAGE_ROWS ||
-        (page.length > 0 &&
-          pageBytes + descriptor.stored_bytes > STORAGE_PAYLOAD_PAGE_BYTES)
-      ) {
-        flush();
-      }
-      page.push(descriptor);
-      pageBytes += descriptor.stored_bytes;
-    }
-    flush();
-
-    const byId = new Map<EventId, EventRow>();
-    pages.forEach((descriptorsInPage, pageIndex) => {
-      let statement = this.payloadStmtCache.get(descriptorsInPage.length);
-      if (statement === undefined) {
-        const placeholders = descriptorsInPage.map(() => "?").join(",");
-        statement = this.db.prepare(
-          `SELECT ${EVENT_PAYLOAD_COLUMNS} FROM events WHERE id IN (${placeholders})`,
-        );
-        this.payloadStmtCache.set(descriptorsInPage.length, statement);
-      }
-      const rows = statement.all(
-        ...descriptorsInPage.map((descriptor) => descriptor.id),
-      ) as EventRow[];
-      const storedBytes = descriptorsInPage.reduce(
-        (total, descriptor) => total + descriptor.stored_bytes,
-        0,
-      );
-      this.observeSelectPage({
-        operation,
-        phase: "payload",
-        rows: rows.length,
-        stored_bytes: storedBytes,
-        page: pageIndex + 1,
-      });
-      for (const row of rows) byId.set(row.id, row);
-    });
-    return byId;
-  }
-
-  private cachedStatement(sql: string): Database.Statement {
-    let statement = this.queryStmtCache.get(sql);
+  async query(filter?: QueryFilter): Promise<EventPage> {
+    const scan = buildEventScan(filter);
+    if (scan.rowLimit === 0) return { events: [], next: null };
+    let statement = this.scanStmtCache.get(scan.sql);
     if (statement === undefined) {
-      statement = this.db.prepare(sql);
-      this.queryStmtCache.set(sql, statement);
-    }
-    return statement;
-  }
-
-  async query(filter?: QueryFilter): Promise<CaptureEvent[]> {
-    if (filter?.source !== undefined && filter?.source_prefix !== undefined) {
-      throw new Error(
-        "QueryFilter.source and source_prefix are mutually exclusive",
-      );
-    }
-    if (filter?.before !== undefined && filter?.order === "asc") {
-      throw new RangeError(
-        'QueryFilter.before is defined for descending queries only; pass order: "desc" or omit it',
-      );
-    }
-    if (filter?.after !== undefined && filter?.order !== "asc") {
-      throw new RangeError(
-        "QueryFilter.after is defined for ascending queries only",
-      );
-    }
-    if (filter?.before !== undefined && filter?.after !== undefined) {
-      throw new RangeError(
-        "QueryFilter.before and after are mutually exclusive",
-      );
-    }
-    if (filter?.source !== undefined) {
-      assertStorageDescriptorField("query", "source", filter.source);
-    }
-    if (filter?.source_prefix !== undefined) {
-      assertStorageDescriptorField("query", "source", filter.source_prefix);
-    }
-    if (filter?.source_app !== undefined) {
-      assertStorageDescriptorField("query", "source", filter.source_app);
-    }
-    if (filter?.since !== undefined) {
-      assertStorageDescriptorField("query", "timestamp", filter.since);
-    }
-    if (filter?.until !== undefined) {
-      assertStorageDescriptorField("query", "timestamp", filter.until);
-    }
-    if (
-      filter?.project_key === undefined &&
-      filter?.legacy_project_roots !== undefined
-    ) {
-      throw new RangeError("QueryFilter.legacy_project_roots requires project_key");
-    }
-    let legacyProjectRoots: string[] = [];
-    let allowIdentityLessLegacyGitSource = false;
-    if (filter?.project_key !== undefined) {
-      assertStorageDescriptorField("query", "source", filter.project_key);
-      legacyProjectRoots = normalizeLegacyProjectRoots(
-        filter.project_key,
-        filter.legacy_project_roots,
-      );
-      for (const root of legacyProjectRoots) {
-        assertStorageDescriptorField("query", "source", root);
-      }
-      allowIdentityLessLegacyGitSource =
-        filter.source !== undefined &&
-        isLegacyGitSourceForProject(filter.source, legacyProjectRoots);
-    }
-    assertCursorDescriptorFields("query", filter?.before);
-    assertCursorDescriptorFields("query", filter?.after);
-    const since =
-      filter?.since !== undefined
-        ? canonicalizeTimestamp(filter.since)
-        : undefined;
-    const until =
-      filter?.until !== undefined
-        ? canonicalizeTimestamp(filter.until)
-        : undefined;
-    const rowLimit = cappedStorageRowLimit(filter?.limit);
-    const clauses: string[] = [];
-    const postDescriptorSqlPredicates: string[] = [];
-    const params: Record<string, unknown> = {};
-    // Indexes only bound the candidates; the JS source predicate decides the
-    // result.
-    let jsSourcePredicate: ((source: string) => boolean) | undefined;
-    if (filter?.source !== undefined) {
-      const source = filter.source;
-      const normalizedSource = normalizePathLikeSource(source);
-      if (normalizedSource === null) {
-        clauses.push("source = @source");
-        params["source"] = source;
-      } else {
-        clauses.push("source_key = @source_key");
-        params["source_key"] = normalizedSource;
-      }
-    }
-    if (filter?.source_app !== undefined) {
-      clauses.push("source_app = @source_app");
-      params["source_app"] = filter.source_app;
-    }
-    if (
-      filter?.source_prefix !== undefined &&
-      filter.source_prefix.length > 0
-    ) {
-      const prefix = filter.source_prefix;
-      jsSourcePredicate = (source) => sourceHasPrefix(source, prefix);
-    }
-    if (since !== undefined) {
-      clauses.push("timestamp >= @since");
-      params["since"] = since;
-    }
-    if (until !== undefined) {
-      clauses.push("timestamp < @until");
-      params["until"] = until;
-    }
-    if (filter?.before !== undefined) {
-      clauses.push("(timestamp, id) < (@before_ts, @before_id)");
-      params["before_ts"] = filter.before.timestamp;
-      params["before_id"] = filter.before.id;
-    }
-    if (filter?.after !== undefined) {
-      clauses.push("(timestamp, id) > (@after_ts, @after_id)");
-      params["after_ts"] = filter.after.timestamp;
-      params["after_id"] = filter.after.id;
-    }
-    if (filter?.metadata_match !== undefined) {
-      // Keys are checked against the whitelist before being written into the SQL
-      // text; values are always bound.
-      for (const key of Object.keys(filter.metadata_match)) {
-        if (!METADATA_MATCH_KEY_WHITELIST.has(key)) {
-          throw new Error(
-            `QueryFilter.metadata_match key "${key}" is not on the whitelist (${[
-              ...METADATA_MATCH_KEY_WHITELIST,
-            ].join(", ")})`,
-          );
-        }
-      }
-      // Sorted so the same key set always yields the same SQL text and statement
-      // cache entry.
-      const matchKeys = Object.keys(filter.metadata_match).sort();
-      matchKeys.forEach((key, i) => {
-        const placeholder = `__metadata_match_${i}`;
-        postDescriptorSqlPredicates.push(
-          `json_extract(e.metadata, '$.${key}') = @${placeholder}`,
-        );
-        params[placeholder] = filter.metadata_match![key];
-      });
-    }
-    if (filter?.project_key !== undefined) {
-      const legacyRepoRootPredicates = legacyProjectRoots.map((root, index) => {
-        const rootParam = `__legacy_project_root_${index}`;
-        params[rootParam] = root;
-        return `echo_path_equals_or_descends_from(
-                  json_extract(e.metadata, '$.repo_root'),
-                  @${rootParam}
-                ) = 1`;
-      });
-      const legacyRepoRootMatch =
-        legacyRepoRootPredicates.length === 0
-          ? "0"
-          : `(${legacyRepoRootPredicates.join(" OR ")})`;
-      // `rowIsInScope` in project-identity.ts, in SQL.
-      postDescriptorSqlPredicates.push(
-        `(CASE
-           WHEN json_type(e.metadata, '$.project_key') IS NOT NULL
-             THEN CASE
-               WHEN typeof(json_extract(e.metadata, '$.project_key')) = 'text'
-                 AND json_extract(e.metadata, '$.project_key') = @__project_key
-               THEN 1 ELSE 0 END
-           WHEN json_type(e.metadata, '$.canonical_root') IS NOT NULL
-             THEN CASE
-               WHEN typeof(json_extract(e.metadata, '$.canonical_root')) = 'text'
-                 AND ('${WORKSPACE_PROJECT_KEY_PREFIX}' || json_extract(e.metadata, '$.canonical_root')) = @__project_key
-               THEN 1 ELSE 0 END
-           WHEN json_type(e.metadata, '$.repo_root') IS NOT NULL
-             THEN CASE
-               WHEN typeof(json_extract(e.metadata, '$.repo_root')) = 'text'
-                 AND length(CAST(json_extract(e.metadata, '$.repo_root') AS BLOB)) <= ${STORAGE_DESCRIPTOR_SOURCE_BYTES}
-                 AND ${legacyRepoRootMatch}
-               THEN 1 ELSE 0 END
-           ELSE ${allowIdentityLessLegacyGitSource ? "1" : "0"}
-         END) = 1`,
-      );
-      params["__project_key"] = filter.project_key;
-    }
-    if (
-      filter?.exclude_metadata_surface !== undefined &&
-      filter.exclude_metadata_surface.length > 0
-    ) {
-      const placeholders: string[] = [];
-      filter.exclude_metadata_surface.forEach((surface, i) => {
-        const key = `__exclude_surface_${i}`;
-        placeholders.push(`@${key}`);
-        params[key] = surface;
-      });
-      postDescriptorSqlPredicates.push(
-        `COALESCE(json_extract(e.metadata, '$.surface'), '') NOT IN (${placeholders.join(", ")})`,
-      );
-    }
-    if (filter?.exclude_capture_fragments === true) {
-      postDescriptorSqlPredicates.push(
-        "json_extract(e.metadata, '$.capture_fragment') IS NULL",
-      );
-    }
-    if (rowLimit === 0) return [];
-
-    const order = filter?.order ?? "desc";
-    const orderSql = order === "asc" ? "ASC" : "DESC";
-    const descriptors: EventDescriptor[] = [];
-    const hasPostDescriptorPredicate =
-      jsSourcePredicate !== undefined || postDescriptorSqlPredicates.length > 0;
-    let admittedBytes = 0;
-    let scanCursor: { timestamp: string; id: string } | undefined;
-    let scannedRows = 0;
-
-    for (
-      let page = 1;
-      page <= STORAGE_MAX_DESCRIPTOR_PAGES && descriptors.length < rowLimit;
-      page += 1
-    ) {
-      const pageClauses = [...clauses];
-      const pageParams: Record<string, unknown> = {
-        ...params,
-        __descriptor_limit: STORAGE_DESCRIPTOR_PAGE_ROWS,
-      };
-      if (scanCursor !== undefined) {
-        pageClauses.push(
-          order === "asc"
-            ? "(timestamp, id) > (@__scan_timestamp, @__scan_id)"
-            : "(timestamp, id) < (@__scan_timestamp, @__scan_id)",
-        );
-        pageParams["__scan_timestamp"] = scanCursor.timestamp;
-        pageParams["__scan_id"] = scanCursor.id;
-      }
-      const where =
-        pageClauses.length > 0 ? `WHERE ${pageClauses.join(" AND ")}` : "";
-      const postFilterSql =
-        postDescriptorSqlPredicates.length === 0
-          ? "1"
-          : `CASE WHEN ${postDescriptorSqlPredicates.join(" AND ")} THEN 1 ELSE 0 END`;
-      // Non-indexable JSON predicates run only after the keyset page has selected
-      // its bounded candidates. Payload columns stay inside SQLite until admission.
-      const sql = `WITH candidate_rows AS MATERIALIZED (
-                     SELECT rowid AS event_rowid,
-                            ${EVENT_CANDIDATE_DESCRIPTOR_COLUMNS_SQL}
-                     FROM events
-                     ${where}
-                     ORDER BY events.timestamp ${orderSql}, events.id ${orderSql}
-                     LIMIT @__descriptor_limit
-                   )
-                   SELECT c.descriptor_id AS id, c.id_bytes,
-                          c.descriptor_source AS source, c.source_bytes,
-                          c.descriptor_timestamp AS timestamp, c.timestamp_bytes,
-                          ${QUALIFIED_EVENT_STORED_BYTES_SQL} AS stored_bytes,
-                          ${postFilterSql} AS post_filter_matches
-                   FROM candidate_rows c
-                   JOIN events e ON e.rowid = c.event_rowid
-                   ORDER BY e.timestamp ${orderSql}, e.id ${orderSql}`;
-      const pageRows = this.cachedStatement(sql).all(
-        pageParams,
-      ) as RawEventDescriptor[];
-      scannedRows += pageRows.length;
-      this.observeSelectPage({
-        operation: "query",
-        phase: "descriptor",
-        rows: pageRows.length,
-        stored_bytes: pageRows.reduce(
-          (total, row) => total + row.stored_bytes,
-          0,
-        ),
-        page,
-      });
-      if (pageRows.length === 0) break;
-
-      for (const descriptor of pageRows) {
-        assertDescriptorFieldsFit(descriptor, "query");
-        if (
-          jsSourcePredicate !== undefined &&
-          !jsSourcePredicate(descriptor.source)
-        )
-          continue;
-        if (descriptor.post_filter_matches !== 1) continue;
-        this.assertPayloadRowFits(descriptor, "query");
-        if (
-          admittedBytes + descriptor.stored_bytes >
-          STORAGE_QUERY_STORED_BYTES
-        ) {
-          throw new StorageBudgetExceededError({
-            code: "request_too_large",
-            operation: "query",
-            stored_bytes: admittedBytes + descriptor.stored_bytes,
-            budget_bytes: STORAGE_QUERY_STORED_BYTES,
-          });
-        }
-        descriptors.push(descriptor);
-        admittedBytes += descriptor.stored_bytes;
-        if (descriptors.length >= rowLimit) break;
-      }
-      if (descriptors.length >= rowLimit) break;
-      if (pageRows.length < STORAGE_DESCRIPTOR_PAGE_ROWS) break;
-      const last = pageRows[pageRows.length - 1]!;
-      assertDescriptorFieldsFit(last, "query");
-      scanCursor = { timestamp: last.timestamp, id: last.id };
+      statement = this.db.prepare(scan.sql);
+      this.scanStmtCache.set(scan.sql, statement);
     }
 
-    if (
-      hasPostDescriptorPredicate &&
-      descriptors.length < rowLimit &&
-      scannedRows >=
-        STORAGE_DESCRIPTOR_PAGE_ROWS * STORAGE_MAX_DESCRIPTOR_PAGES &&
-      scanCursor !== undefined
-    ) {
-      throw new StorageScanBudgetExceededError({
-        order,
-        scanned_rows: scannedRows,
-        matched_ids: descriptors.map((descriptor) => descriptor.id),
-        resume_cursor: scanCursor,
-      });
-    }
-
-    const payloadById = this.fetchPayloadRows(descriptors, "query");
     const events: CaptureEvent[] = [];
-    for (const descriptor of descriptors) {
-      const row = payloadById.get(descriptor.id);
-      if (row !== undefined) events.push(rowToEvent(row));
+    const inspected = { rows: 0, stored_bytes: 0 };
+    let loadedBytes = 0;
+    let next: StorageCursor | null = null;
+    try {
+      // Stepped a row at a time: leaving the loop ends the statement, so a
+      // page that stops reads at most the one row past its last.
+      for (const row of statement.iterate(
+        scan.params,
+      ) as IterableIterator<RawEventDescriptor>) {
+        if (scanEnds(events.length, scan.rowLimit, inspected.rows)) {
+          return { events, next };
+        }
+        assertDescriptorFieldsFit(row, "query");
+        if (
+          row.post_filter_matches === 1 &&
+          (scan.sourcePrefix === undefined ||
+            sourceHasPrefix(row.source, scan.sourcePrefix))
+        ) {
+          if (!pageTakes(events.length, loadedBytes, row.stored_bytes)) {
+            return { events, next };
+          }
+          events.push(this.loadEvent(row, "query"));
+          loadedBytes += row.stored_bytes;
+        }
+        inspected.rows += 1;
+        inspected.stored_bytes += row.stored_bytes;
+        next = { timestamp: row.timestamp, id: row.id };
+      }
+      return { events, next: null };
+    } finally {
+      this.observeRead("query", inspected, {
+        rows: events.length,
+        stored_bytes: loadedBytes,
+      });
     }
-    return events;
   }
 
   async count(): Promise<number> {
@@ -847,8 +711,7 @@ export class SqliteStorage implements Storage {
     return row.n;
   }
 
-  async getByIds(ids: readonly EventId[]): Promise<CaptureEvent[]> {
-    if (ids.length === 0) return [];
+  async getByIds(ids: readonly EventId[]): Promise<EventsById> {
     if (ids.length > STORAGE_GET_BY_IDS_MAX_IDS) {
       throw new RangeError(
         `getByIds accepts at most ${STORAGE_GET_BY_IDS_MAX_IDS} ids`,
@@ -856,51 +719,38 @@ export class SqliteStorage implements Storage {
     }
     for (const id of ids) assertStorageDescriptorField("getByIds", "id", id);
 
-    const uniqueIds = [...new Set(ids)];
-    const placeholders = uniqueIds.map(() => "?").join(",");
-    const descriptors = this.db
-      .prepare(
-        `SELECT ${EVENT_DESCRIPTOR_COLUMNS_SQL}, ${EVENT_STORED_BYTES_SQL} AS stored_bytes
-         FROM events
-         WHERE id IN (${placeholders})`,
-      )
-      .all(...uniqueIds) as RawEventDescriptor[];
-    this.observeSelectPage({
-      operation: "getByIds",
-      phase: "descriptor",
-      rows: descriptors.length,
-      stored_bytes: descriptors.reduce(
-        (total, descriptor) => total + descriptor.stored_bytes,
-        0,
-      ),
-      page: 1,
-    });
-    let requestedBytes = 0;
-    const admittedDescriptors: EventDescriptor[] = [];
-    for (const descriptor of descriptors) {
-      assertDescriptorFieldsFit(descriptor, "getByIds");
-      this.assertPayloadRowFits(descriptor, "getByIds");
-      requestedBytes += descriptor.stored_bytes;
-      if (requestedBytes > STORAGE_QUERY_STORED_BYTES) {
-        throw new StorageBudgetExceededError({
-          code: "request_too_large",
-          operation: "getByIds",
-          stored_bytes: requestedBytes,
-          budget_bytes: STORAGE_QUERY_STORED_BYTES,
-        });
+    const events: CaptureEvent[] = [];
+    // A repeated id is read once; null marks an id that is not stored.
+    const read = new Map<EventId, CaptureEvent | null>();
+    const inspected = { rows: 0, stored_bytes: 0 };
+    const loaded = { rows: 0, stored_bytes: 0 };
+    try {
+      for (const [index, id] of ids.entries()) {
+        let event = read.get(id);
+        if (event === undefined) {
+          const row = this.descriptorByIdStmt.get(id) as
+            RawEventDescriptor | undefined;
+          if (row === undefined) {
+            event = null;
+          } else {
+            inspected.rows += 1;
+            inspected.stored_bytes += row.stored_bytes;
+            assertDescriptorFieldsFit(row, "getByIds");
+            if (!pageTakes(loaded.rows, loaded.stored_bytes, row.stored_bytes)) {
+              return { events, remaining: ids.slice(index) };
+            }
+            event = this.loadEvent(row, "getByIds");
+            loaded.rows += 1;
+            loaded.stored_bytes += row.stored_bytes;
+          }
+          read.set(id, event);
+        }
+        if (event !== null) events.push(event);
       }
-      admittedDescriptors.push(descriptor);
+      return { events, remaining: [] };
+    } finally {
+      this.observeRead("getByIds", inspected, loaded);
     }
-
-    const payloadById = this.fetchPayloadRows(admittedDescriptors, "getByIds");
-    const eventById = new Map<EventId, CaptureEvent>();
-    for (const [id, row] of payloadById) eventById.set(id, rowToEvent(row));
-    const out: CaptureEvent[] = [];
-    for (const id of ids) {
-      const ev = eventById.get(id);
-      if (ev !== undefined) out.push(ev);
-    }
-    return out;
   }
 
   async getCaptureCheckpoint(

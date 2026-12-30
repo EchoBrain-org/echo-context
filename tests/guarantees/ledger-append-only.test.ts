@@ -14,6 +14,7 @@ import {
   type ScratchRuntime,
 } from '../fixtures/scratch-runtime.js';
 import { seedClaudeSession, seedCodexSession } from '../fixtures/sessions.js';
+import { allEvents } from '../fixtures/storage.js';
 
 // README: "The event ledger remains append-only." A stored event is never
 // rewritten or removed; a replay of the same observation stores nothing.
@@ -57,11 +58,11 @@ describe('the event ledger is append-only', () => {
 
     expect([replayed, again]).toEqual([id, id]);
     expect(await store.count()).toBe(2);
-    expect(await store.getByIds([id, other])).toEqual([
+    expect((await store.getByIds([id, other])).events).toEqual([
       { id, ...first },
       { id: other, ...first, content: 'another turn' },
     ]);
-    const queried = await store.query({ order: 'asc' });
+    const queried = await allEvents(store, { order: 'asc' });
     expect(queried.map((event) => event.content).sort()).toEqual(['another turn', 'first observation']);
   });
 

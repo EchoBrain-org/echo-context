@@ -8,6 +8,28 @@ export interface CaptureEvent {
   metadata?: Record<string, unknown>;
 }
 
+/** A position in a query's order: the (timestamp, id) of one row. */
+export interface StorageCursor {
+  timestamp: string;
+  id: string;
+}
+
+/** The events of one query that fit its budgets, in order. `next` is where
+ * the page stopped; pass it as `cursor` to read on. Null means the range is
+ * exhausted. A page can be empty and still have a `next`: the query inspected
+ * its bounded number of rows without a match. */
+export interface EventPage {
+  events: CaptureEvent[];
+  next: StorageCursor | null;
+}
+
+/** The events of a fetch by id that fit its byte budget. `remaining` is the
+ * rest of the request, in order, not yet read. */
+export interface EventsById {
+  events: CaptureEvent[];
+  remaining: EventId[];
+}
+
 export interface AppendOptions {
   /** Replay identity owned by the extractor. First write wins: a retry of the
    * same key returns the original event id and never rewrites the payload. */
@@ -53,8 +75,8 @@ export interface QueryFilter {
   source_app?: string;
   since?: string;
   until?: string;
-  /** Maximum returned rows. Omitted uses the storage default; adapters enforce
-   * a hard ceiling. */
+  /** Most rows in one page. Omitted uses the storage default; storage
+   * enforces a hard ceiling. */
   limit?: number;
   // Default 'desc' (newest first), so a limit keeps the most recent rows.
   order?: 'asc' | 'desc';
@@ -75,16 +97,13 @@ export interface QueryFilter {
    * canonical_root (at most three). Ignored whenever a row has either field,
    * even if that field does not match. */
   legacy_project_roots?: readonly string[];
-  // Keyset cursor: rows strictly older than (timestamp, id). Valid only with
-  // descending order; with `order: 'asc'` the storage layer throws.
-  before?: { timestamp: string; id: string };
-  /** Ascending counterpart to `before`, used to resume an explicitly bounded
-   * descriptor scan. Passing it with descending order is invalid. */
-  after?: { timestamp: string; id: string };
+  /** Only rows strictly past this position in the query's order: older for
+   * a descending query, newer for an ascending one. */
+  cursor?: StorageCursor;
 }
 
 // Metadata keys callers may reach via `QueryFilter.metadata_match`. Enforced
-// in both storage adapters so callers cannot probe arbitrary JSON paths.
+// in storage so callers cannot probe arbitrary JSON paths.
 export const METADATA_MATCH_KEY_WHITELIST: ReadonlySet<string> = new Set([
   'workspace_id',
   'composer_id',
@@ -94,11 +113,14 @@ export const METADATA_MATCH_KEY_WHITELIST: ReadonlySet<string> = new Set([
 
 export interface Storage {
   append(event: Omit<CaptureEvent, 'id'>, options?: AppendOptions): Promise<EventId>;
-  query(filter?: QueryFilter): Promise<CaptureEvent[]>;
+  /** One page. It ends at the row limit, at the page's stored-byte budget, or
+   * after inspecting a bounded number of rows; it never fails for a budget
+   * it can meet by returning less. `readPages` follows `next` to the end. */
+  query(filter?: QueryFilter): Promise<EventPage>;
   count(): Promise<number>;
-  // Fetch by id list, hard-capped. Returns events in the order of `ids`;
-  // missing ids are omitted.
-  getByIds(ids: readonly EventId[]): Promise<CaptureEvent[]>;
+  /** Events in the order of `ids`, repeats included; an id that is not
+   * stored is left out. Stops at the byte budget and says what remains. */
+  getByIds(ids: readonly EventId[]): Promise<EventsById>;
 
   getCaptureCheckpoint(key: CaptureCheckpointKey): Promise<CaptureCheckpoint | null>;
 

@@ -19,7 +19,7 @@ import { normalizeEvent } from "../../src/context-adapters/normalization.js";
 import { waitForNewTurns } from "../../src/mcp/tools/wait-for-new-turns.js";
 import { projectLogicalTurns } from "../../src/normalize/logical-turns.js";
 import type { CaptureEvent, EventId } from "../../src/storage/interface.js";
-import { TestStorage } from "../fixtures/storage.js";
+import { allEvents, TestStorage } from "../fixtures/storage.js";
 import {
   resetAllowlist,
   restoreFsPaths,
@@ -530,7 +530,7 @@ describe("the segment design", () => {
 
     // A file's events are stamped in the order they are stored.
     expect(storage.outOfOrder).toEqual([]);
-    const events = await storage.query({ order: "asc", limit: 1_000 });
+    const events = await allEvents(storage, { order: "asc", limit: 1_000 });
     // (d) the waiters were handed every event a waiter is ever handed: a
     // fork's copy of a turn already known wakes nobody.
     for (const source of new Set(events.map((event) => event.source))) {

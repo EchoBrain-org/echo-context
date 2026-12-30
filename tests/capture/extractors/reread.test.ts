@@ -20,6 +20,7 @@ import {
   type ExtractorHandle,
 } from "../../../src/capture/extractors/_shared.js";
 import { waitForNewTurns } from "../../../src/mcp/tools/wait-for-new-turns.js";
+import { STORAGE_DEFAULT_ROW_LIMIT } from "../../../src/storage/budgets.js";
 import { SqliteStorage } from "../../../src/storage/sqlite.js";
 import {
   resetAllowlist,
@@ -28,6 +29,7 @@ import {
 } from "../../fixtures/allowlist.js";
 import { appendJsonl, tmpDir, writeJsonl } from "../../fixtures/jsonl.js";
 import { captureStdout } from "../../fixtures/stdout.js";
+import { allEvents } from "../../fixtures/storage.js";
 
 interface Exchange {
   question: string;
@@ -230,7 +232,7 @@ describe.each([claudeCode, codex])(
     }
 
     async function stored(): Promise<string[]> {
-      return (await storage.query({ order: "asc" })).map(
+      return (await allEvents(storage, { order: "asc" })).map(
         (event) => event.content,
       );
     }
@@ -255,7 +257,7 @@ describe.each([claudeCode, codex])(
         since,
         timeout: 0,
       });
-      const events = await storage.query({ order: "asc" });
+      const events = await allEvents(storage, { order: "asc" });
       return woken.turn_ids.map(
         (id) => events.find((event) => event.id === id)!.content,
       );
@@ -368,7 +370,7 @@ describe.each([claudeCode, codex])(
     it("stores nothing and wakes no waiter when the file is rewritten in place without its early turns", async () => {
       writeJsonl(path, records(THREE, "legacy"));
       await pass();
-      const before = await storage.query({ order: "asc" });
+      const before = await allEvents(storage, { order: "asc" });
       expect(before.map((event) => event.content)).toEqual(THREE.map(text));
       const since = (
         await waitForNewTurns(storage, {
@@ -389,7 +391,7 @@ describe.each([claudeCode, codex])(
 
       expect(captured.writes.join("")).toContain("jsonl_source_reset");
       expect(
-        (await storage.query({ order: "asc" })).map((event) => event.id),
+        (await allEvents(storage, { order: "asc" })).map((event) => event.id),
       ).toEqual(before.map((event) => event.id));
       expect(await handedToWaiter(since)).toEqual([]);
     });
@@ -414,7 +416,7 @@ describe.each([claudeCode, codex])(
       renameSync(replacement, path);
       await pass();
 
-      const events = await storage.query({ order: "asc" });
+      const events = await allEvents(storage, { order: "asc" });
       expect(events.map((event) => event.content).sort()).toEqual(
         [...THREE, THREE[1]!].map(text).sort(),
       );
@@ -493,7 +495,7 @@ describe.each([claudeCode, codex])(
         resource: path,
         updated_at: new Date().toISOString(),
       });
-      const before = await storage.query({ order: "asc" });
+      const before = await allEvents(storage, { order: "asc" });
       expect(before).toHaveLength(7);
       const since = before.at(-1)!.timestamp;
 
@@ -501,7 +503,7 @@ describe.each([claudeCode, codex])(
 
       expect(captured.writes.join("")).toContain("jsonl_source_reset");
       expect(
-        (await storage.query({ order: "asc" })).map((event) => event.id),
+        (await allEvents(storage, { order: "asc" })).map((event) => event.id),
       ).toEqual(before.map((event) => event.id));
       expect(await handedToWaiter(since)).toEqual([]);
     });
@@ -525,7 +527,7 @@ describe.each([claudeCode, codex])(
       appendJsonl(path, all.slice(opening));
       await pass();
       expect(await stored()).toHaveLength(2);
-      const since = (await storage.query({ order: "desc", limit: 1 }))[0]!
+      const since = (await storage.query({ order: "desc", limit: 1 })).events[0]!
         .timestamp;
 
       for (let copies = 0; copies < 2; copies += 1) {
@@ -555,7 +557,7 @@ describe.each([claudeCode, codex])(
       await pass();
 
       expect(
-        (await storage.query({ since: at(4, 0), order: "asc" })).map(
+        (await allEvents(storage, { since: at(4, 0), order: "asc" })).map(
           (event) => event.content,
         ),
       ).toEqual([text(fourth)]);
@@ -571,7 +573,7 @@ describe.each([claudeCode, codex])(
         ]),
       );
       await pass();
-      const before = await storage.query({ order: "asc", limit: 500 });
+      const before = await allEvents(storage, { order: "asc", limit: 500 });
       expect(
         before.some(
           (event) => event.metadata?.["capture_fragment"] !== undefined,
@@ -585,7 +587,7 @@ describe.each([claudeCode, codex])(
 
       expect(captured.writes.join("")).toContain("jsonl_source_reset");
       expect(
-        (await storage.query({ order: "asc", limit: 500 })).map(
+        (await allEvents(storage, { order: "asc", limit: 500 })).map(
           (event) => event.id,
         ),
       ).toEqual(before.map((event) => event.id));
@@ -600,7 +602,7 @@ describe.each([claudeCode, codex])(
       );
       writeJsonl(path, records(withTool));
       await pass();
-      const first = await storage.query({ order: "asc" });
+      const first = await allEvents(storage, { order: "asc" });
       expect(first.map((event) => event.content)).toEqual(THREE.map(text));
       const metadata = first[1]!.metadata!;
       const [call] = metadata["tool_calls"] as Array<Record<string, unknown>>;
@@ -632,7 +634,7 @@ describe.each([claudeCode, codex])(
         copyFileSync(path, copy);
         renameSync(copy, path);
         await pass();
-        const events = await storage.query({ order: "asc" });
+        const events = await allEvents(storage, { order: "asc" });
         expect(events.map((event) => event.content).sort()).toEqual(
           [...THREE, THREE[1]!].map(text).sort(),
         );
@@ -662,7 +664,7 @@ describe.each([claudeCode, codex])(
       };
       writeJsonl(path, records([THREE[0]!, heavy, THREE[2]!]));
       await pass();
-      const before = await storage.query({ order: "asc" });
+      const before = await allEvents(storage, { order: "asc" });
       expect(before.map((event) => event.content)).toEqual(THREE.map(text));
       const shortened = before[1]!.metadata!;
       const [call] = shortened["tool_calls"] as Array<{
@@ -687,7 +689,7 @@ describe.each([claudeCode, codex])(
 
       expect(captured.writes.join("")).toContain("jsonl_source_reset");
       expect(
-        (await storage.query({ order: "asc" })).map((event) => event.id),
+        (await allEvents(storage, { order: "asc" })).map((event) => event.id),
       ).toEqual(before.map((event) => event.id));
       expect(await handedToWaiter(since)).toEqual([]);
     }, 30_000);
@@ -804,21 +806,8 @@ describe("Codex: a fork is rewritten in place without its copied history", () =>
     await handle.stop();
   }
 
-  const ids = async (): Promise<string[]> => {
-    const all: string[] = [];
-    let after: { timestamp: string; id: string } | undefined;
-    for (;;) {
-      const page = await storage.query({
-        order: "asc",
-        limit: 500,
-        ...(after !== undefined ? { after } : {}),
-      });
-      all.push(...page.map((event) => event.id));
-      const last = page.at(-1);
-      if (last === undefined || page.length < 500) return all;
-      after = { timestamp: last.timestamp, id: last.id };
-    }
-  };
+  const ids = async (): Promise<string[]> =>
+    (await allEvents(storage, { order: "asc" })).map((event) => event.id);
 
   /** Rewrite the file as Codex did: same inode, same modification time. */
   function rewriteInPlace(records: unknown[]): void {
@@ -854,7 +843,7 @@ describe("Codex: a fork is rewritten in place without its copied history", () =>
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("stores nothing for a fork with two thousand copied turns at one timestamp, reading what is stored a few events at a time", async () => {
+  it("stores nothing for a fork with two thousand copied turns at one timestamp, reading what is stored a page at a time", async () => {
     const copied = 2_000;
     writeJsonl(path, [
       header("legacy"),
@@ -864,7 +853,7 @@ describe("Codex: a fork is rewritten in place without its copied history", () =>
     await pass();
     const before = await ids();
     expect(before).toHaveLength(copied + 3);
-    const lastStored = (await storage.query({ order: "desc", limit: 1 }))[0]!;
+    const lastStored = (await storage.query({ order: "desc", limit: 1 })).events[0]!;
     // Every line carries the fork time, so the stored times run on from it
     // one millisecond apart: the last is two seconds past its turn's own.
     expect(Date.parse(lastStored.timestamp) - Date.parse(FORK)).toBe(copied + 2);
@@ -875,7 +864,7 @@ describe("Codex: a fork is rewritten in place without its copied history", () =>
 
     expect(captured.writes.join("")).toContain("jsonl_source_reset");
     expect(largestPage).toBeGreaterThan(0);
-    expect(largestPage).toBeLessThanOrEqual(8);
+    expect(largestPage).toBeLessThanOrEqual(STORAGE_DEFAULT_ROW_LIMIT);
     expect(await ids()).toEqual(before);
     const woken = await waitForNewTurns(storage, {
       sources: [`fs:${path}`],

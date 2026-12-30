@@ -5,13 +5,9 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { isInheritedCopy } from '../../normalize/identity.js';
-import {
-  StorageBudgetExceededError,
-  StorageScanBudgetExceededError,
-} from '../../storage/budgets.js';
 import type { CaptureEvent, QueryFilter, Storage } from '../../storage/interface.js';
+import { readPages } from '../../storage/pages.js';
 import { canonicalizeTimestamp, compareTimestampInstants } from '../../util/timestamp.js';
-import { yieldToEventLoop } from '../util/event-loop.js';
 import { withFsExclusion } from '../util/fs-exclusion.js';
 import { assertIsoWithOffset, isoStringWithOffset } from '../util/iso8601.js';
 import { strictInputSchema } from '../util/strict-input.js';
@@ -89,81 +85,6 @@ interface PollPage {
 
 type WaitRow = Pick<CaptureEvent, 'id' | 'timestamp'>;
 
-interface WaitCandidatePage {
-  rows: CaptureEvent[];
-  rowLimit: number;
-}
-
-function compactWakeRow(event: CaptureEvent): WaitRow {
-  return { id: event.id, timestamp: event.timestamp };
-}
-
-async function hydrateEligibleIdBatch(
-  storage: Storage,
-  ids: readonly string[],
-): Promise<WaitRow[]> {
-  if (ids.length === 0) return [];
-  try {
-    return (await storage.getByIds(ids))
-      .filter((event) => !isInheritedCopy(event.metadata))
-      .map(compactWakeRow);
-  } catch (error) {
-    if (
-      !(error instanceof StorageBudgetExceededError) ||
-      error.code !== 'request_too_large' ||
-      error.operation !== 'getByIds' ||
-      ids.length <= 1
-    ) {
-      throw error;
-    }
-    const middle = Math.floor(ids.length / 2);
-    return [
-      ...(await hydrateEligibleIdBatch(storage, ids.slice(0, middle))),
-      ...(await hydrateEligibleIdBatch(storage, ids.slice(middle))),
-    ];
-  }
-}
-
-async function hydrateScanMatches(
-  storage: Storage,
-  ids: readonly string[],
-): Promise<WaitRow[]> {
-  const rows: WaitRow[] = [];
-  for (let offset = 0; offset < ids.length; offset += 100) {
-    rows.push(...(await hydrateEligibleIdBatch(storage, ids.slice(offset, offset + 100))));
-  }
-  return rows;
-}
-
-async function queryWaitCandidatePage(
-  storage: Storage,
-  filter: QueryFilter,
-  after: QueryFilter['after'],
-  rowLimit: number,
-): Promise<WaitCandidatePage> {
-  try {
-    return {
-      rows: await storage.query({ ...filter, after, limit: rowLimit }),
-      rowLimit,
-    };
-  } catch (error) {
-    if (
-      error instanceof StorageBudgetExceededError &&
-      error.code === 'request_too_large' &&
-      error.operation === 'query' &&
-      rowLimit > 1
-    ) {
-      return queryWaitCandidatePage(
-        storage,
-        filter,
-        after,
-        Math.max(1, Math.floor(rowLimit / 2)),
-      );
-    }
-    throw error;
-  }
-}
-
 function compareWaitRows(left: WaitRow, right: WaitRow): number {
   if (left.timestamp < right.timestamp) return -1;
   if (left.timestamp > right.timestamp) return 1;
@@ -172,45 +93,23 @@ function compareWaitRows(left: WaitRow, right: WaitRow): number {
   return 0;
 }
 
-/** Reads one source oldest first until its fetch window is full or the source ends. */
+/** Reads one source oldest first until its fetch window is full or the source ends.
+ * Inherited copies do not count, so a real turn behind any number of them still wakes
+ * the caller. */
 async function queryPollSource(
   storage: Storage,
   filter: QueryFilter,
   signal: AbortSignal | undefined,
 ): Promise<WaitRow[]> {
-  const requested = filter.limit ?? WAIT_PER_POLL_LIMIT_PER_SOURCE;
   const rows: WaitRow[] = [];
-  let after = filter.after;
-  let byteSafePageRows = requested;
-
-  for (;;) {
-    try {
-      const page = await queryWaitCandidatePage(
-        storage,
-        filter,
-        after,
-        Math.min(byteSafePageRows, requested - rows.length),
-      );
-      byteSafePageRows = Math.min(byteSafePageRows, page.rowLimit);
-      for (const candidate of page.rows) {
-        if (!isInheritedCopy(candidate.metadata)) rows.push(compactWakeRow(candidate));
-      }
-      // A short raw page means the source is exhausted. A full page of inherited copies
-      // does not: continue after its last row so a real turn behind them can still wake
-      // the caller.
-      const lastCandidate = page.rows[page.rows.length - 1];
-      if (lastCandidate === undefined || page.rows.length < page.rowLimit) {
-        return rows.sort(compareWaitRows).slice(0, requested);
-      }
-      after = { timestamp: lastCandidate.timestamp, id: lastCandidate.id };
-    } catch (error) {
-      if (!(error instanceof StorageScanBudgetExceededError)) throw error;
-      rows.push(...(await hydrateScanMatches(storage, error.matched_ids)));
-      after = error.resume_cursor;
+  for await (const page of readPages(storage, filter, signal)) {
+    for (const candidate of page.events) {
+      if (isInheritedCopy(candidate.metadata)) continue;
+      rows.push({ id: candidate.id, timestamp: candidate.timestamp });
+      if (rows.length === WAIT_PER_POLL_LIMIT_PER_SOURCE) return rows;
     }
-    if (rows.length >= requested) return rows.slice(0, requested);
-    await yieldToEventLoop(signal);
   }
+  return rows;
 }
 
 /** One poll pass: one oldest-first query per source, filtered to strictly after `since`

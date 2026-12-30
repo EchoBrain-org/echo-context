@@ -447,7 +447,7 @@ describe('find_clusters grouped routing contract', () => {
 
     expect(ids).toHaveLength(group.segment_count);
     expect(new Set(ids).size).toBe(group.segment_count);
-    const hydrated = await fixture.store.getByIds(ids);
+    const hydrated = (await fixture.store.getByIds(ids)).events;
     expect(hydrated).toHaveLength(group.segment_count);
   });
 

@@ -25,7 +25,7 @@ describe('getByIds', () => {
   });
 
   it('returns empty array for empty input without hitting storage', async () => {
-    const out = await store.getByIds([]);
+    const out = (await store.getByIds([])).events;
     expect(out).toEqual([]);
   });
 
@@ -35,7 +35,7 @@ describe('getByIds', () => {
     const id3 = await store.append(eventInput({ content: 'third' }));
 
     // Request in reverse-of-insertion order.
-    const out = await store.getByIds([id3, id1, id2]);
+    const out = (await store.getByIds([id3, id1, id2])).events;
     expect(out.map((e) => e.content)).toEqual(['third', 'first', 'second']);
     expect(out.map((e) => e.id)).toEqual([id3, id1, id2]);
   });
@@ -44,7 +44,7 @@ describe('getByIds', () => {
     const id1 = await store.append(eventInput({ content: 'present' }));
     const fakeId = '00000000-0000-0000-0000-000000000000';
 
-    const out = await store.getByIds([id1, fakeId]);
+    const out = (await store.getByIds([id1, fakeId])).events;
     expect(out).toHaveLength(1);
     expect(out[0]!.id).toBe(id1);
   });
@@ -54,7 +54,7 @@ describe('getByIds', () => {
     const id2 = await store.append(eventInput({ content: 'b' }));
     const fakeId = '00000000-0000-0000-0000-000000000000';
 
-    const out = await store.getByIds([fakeId, id2, id1]);
+    const out = (await store.getByIds([fakeId, id2, id1])).events;
     expect(out.map((e) => e.content)).toEqual(['b', 'a']);
   });
 
@@ -68,7 +68,7 @@ describe('getByIds', () => {
       }),
     );
 
-    const out = await store.getByIds([id]);
+    const out = (await store.getByIds([id])).events;
     expect(out).toHaveLength(1);
     const ev = out[0]!;
     expect(ev.source).toBe('api:github');
@@ -80,7 +80,7 @@ describe('getByIds', () => {
   it('handles duplicates in input by returning the event multiple times', async () => {
     // The same id passed twice yields two copies.
     const id1 = await store.append(eventInput({ content: 'dup' }));
-    const out = await store.getByIds([id1, id1, id1]);
+    const out = (await store.getByIds([id1, id1, id1])).events;
     expect(out).toHaveLength(3);
     expect(out.every((e) => e.id === id1)).toBe(true);
   });
