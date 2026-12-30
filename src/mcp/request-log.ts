@@ -1,9 +1,5 @@
-import { renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-
-// `flushRecentMcpCallLog` writes the ring snapshot as JSONL at shutdown, marking pending
-// entries `killed_during_shutdown`. A non-graceful death loses the ring.
 
 export type RecentMcpCallStatus = 'pending' | 'ok' | 'error' | 'killed_during_shutdown';
 
@@ -121,32 +117,6 @@ export function resetRecentMcpCallLogForTests(): void {
   nextCallId = 1;
 }
 
-export function flushRecentMcpCallLog(path: string, now = Date.now()): void {
-  for (const entry of calls) {
-    if (entry.status !== 'pending') continue;
-    entry.status = 'killed_during_shutdown';
-    entry.duration_ms = Math.max(0, now - entry.ts);
-  }
-  const body =
-    calls.length === 0
-      ? ''
-      : calls.map((entry) => JSON.stringify(publicClone(entry))).join('\n') + '\n';
-  // Synchronous because shutdown may drain the event loop as soon as the hook returns.
-  // tmp-then-rename is atomic: a reader sees the prior complete file or the new one.
-  const tmp = path + '.tmp';
-  try {
-    writeFileSync(tmp, body);
-    renameSync(tmp, path);
-  } catch (err) {
-    try {
-      unlinkSync(tmp);
-    } catch {
-      // Best-effort cleanup of the tmp file.
-    }
-    throw err;
-  }
-}
-
 function publicClone(entry: MutableRecentMcpCall): RecentMcpCall {
   return {
     ts: entry.ts,
@@ -217,41 +187,6 @@ function projectArgs(tool: string, args: unknown): Record<string, unknown> {
         sources_count: arrayLength(obj['sources']),
         repo_path_present: isPresent(obj['repo_path']),
       };
-    case 'get_role_state':
-      return {
-        ...base,
-        task_id_present: isPresent(obj['task_id']),
-        role: stringValue(obj['role']),
-        ref_present: isPresent(obj['ref']),
-      };
-    case 'list_task_states':
-      return {
-        ...base,
-        role: stringValue(obj['role']),
-        binding_present: isPresent(obj['binding']),
-        stage: stringValue(obj['stage']),
-        ref_present: isPresent(obj['ref']),
-      };
-    case 'coord_emit':
-      return {
-        ...base,
-        event_type: stringValue(obj['event_type']),
-        schema_version: numberValue(obj['schema_version']),
-        subject_role: stringValue(obj['subject_role']),
-        correlation_id_present: isPresent(obj['correlation_id']),
-        tick_run_id_present: isPresent(obj['tick_run_id']),
-        expected_by_present: isPresent(obj['expected_by']),
-        payload_key_count: keyCount(obj['payload']),
-      };
-    case 'coord_status':
-      return base;
-    case 'coord_invoke':
-      return {
-        ...base,
-        role: stringValue(obj['role']),
-        request_path_present: isPresent(obj['request_path']),
-        correlation_id_present: isPresent(obj['correlation_id']),
-      };
     default:
       return base;
   }
@@ -321,41 +256,6 @@ function projectResult(tool: string, result: unknown): Record<string, unknown> {
         source_count: objectKeyCount(structured['sources']),
         repo_path_present: isPresent(structured['repo_path']),
         warnings_count: arrayLength(structured['warnings']),
-        content_text_length: contentTextLength,
-      };
-    case 'get_role_state':
-      return {
-        result_type: 'get_role_state',
-        content_text_length: stringLength(structured['content']),
-        source_path_present: isPresent(structured['source_path']),
-        line_count: numberValue(structured['line_count']),
-        ref_present: isPresent(structured['ref']),
-      };
-    case 'list_task_states':
-      return {
-        result_type: 'list_task_states',
-        task_state_count: arrayLength(structured['task_states']),
-        ref_present: isPresent(structured['ref']),
-        content_text_length: contentTextLength,
-      };
-    case 'coord_emit':
-      return {
-        result_type: 'coord_emit',
-        atom_id_present: isPresent(structured['atom_id']),
-        content_text_length: contentTextLength,
-      };
-    case 'coord_status':
-      return {
-        result_type: 'coord_status',
-        role_count: objectKeyCount(structured['roles']),
-        open_deadline_count: arrayLength(structured['open_deadlines']),
-        content_text_length: contentTextLength,
-      };
-    case 'coord_invoke':
-      return {
-        result_type: 'coord_invoke',
-        reviewer_invoked_id_present: isPresent(structured['reviewer_invoked_id']),
-        wrapper_path_present: isPresent(structured['wrapper_path']),
         content_text_length: contentTextLength,
       };
     default:

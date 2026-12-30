@@ -67,22 +67,6 @@ function minimalArgs(tool: string): Record<string, unknown> {
       return { source_prefix: 'test:', since: new Date().toISOString(), timeout: 0 };
     case 'echo_resolve_mru':
       return { sources: ['codex'] };
-    case 'get_role_state':
-      return { task_id: 'missing', role: 'builder' };
-    case 'list_task_states':
-      return {};
-    case 'pending_decisions':
-      return { repo_path: '/tmp' };
-    case 'coord_emit':
-      return {
-        event_type: 'tick_start',
-        schema_version: 1,
-        subject_role: 'codex',
-        tick_run_id: 'audit-test',
-        emitted_at: new Date().toISOString(),
-      };
-    case 'propose_decision':
-      return { subject: 'smoke', decision: 'smoke decision', source_app: 'codex' };
     default:
       throw new Error(`No recent-calls smoke args for registered tool '${tool}'`);
   }
