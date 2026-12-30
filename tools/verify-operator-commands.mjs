@@ -286,6 +286,21 @@ function listeners(port) {
   ];
 }
 
+/** `launchctl` as the operator types it, answered by launchd or its stand-in. */
+function launchctl(args) {
+  return REAL_LAUNCHD
+    ? run('/bin/launchctl', args, { env: operatorEnvironment() })
+    : run(
+        process.execPath,
+        [
+          '-e',
+          'const { status, stdout, stderr } = require("node:child_process").spawnSync("/bin/launchctl", process.argv.slice(1), { encoding: "utf8" }); process.stdout.write(stdout); process.stderr.write(stderr); process.exitCode = status;',
+          ...args,
+        ],
+        { env: operatorEnvironment() },
+      );
+}
+
 function receiptStatus(runtimeHome) {
   return JSON.parse(readFileSync(join(runtimeHome, 'state', 'cutover.json'), 'utf8')).status;
 }
@@ -631,7 +646,7 @@ async function main() {
     const plistBefore = legacyPlist();
     const databaseBefore = contents(database(homeA));
     const failed = await cli(cutover(name, runtimeHome), {
-      env: { FAKE_LAUNCHD_FAULT: `${fault}:${fault === 'fail-disable' ? legacy : name}` },
+      env: { FAKE_LAUNCHD_FAULT: `${fault}:${name}` },
       expectFailure: true,
       timeoutMs,
     });
@@ -694,7 +709,7 @@ async function main() {
     );
 
     await step('cutover that fails once the new service is healthy stops it and restores the old one', () =>
-      cutoverFails(lateFailure, homeF, 'fail-disable'),
+      cutoverFails(lateFailure, homeF, 'fail-accept'),
     );
 
     if (NEVER_HEALTHY) {
@@ -724,8 +739,42 @@ async function main() {
     });
   }
 
+  await step('install --replace on the new label is the way back when the old service of a rollback cannot start', async () => {
+    const reinstall = ['install', '--replace', '--label', next, ...runtimeOptions(homeB, port), ...digests];
+    const target = `gui/${process.getuid()}/${legacy}`;
+    const refused = await cli(reinstall, { expectFailure: true });
+    check(
+      refused.stderr.includes(`launchctl bootout ${target}; launchctl disable ${target}`),
+      `the refusal does not name the two commands: ${refused.stderr}`,
+    );
+    check(await servedBy(port, legacy), 'a refused reinstall disturbed the old service');
+
+    // The old service now exits at start, as 0.1.0-beta.11 does once the
+    // disk's device number has changed. A lock on its home holds it out and
+    // leaves its plist and database as the receipt records them.
+    await launchctl(['bootout', target]);
+    writeFileSync(join(homeA, 'daemon.pid'), `${process.pid}\n`);
+    await launchctl(['bootstrap', `gui/${process.getuid()}`, plistPath(legacy)]);
+    await until('the old service to exit at start', async () =>
+      (await launchctl(['print', target])).stdout.includes('state = not running'),
+    );
+    check((await health(port)) === undefined, 'the old service still starts');
+
+    await launchctl(['bootout', target]);
+    await launchctl(['disable', target]);
+    await cli(reinstall);
+    check(await servedBy(port, next), 'the new service is not the one answering after the reinstall');
+    check(receiptStatus(homeB) === 'active_next', `receipt is ${receiptStatus(homeB)}`);
+    check(!loaded(legacy), 'the old service is loaded after the reinstall');
+    const recovered = JSON.parse((await cli(['recover', '--home', homeB, ...digests])).stdout);
+    check(recovered.acceptedAuthority === 'next', `recover accepted ${recovered.acceptedAuthority}`);
+    check(await stored(port, 'operator-claude-two'), 'the new service lost a turn');
+  });
+
   await step('uninstall: stops the service and removes its plist', async () => {
-    for (const name of labels) {
+    // The running service goes first: uninstall refuses a label while
+    // another service holds its port.
+    for (const name of [...labels].sort((a, b) => Number(loaded(b)) - Number(loaded(a)))) {
       if (!existsSync(plistPath(name))) continue;
       await cli(['uninstall', '--label', name]);
       check(!existsSync(plistPath(name)), `uninstall left ${name}.plist`);

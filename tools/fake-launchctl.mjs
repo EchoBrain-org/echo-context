@@ -3,8 +3,8 @@
 // and starts each job's program as an ordinary detached process, so operator
 // commands can be exercised without touching the user's launchd domain.
 //
-// It implements the six verbs the CLI uses: print, enable, disable, bootstrap,
-// kickstart and bootout. A disabled label cannot be bootstrapped, and a job
+// It implements the seven verbs the CLI uses: print, print-disabled, enable,
+// disable, bootstrap, kickstart and bootout. A disabled label cannot be bootstrapped, and a job
 // that ignores SIGTERM is killed after five seconds, as under launchd. It does
 // not restart a job that exits (KeepAlive), start jobs at login (RunAtLoad),
 // or reproduce launchd's own error texts beyond the three the CLI matches on.
@@ -16,11 +16,13 @@
 //   kill-on-bootstrap  the calling process dies before the job is started
 //   fail-<verb>        that launchctl verb fails for the label, once
 //   never-answers      the job's first start is a program that never opens its port
+//   fail-accept        the write that records the label's healthy new service
+//                      as accepted fails, once
 
 import childProcess from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { promisify } from 'node:util';
 
 const stateDir = process.env.FAKE_LAUNCHD_STATE;
@@ -152,6 +154,10 @@ function launchctl(args) {
     setDisabled(label, verb === 'disable');
     return result(0);
   }
+  if (verb === 'print-disabled') {
+    const lines = disabledLabels().map((name) => `\t\t"${name}" => disabled\n`);
+    return result(0, `\tdisabled services = {\n${lines.join('')}\t}\n`);
+  }
   if (verb === 'print') {
     if (job === undefined) return result(113, '', `Could not find service "${label}" in domain`);
     return alive(job.pid)
@@ -214,4 +220,16 @@ function guarded(route, real) {
 for (const route of ['spawn', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {
   childProcess[route] = guarded(route, childProcess[route]);
 }
+
+// The last step of a cutover is a file write, which no launchctl verb can fail.
+const realRenameSync = fs.renameSync;
+fs.renameSync = (from, to) => {
+  if (basename(String(to)) === 'cutover.json') {
+    const receipt = JSON.parse(readFileSync(from, 'utf8'));
+    if (receipt.status === 'active_next' && fault('fail-accept', receipt.nextLabel)) {
+      throw Object.assign(new Error('ENOSPC: no space left on device, rename'), { code: 'ENOSPC' });
+    }
+  }
+  return realRenameSync(from, to);
+};
 syncBuiltinESMExports();
