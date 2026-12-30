@@ -101,7 +101,7 @@ describe('wait_for_new_turns — validation', () => {
     const store = new MemoryStorage();
     await expect(
       waitForNewTurns(store, { sources: ['fs:/x'], since: '2026-05-99T00:00:00.000Z' }),
-    ).rejects.toThrow(/invalid timestamp: 2026-05-99T00:00:00.000Z/);
+    ).rejects.toThrow(/wait_for_new_turns: since must be a valid ISO 8601 timestamp/);
   });
 
   it('accepts timeout=0 (no wait, immediate return)', async () => {
