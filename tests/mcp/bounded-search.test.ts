@@ -116,6 +116,12 @@ describe('search_memories bounded storage scan', () => {
     expect(query.mock.calls[0]![0]?.limit).toBe(SEARCH_SCAN_PAGE_ROWS);
     expect(result.matches.length).toBeLessThan(SEARCH_SCAN_PAGE_ROWS);
     expect(result.next_cursor).not.toBeNull();
+
+    query.mockClear();
+    const recent = await searchMemories(storage, { limit: 1_000_000 });
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[0]![0]?.limit).toBe(SEARCH_SCAN_PAGE_ROWS);
+    expect(recent.matches.length).toBeLessThan(SEARCH_SCAN_PAGE_ROWS);
   });
 
   it('finds a match behind 16 MiB of non-matching rows in one call', async () => {

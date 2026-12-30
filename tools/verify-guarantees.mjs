@@ -55,6 +55,11 @@ const LAUNCHD = 'src/runtime/launchd.ts';
 const SERVER = 'src/mcp/server.ts';
 const SQLITE = 'src/storage/sqlite.ts';
 const CALLS = 'src/mcp/request-log.ts';
+const TURN_META = 'src/capture/extractors/_turn_meta.ts';
+const SEARCH = 'src/mcp/tools/search-memories.ts';
+const WAIT = 'src/mcp/tools/wait-for-new-turns.ts';
+const MRU = 'src/mcp/tools/echo-resolve-mru.ts';
+const ENGINE = 'src/mcp/internal/cluster-engine.ts';
 
 const G = 'tests/guarantees/';
 const LOOPBACK = `${G}loopback-only.test.ts`;
@@ -66,6 +71,10 @@ const MEMORY = `${G}bounded-capture-memory.test.ts`;
 const LEDGER = `${G}ledger-append-only.test.ts`;
 const BUDGETS = 'tests/storage/sqlite-budgets.test.ts';
 const REREAD = 'tests/capture/extractors/reread.test.ts';
+const SEARCH_SCAN = 'tests/mcp/bounded-search.test.ts';
+const SCANS = 'tests/mcp/sparse-storage-consumers.test.ts';
+const MATCH = 'tests/mcp/wire-shape/match.test.ts';
+const CLAUDE_CAPTURE = 'tests/capture/extractors/claude-code.test.ts';
 const COMMANDS = 'tests/runtime/launchd-commands.test.ts';
 const FAILURES = 'tests/runtime/launchd-failures.test.ts';
 const CUTOVER_STEPS = 'tests/runtime/launchd-cutover-interruptions.test.ts';
@@ -82,6 +91,7 @@ const OWNER_REPLAY = 'Owner decision 4: "A bare file touch must never duplicate 
 const OWNER_UPGRADE = 'Owner decision 6: "one installation, one active daemon, one database … verified backup and recovery"';
 const OWNER_HOST = 'Owner decision 1: "Fix Host validation"';
 const OWNER_SENSITIVE = 'Owner principle: "Protect credentials, payment card numbers, SSNs and similar"';
+const OWNER_EVIDENCE = 'Owner principle: "Preserve the original evidence and let the consuming agent decide its relevance"';
 const README_LEDGER = 'README: "The event ledger remains append-only"';
 
 const atStart = (file, target, code) => ({ file, target, code });
@@ -92,6 +102,9 @@ const ALWAYS = 'if (Date.now() > 0)';
 const REREAD_BY_POSITION = [
   atStart(SHARED, 'storeJsonlTurn', 'if ($0.generation > 0) { $0 = { ...$0, generation: 0 }; }'),
 ];
+
+// A scan that never looks at the request's abort signal.
+const SCAN_IGNORES_CANCEL = [atStart('src/mcp/util/event-loop.ts', 'yieldToEventLoop', `${ALWAYS} $0 = undefined;`)];
 
 // Two things keep a re-read from storing history again: a file is known by
 // its inode alone, and a turn already stored for the file is left alone.
@@ -529,6 +542,222 @@ export const GUARANTEES = [
     proof: 'is refused on the MCP route',
   },
 
+  // A tool that scans to the end of its range.
+  {
+    id: 'scan-search-matches-only',
+    rule: 'A search that scans to the end of its range keeps only the rows that match.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text(
+        SEARCH,
+        '      if (!predicate(row)) continue;\n      matches.push(row);',
+        '      matches.push(row);\n      if (!predicate(row)) continue;',
+      ),
+    ],
+    tests: [SEARCH_SCAN],
+    proof: 'scans a long range to its end in one call',
+  },
+  {
+    id: 'scan-search-one-result',
+    rule: 'A search keeps no more matches than one result holds, however large the limit.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text(
+        SEARCH,
+        'if (matchedBytes > RESULT_BYTE_CEILING) limit = matches.length;',
+        'if (matchedBytes > RESULT_BYTE_CEILING * 1_000_000) limit = matches.length;',
+      ),
+    ],
+    tests: [SEARCH_SCAN],
+    proof: 'keeps one result of matches, however large the limit',
+  },
+  {
+    id: 'scan-search-page-rows',
+    rule: 'A search reads storage a bounded page at a time, however large the limit.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text(SEARCH, ': Math.min(limitApplied + 1, SEARCH_SCAN_PAGE_ROWS),', ': limitApplied + 1,'),
+    ],
+    tests: [SEARCH_SCAN],
+    proof: 'keeps one result of matches, however large the limit',
+  },
+  {
+    id: 'scan-clusters-rows',
+    rule: 'Cluster discovery keeps a bounded number of rows, however long its range.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text(
+        ENGINE,
+        'if (events.length >= CLUSTER_MAX_RAW_OBSERVATIONS) {',
+        'if (events.length >= Number.MAX_SAFE_INTEGER) {',
+      ),
+    ],
+    tests: [SCANS],
+    proof: 'caps retained raw observations during an inherited-copy flood',
+  },
+  {
+    id: 'scan-clusters-bytes',
+    rule: 'Cluster discovery keeps a bounded number of stored bytes, however few rows hold them.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text(
+        ENGINE,
+        'if (retainedBytes + storedBytes > CLUSTER_MAX_RAW_STORED_BYTES) {',
+        'if (retainedBytes + storedBytes > Number.MAX_SAFE_INTEGER) {',
+      ),
+    ],
+    tests: [SCANS],
+    proof: 'caps retained raw bytes even when row count is small',
+  },
+  {
+    id: 'scan-clusters-delayed-lane',
+    rule: 'Looking for late-captured rows reads a bounded number of pages after the window, not the rest of the ledger.',
+    where: AGENTS_MEMORY,
+    violation: [text(ENGINE, '      maxPages: CLUSTER_DELAYED_LANE_MAX_PAGES,\n', '')],
+    tests: [SCANS],
+    proof: 'does not let 4,001 newer observations starve a historical on-time target',
+  },
+  {
+    id: 'scan-wait-one-source',
+    rule: 'wait_for_new_turns holds the rows of one source at a time, however many it is given.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text(
+        WAIT,
+        '  for (const filter of filters) {\n    results.push(await queryPollSource(storage, filter, signal));\n  }',
+        '  results.push(\n    ...(await Promise.all(filters.map((filter) => queryPollSource(storage, filter, signal)))),\n  );',
+      ),
+    ],
+    tests: [SCANS],
+    proof: 'wait_for_new_turns reads one source at a time',
+  },
+  {
+    id: 'scan-mru-one-source',
+    rule: 'echo_resolve_mru holds the rows of one source at a time, however many it is given.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text(
+        MRU,
+        '  for (const entry of uniqueSources) {\n    result[entry] = isSourceAppName(entry)\n      ? await resolveAppNameEntry(storage, entry, repoPath, signal)\n      : await resolveLiteralSourceEntry(storage, entry, repoPath, signal);\n  }',
+        '  await Promise.all(\n    uniqueSources.map(async (entry) => {\n      result[entry] = isSourceAppName(entry)\n        ? await resolveAppNameEntry(storage, entry, repoPath, signal)\n        : await resolveLiteralSourceEntry(storage, entry, repoPath, signal);\n    }),\n  );',
+      ),
+    ],
+    tests: [SCANS],
+    proof: 'echo_resolve_mru reads one source at a time',
+  },
+  {
+    id: 'cancel-search',
+    rule: 'A cancelled search stops its scan at the next page.',
+    where: AGENTS_MEMORY,
+    violation: SCAN_IGNORES_CANCEL,
+    tests: [SEARCH_SCAN],
+    proof: 'stops between pages when the request is cancelled',
+  },
+  {
+    id: 'cancel-clusters',
+    rule: 'A cancelled cluster discovery stops its scan at the next page.',
+    where: AGENTS_MEMORY,
+    violation: SCAN_IGNORES_CANCEL,
+    tests: [SCANS],
+    proof: 'cluster discovery stops between windows when the request is cancelled',
+  },
+  {
+    id: 'cancel-wait',
+    rule: 'A cancelled wait_for_new_turns stops its scan at the next page.',
+    where: AGENTS_MEMORY,
+    violation: SCAN_IGNORES_CANCEL,
+    tests: [SCANS],
+    proof: 'wait_for_new_turns stops between windows when the request is cancelled',
+  },
+  {
+    id: 'cancel-mru',
+    rule: 'A cancelled echo_resolve_mru stops its scan at the next page.',
+    where: AGENTS_MEMORY,
+    violation: SCAN_IGNORES_CANCEL,
+    tests: [SCANS],
+    proof: 'echo_resolve_mru stops between windows when the request is cancelled',
+  },
+
+  // One atom larger than a result.
+  {
+    id: 'atom-under-ceiling',
+    rule: 'An atom larger than one result is returned under the result ceiling.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text(
+        'src/mcp/tools/get-atoms.ts',
+        'atoms[0] = projectAtom(ev, fieldsSet, PAGE_BYTES - pageBytes(i + 1) + clippedBytes);',
+        'atoms[0] = projectAtom(ev, fieldsSet, Number.MAX_SAFE_INTEGER + clippedBytes * 0);',
+      ),
+    ],
+    tests: ['tests/mcp/get-atoms.test.ts'],
+    proof: 'stays under the ceiling and marks the clip',
+  },
+  {
+    id: 'atom-structure-kept',
+    rule: 'An atom shortened to fit a result loses its largest strings first, and keeps its structure and small values.',
+    where: OWNER_EVIDENCE,
+    violation: [
+      text('src/mcp/wire-shape/clip.ts', '  strings.sort((a, b) => b.size - a.size);', '  strings.length = 0;'),
+    ],
+    tests: [MATCH],
+    proof: 'elides the largest metadata strings first and keeps structure and small neighbours',
+  },
+  {
+    id: 'atom-metadata-cut-marked',
+    rule: 'Metadata shortened to fit a result is named in `truncations`.',
+    where: OWNER_EVIDENCE,
+    violation: [text('src/mcp/wire-shape/match.ts', "    m.truncations.push('metadata');\n", '')],
+    tests: [MATCH],
+    proof: 'elides the largest metadata strings first and keeps structure and small neighbours',
+  },
+  {
+    id: 'atom-content-cut-marked',
+    rule: 'Content shortened to fit a result is named in `truncations`.',
+    where: OWNER_EVIDENCE,
+    violation: [text('src/mcp/wire-shape/match.ts', "    m.truncations.push('content');\n", '')],
+    tests: [MATCH],
+    proof: 'gives content the room metadata leaves',
+  },
+
+  // Capture: what a turn's event holds.
+  {
+    id: 'capture-tool-output-whole',
+    rule: 'A tool output is stored whole.',
+    where: OWNER_EVIDENCE,
+    violation: [
+      atStart(
+        TURN_META,
+        'buildToolCall',
+        'if ($0.outputRaw !== undefined) $0 = { ...$0, outputRaw: $0.outputRaw.slice(0, 4_000) };',
+      ),
+    ],
+    tests: [REREAD],
+    proof: 'when an older build stored its tool output cut short',
+  },
+  {
+    id: 'capture-over-budget-stored',
+    rule: 'An event over the storage event budget is shortened and stored, and capture reads on.',
+    where: AGENTS_CHECKPOINT,
+    violation: [atStart(TURN_META, 'fitEventBudget', `${ALWAYS} return false;`)],
+    tests: [CLAUDE_CAPTURE],
+    proof: "shortens only the longest tool args of a turn that storage's event budget would reject",
+  },
+  {
+    id: 'capture-over-budget-by-overage',
+    rule: 'An event over the storage event budget loses only what it is over by.',
+    where: OWNER_EVIDENCE,
+    violation: [
+      text(
+        TURN_META,
+        'const room = stored(longest.length) - over - FIT_SLACK;',
+        'const room = Math.min(4_000, stored(longest.length) - over - FIT_SLACK);',
+      ),
+    ],
+    tests: [CLAUDE_CAPTURE],
+    proof: "shortens only the longest tool args of a turn that storage's event budget would reject",
+  },
+
   // Capture: checkpoints and re-reads.
   {
     id: 'checkpoint-durable',
@@ -569,6 +798,30 @@ export const GUARANTEES = [
     ],
     tests: [REREAD],
     proof: 'stores a turn again when only its tool output changed',
+  },
+  {
+    id: 'reread-cut-short-stored-whole',
+    rule: 'A turn an older build stored with its tool output cut short is stored once more, whole, on a re-read.',
+    where: OWNER_REPLAY,
+    violation: [
+      atStart(
+        SHARED,
+        'saidKey',
+        '$0 = { ...$0, metadata: { ...$0.metadata, tool_calls: null, thinking: null } };',
+      ),
+    ],
+    tests: [REREAD],
+    proof: 'when an older build stored its tool output cut short',
+  },
+  {
+    id: 'reread-shortened-not-again',
+    rule: 'A turn shortened to fit the storage event budget is not stored again on a re-read.',
+    where: OWNER_REPLAY,
+    violation: [
+      text(SHARED, 'if (typeof whole === "string") return whole;', 'if (typeof whole === "string" && whole.length === 0) return whole;'),
+    ],
+    tests: [REREAD],
+    proof: 'stores a turn shortened to fit storage once',
   },
   {
     id: 'rewrite-moved-not-again',
