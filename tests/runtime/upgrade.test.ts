@@ -39,6 +39,19 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
+// Called each time the backup is about to be written over the database.
+const overwrite = vi.hoisted(() => ({ about: null as (() => void) | null }));
+vi.mock('../../src/storage/backup.js', async (importOriginal) => {
+  const backup = await importOriginal<typeof import('../../src/storage/backup.js')>();
+  return {
+    ...backup,
+    restoreDatabase: (...args: Parameters<typeof backup.restoreDatabase>) => {
+      overwrite.about?.();
+      return backup.restoreDatabase(...args);
+    },
+  };
+});
+
 const DEADLINE_MS = 2_500;
 const OLD_SCHEMA = 7;
 
@@ -57,6 +70,7 @@ describe('upgrade and restore against a scratch home', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     volume.freeBytes = undefined;
+    overwrite.about = null;
   });
 
   const db = (): string => scratch.oldConfig.dbPath;
@@ -75,6 +89,29 @@ describe('upgrade and restore against a scratch home', () => {
   /** The bytes of a database's files, by suffix; null for one that is not there. */
   const bytesOf = (path: string): Array<string | null> =>
     DATABASE_FILES.map((suffix) => (existsSync(`${path}${suffix}`) ? sha(`${path}${suffix}`) : null));
+
+  interface Overwrite {
+    /** The newest copy the record named when the database was about to be written over. */
+    copy: string | undefined;
+    /** Whether that copy held, byte for byte, the files about to be written over. */
+    identical: boolean;
+    step: string | undefined;
+  }
+  /** Note every write of the backup over the database from here on. */
+  function watchOverwrites(label = OLD): Overwrite[] {
+    const seen: Overwrite[] = [];
+    overwrite.about = () => {
+      const copy = recorded(label).at(-1);
+      seen.push({
+        copy,
+        identical:
+          copy !== undefined &&
+          JSON.stringify(bytesOf(copied(copy))) === JSON.stringify(bytesOf(db())),
+        step: readUpgradeRecord(label)?.step,
+      });
+    };
+    return seen;
+  }
   const agentsDir = (): string => join(scratch.home, 'Library', 'LaunchAgents');
   const state = (path = db()) => readDatabaseState(path, { check: true });
   const sha = (path: string): string =>
@@ -809,11 +846,13 @@ describe('upgrade and restore against a scratch home', () => {
       240_000,
     );
 
-    it('a return to the old version is finished by running restore or upgrade again, and the database is restored once', async () => {
+    it('a return to the old version is finished by running restore or upgrade again: a fresh copy before every overwrite, and none once the database is back', async () => {
       const before = await oldVersionInstalled();
       await scratch.upgrade();
       storeOneMoreEvent();
+      const first = watchOverwrites();
       const points = distinct(await pointsOf(OLD, () => scratch.restore()));
+      expect(first).toMatchObject([{ identical: true, step: 'restoring' }]);
 
       const interrupted = points.filter((candidate) =>
         ['restoring', 'returned'].includes(candidate.step),
@@ -834,21 +873,43 @@ describe('upgrade and restore against a scratch home', () => {
         for (const finish of ['restore', 'upgrade'] as const) {
           const where = `killed after ${point.after} (record ${point.step}), then ${finish}`;
           await returnTo(point);
-          // Once the record says the database is back, whatever is in it stays.
-          const kept = point.step === 'returned' ? 1 : 0;
-          if (kept === 1) storeATurnNothingElseHolds();
+          const copiesAtTheKill = copiesPutAside();
+          const bytesAtTheKill = copiesAtTheKill.map((copy) => bytesOf(copied(copy)));
+          // Something captured after the kill, into whatever the database was then.
+          storeATurnNothingElseHolds();
+          const eventsAtTheKill = state().events;
+          const overwrites = watchOverwrites();
+
           const result = await (finish === 'restore' ? scratch.restore() : scratch.upgrade());
+
           expect(result, where).toMatchObject({ outcome: 'restored', label: OLD });
-          expect(state(), where).toMatchObject({
-            schemaVersion: OLD_SCHEMA,
-            events: before.events + kept,
-          });
-          expect(turnsNothingElseHolds(), where).toBe(kept);
-          // The first copy is the database the new version left, however often the return ran.
-          expect(state(copied(recorded()[0]!)), where).toMatchObject({
-            schemaVersion: latestSchemaVersion(),
-            events: before.events + 1,
-          });
+          for (const written of overwrites) {
+            // Its own copy, recorded, of exactly what it replaced.
+            expect(written, where).toMatchObject({ identical: true, step: 'restoring' });
+            expect(copiesAtTheKill, where).not.toContain(written.copy);
+          }
+          expect(new Set(overwrites.map((written) => written.copy)).size, where).toBe(overwrites.length);
+          if (point.step === 'returned') {
+            // Once the record says the database is back, whatever is in it stays.
+            expect(overwrites, where).toEqual([]);
+            expect(turnsNothingElseHolds(), where).toBe(1);
+            expect(state(), where).toMatchObject({ schemaVersion: OLD_SCHEMA, events: eventsAtTheKill });
+          } else {
+            expect(overwrites, where).toHaveLength(1);
+            expect(turnsNothingElseHolds(), where).toBe(0);
+            expect(turnsNothingElseHolds(copied(overwrites[0]!.copy!)), where).toBe(1);
+            expect(state(copied(overwrites[0]!.copy!)).events, where).toBe(eventsAtTheKill);
+            expect(state(), where).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events });
+          }
+          // No copy a kill left, recorded or not, is changed or removed by the run that finishes:
+          // the first is still the database the new version left.
+          expect(copiesAtTheKill.map((copy) => bytesOf(copied(copy))), where).toEqual(bytesAtTheKill);
+          if (copiesAtTheKill.length > 0) {
+            expect(state(copied(copiesAtTheKill[0]!)), where).toMatchObject({
+              schemaVersion: latestSchemaVersion(),
+              events: before.events + 1,
+            });
+          }
           expect(scratch.plistOf(OLD), where).toBe(before.plist);
           await expectOneHealthyAgent(OLD, where);
         }
