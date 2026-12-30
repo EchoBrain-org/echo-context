@@ -1678,7 +1678,9 @@ export async function storeOversizedRecordPage(opts: {
 export async function wireJsonlExtractor(opts: {
   prefix: string;
   offsetMap: Map<string, { offset: number }>;
-  handle: (path: string) => Promise<void>;
+  /** One pass over a file. Resolves true when the pass read less than the
+   * file holds on purpose, so another is due wherever this one got to. */
+  handle: (path: string) => Promise<boolean | void>;
   log: Logger;
   getPersistedOffset?: (path: string) => Promise<number>;
   /** Catches equal-sized replacement files that an offset-only comparison
@@ -1758,8 +1760,9 @@ export async function wireJsonlExtractor(opts: {
     activePathDirty = false;
     const offsetBefore = offsetMap.get(path)?.offset ?? 0;
     let retryAfterTransientChange = false;
+    let readShort = false;
     try {
-      await handle(path);
+      readShort = (await handle(path)) === true;
     } catch (err) {
       if (err instanceof JsonlSourceChangedError) {
         retryAfterTransientChange = true;
@@ -1778,9 +1781,9 @@ export async function wireJsonlExtractor(opts: {
       activePath = null;
       let rerun = activePathDirty || retryAfterTransientChange;
       const offsetAfter = offsetMap.get(path)?.offset ?? 0;
-      if (!rerun && offsetAfter !== offsetBefore) {
+      if (!rerun && (readShort || offsetAfter !== offsetBefore)) {
         rerun = await pathNeedsCatchUp(path);
-      } else if (!rerun && offsetAfter === offsetBefore) {
+      } else if (!rerun) {
         try {
           const current = await stat(path);
           if (current.size - offsetAfter > MAX_JSONL_READ_BYTES) {

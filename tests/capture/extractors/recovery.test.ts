@@ -305,6 +305,23 @@ describe.each(providers)("$name: recovery", (provider) => {
     }
   });
 
+  it("reads on to the end of the file after replaying a page of a killed pass that held nothing to store", async () => {
+    const open: SeedTurn = { user: "Q1" };
+    const answered: SeedTurn = { user: "Q1", assistant: "A1" };
+    provider.seed(root, [open]);
+    // The page is named in the checkpoint; its end is never written.
+    const killed = new KilledStorage(join(dir, "context.db"), 2);
+    await pass(killed);
+    expect(killed.writes).toBe(2);
+    killed.close();
+
+    provider.seed(root, [answered]);
+    const resumed = await start(new SqliteStorage(join(dir, "context.db")));
+    await handle!.initialCatchUp;
+
+    expect(await contents(resumed)).toEqual([text(answered)]);
+  });
+
   it("goes back to the start of the page, under a new generation, when a turn it has already stored is rewritten during the pass", async () => {
     const long = "x".repeat(6_000);
     const rest: SeedTurn = { user: "Q2", assistant: "A2" };

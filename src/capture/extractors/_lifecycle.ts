@@ -409,7 +409,9 @@ export async function startJsonlExtractor<
     return { entry: saved, inspection, generation };
   }
 
-  async function pass(path: string): Promise<void> {
+  /** Resolves true when it replayed an interrupted page, which ends where
+   * that page did and not where the file does. */
+  async function pass(path: string): Promise<boolean> {
     const projectIdentityCache = createBoundedResourceCache<{
       canonical_root: string;
       project_key: string;
@@ -447,7 +449,11 @@ export async function startJsonlExtractor<
     }
     // A checkpoint that still names an inflight page was interrupted while
     // storing it; replay that exact page so every segment gets its old key.
-    const replayThrough = cur.inflight_source?.page_through_offset;
+    const inflightThrough = cur.inflight_source?.page_through_offset;
+    const replayThrough =
+      inflightThrough !== undefined && inflightThrough > cur.offset
+        ? inflightThrough
+        : undefined;
     const page = await provider.parse(path, {
       offset: cur.offset,
       session: cur.session,
@@ -455,9 +461,7 @@ export async function startJsonlExtractor<
         ? { rewindSession: cur.page_start.session }
         : {}),
       ...(cur.open_turn !== undefined ? { open: cur.open_turn } : {}),
-      ...(replayThrough !== undefined && replayThrough > cur.offset
-        ? { replayThrough }
-        : {}),
+      ...(replayThrough !== undefined ? { replayThrough } : {}),
       ...(cur.raw_fallback !== undefined ? { inRawRecord: true } : {}),
     });
     const sessions = page.sessions;
@@ -507,7 +511,7 @@ export async function startJsonlExtractor<
               durable = await save(path, entry, inspection, pageStart);
             },
           });
-          return;
+          return replayThrough !== undefined;
         }
         let lastTimestamp = cur.last_timestamp;
         for (const [index, turn] of page.turns.entries()) {
@@ -614,6 +618,7 @@ export async function startJsonlExtractor<
         });
       }
       await assertJsonlSourceSnapshotCurrent(path, sourceAtResume);
+      return replayThrough !== undefined;
     } catch (err) {
       if (!(err instanceof JsonlSourceChangedError)) throw err;
       // A settled append beyond the page is current, while a proof that raced
