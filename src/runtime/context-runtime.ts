@@ -7,6 +7,7 @@ import {
 import { createLogger } from '../logging/index.js';
 import { startMcpServer, type McpServerHandle } from '../mcp/server.js';
 import { SqliteStorage } from '../storage/sqlite.js';
+import { assertWalFitsDatabase } from '../storage/wal-fit.js';
 import type { ContextRuntimeConfig } from './config.js';
 import { HealthTracker, type HealthSnapshot } from './health.js';
 import { acquirePidLock, type PidLock } from './pid-lock.js';
@@ -130,6 +131,8 @@ export async function startContextRuntime(
   }
 
   try {
+    // Opening the database writes its log into it, so look first.
+    assertWalFitsDatabase(config.dbPath);
     // Own the database before opening storage, which migrates it: a daemon
     // refused here has not touched a database another daemon is serving.
     databaseAuthority = acquireDatabaseAuthority(config.dbPath) ?? undefined;

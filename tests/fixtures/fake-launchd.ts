@@ -81,6 +81,7 @@ class FakeLaunchd {
   readonly disabled = new Set<string>();
   readonly behaviour = new Map<string, DaemonBehaviour>();
   private readonly jobs = new Map<string, Job>();
+  private readonly byHand: Job[] = [];
   private readonly starts = new Map<string, number>();
   private readonly exiting = new Set<{ pid: number; port: string; server: Server }>();
   private nextPid = 40_000;
@@ -232,7 +233,7 @@ class FakeLaunchd {
       startedAt: 0,
       healthyAfterMs: 0,
       start: 0,
-      ...readPlist(plistPath),
+      ...(plistPath === '' ? { env: {}, runAtLoad: false, keepAlive: false } : readPlist(plistPath)),
       server: null,
       listening: false,
     };
@@ -295,7 +296,7 @@ class FakeLaunchd {
   private lsof(args: readonly string[]): SpawnResult {
     const port = /^-iTCP:(\d+)$/.exec(args.find((arg) => arg.startsWith('-iTCP:')) ?? '')?.[1];
     const pids = [
-      ...[...this.jobs.values()]
+      ...[...this.jobs.values(), ...this.byHand]
         .filter((job) => job.listening && job.env['ECHO_CONTEXT_PORT'] === port)
         .map((job) => job.pid),
       ...[...this.exiting].filter((process) => process.port === port).map((process) => process.pid),
@@ -310,9 +311,30 @@ class FakeLaunchd {
     return failed(127, `unexpected command: ${command}`);
   };
 
+  /** A daemon someone started from a shell: it holds the port, and launchd
+   * knows nothing of it. */
+  async runByHand(port: number): Promise<void> {
+    const job = this.load('');
+    job.env['ECHO_CONTEXT_PORT'] = String(port);
+    job.pid = this.nextPid;
+    this.nextPid += 1;
+    job.server = createServer((_request, response) => {
+      response.statusCode = 503;
+      response.end('{}');
+    });
+    this.byHand.push(job);
+    await new Promise<void>((resolve) => {
+      job.server!.listen(port, '127.0.0.1', () => {
+        job.listening = true;
+        resolve();
+      });
+    });
+  }
+
   /** Stop every process and forget every loaded job, as a shutdown does. */
   async powerOff(): Promise<void> {
-    for (const job of this.jobs.values()) this.stopProcess(job);
+    for (const job of [...this.jobs.values(), ...this.byHand]) this.stopProcess(job);
+    this.byHand.length = 0;
     this.jobs.clear();
     for (const process of [...this.exiting]) this.exit(process);
     await new Promise((resolve) => setTimeout(resolve, 50));

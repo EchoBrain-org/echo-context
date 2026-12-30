@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs';
+import { rmSync, writeFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { eventually, NEW, OLD, useScratchHome } from '../fixtures/launchd-scratch-home.js';
 import {
@@ -61,6 +61,27 @@ describe('install, cutover, rollback and recover against a scratch home', () => 
 
     await fakeLaunchd.rebootAndLogin();
     expect(fakeLaunchd.loaded()).toEqual([OLD]);
+  }, 60_000);
+
+  it('names the receipt when it cannot be read, and installs again once it is moved aside', async () => {
+    await scratch.installOld();
+    await expect(scratch.recover()).rejects.toThrow(/there is no authority receipt at .*cutover\.json/);
+    await scratch.cutover();
+    const path = authorityReceiptPath(scratch.newConfig.home);
+    // What a power cut during a receipt write could leave.
+    writeFileSync(path, '');
+
+    await expect(scratch.recover()).rejects.toThrow(`authority receipt is not readable: ${path}`);
+    await expect(scratch.installNew()).rejects.toThrow(
+      `authority receipt is not readable: ${path}`,
+    );
+    expect(fakeLaunchd.running()).toEqual([NEW]);
+
+    rmSync(path);
+    await scratch.installNew();
+    expect(fakeLaunchd.running()).toEqual([NEW]);
+    await fakeLaunchd.rebootAndLogin();
+    expect(fakeLaunchd.loaded()).toEqual([NEW]);
   }, 60_000);
 
   it('recovers onto an old service that was slow to come back, however often recover is run', async () => {

@@ -13,7 +13,7 @@ import type {
   ExtractorHealthState,
   FreshnessProbe,
 } from "../contracts.js";
-import type { Logger } from "../../logging/index.js";
+import { createLogger, type Logger } from "../../logging/index.js";
 import { StorageBudgetExceededError } from "../../storage/budgets.js";
 import { SOURCE_APP_FIELD } from "../../source-app.js";
 import type { Storage } from "../../storage/interface.js";
@@ -106,25 +106,78 @@ export function nextEventTimestamp(
     : timestamp;
 }
 
-/** What an event says of a turn: which part of a long turn it is, and its
- *  words, tool calls and thinking. An event shortened to fit the storage
- *  budget carries the key of the whole turn, so a re-read of that turn
- *  matches it however much the re-read is shortened by. */
+/** The time a file's next event must follow, for a checkpoint written at
+ *  `offset`. Moving a file back to an earlier offset forgets it: the turns
+ *  from there on are read again, each at its own time. */
+export function lastTimestampAt(
+  offset: number,
+  before: { offset: number; last_timestamp?: string } | undefined,
+): string | undefined {
+  return before === undefined || offset < before.offset
+    ? undefined
+    : before.last_timestamp;
+}
+
+/** Metadata that is not compared when a re-read asks whether a turn is
+ *  already stored. Every other stored field is, so a field added later is
+ *  compared unless it is named here. */
+const NOT_COMPARED = new Set([
+  // Where the turn sat and when it was read. The file's path gives the
+  // project and session id, and the lookup is for that path alone.
+  "turn_index",
+  "byte_offset",
+  "mtime",
+  "source_generation",
+  "project",
+  "session_id",
+  // Sampled from the disk at the time of the read.
+  "git_state",
+  "branch",
+  "canonical_root",
+  "project_key",
+  // Which turn it is and when: the turn id and the event's time decide these.
+  "logical_turn_id",
+  "occurred_at",
+  "observed_at",
+  // Carried into the turn from the records before it. Codex rewrites a file
+  // without its copied history, and every turn left is still the same turn.
+  "history_mode",
+  "codex",
+  "observation_kind",
+  // Which extractor read the file, which its path decides.
+  SOURCE_APP_FIELD,
+  // Counts of the stored tool calls, written by earlier versions only.
+  "tool_call_total",
+  "tool_calls_truncated",
+]);
+
+function inKeyOrder(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(inKeyOrder);
+  if (value === null || typeof value !== "object") return value;
+  const record = value as Record<string, unknown>;
+  return Object.fromEntries(
+    Object.keys(record)
+      .sort()
+      .map((key) => [key, inKeyOrder(record[key])]),
+  );
+}
+
+/** What an event says of a turn: its text and all of its metadata that
+ *  comes from the turn itself. An event shortened to fit the storage budget
+ *  carries the key of the whole turn, so a re-read of that turn matches it
+ *  however much the re-read is shortened by. */
 function saidKey(event: {
   content: string;
   metadata?: Record<string, unknown>;
 }): string {
-  const metadata = event.metadata ?? {};
-  const whole = metadata["unshortened_digest"];
+  const whole = event.metadata?.["unshortened_digest"];
   if (typeof whole === "string") return whole;
+  const said = Object.entries(event.metadata ?? {}).filter(
+    ([key]) => !NOT_COMPARED.has(key),
+  );
   return createHash("sha256")
     .update(
-      JSON.stringify([
-        metadata["parts_after"] ?? null,
-        event.content,
-        metadata["tool_calls"] ?? null,
-        metadata["thinking"] ?? null,
-      ]),
+      JSON.stringify([event.content, inKeyOrder(Object.fromEntries(said))]),
     )
     .digest()
     .subarray(0, 12)
@@ -146,31 +199,43 @@ function storableTime(timestamp: string): string | undefined {
   }
 }
 
-/** What is stored for one session file, by what each event says: the turn
- *  ids that said it and the times it is stored under. */
+interface StoredEvent {
+  id: string | undefined;
+  at: number;
+  /** The turn of the file it stood for last: which re-read (generation), and
+   *  where the turn sat in it, so the same turn tried again finds it. */
+  stoodFor?: { generation: number; position: string };
+}
+
+/** The events stored for one session file, by what each says. When they
+ *  were read, during re-read `generation`, the file's turns up to the time
+ *  `through` had already been met, so events up to then were spoken for. */
 interface StoredTurns {
-  ids: Set<string>;
-  times: Map<string, number[]>;
+  said: Map<string, StoredEvent[]>;
   events: number;
+  read: { generation: number; through: number };
 }
 
 function rememberTurn(
   turns: StoredTurns,
   event: { timestamp: string; content: string; metadata?: Record<string, unknown> },
+  stoodFor?: StoredEvent["stoodFor"],
 ): void {
   const said = saidKey(event);
-  const id = turnId(event.metadata);
-  if (id !== undefined) turns.ids.add(`${id} ${said}`);
-  const times = turns.times.get(said);
-  if (times === undefined) turns.times.set(said, [Date.parse(event.timestamp)]);
-  else times.push(Date.parse(event.timestamp));
+  const row: StoredEvent = {
+    id: turnId(event.metadata),
+    at: Date.parse(event.timestamp),
+    ...(stoodFor !== undefined ? { stoodFor } : {}),
+  };
+  const rows = turns.said.get(said);
+  if (rows === undefined) turns.said.set(said, [row]);
+  else rows.push(row);
   turns.events += 1;
 }
 
-/** A stored event is the same turn when it says the same and either carries
- *  the same turn id or is stored within this long of the turn's time. A time
- *  is moved a millisecond past the event stored before it, and a provider
- *  that rewrites a file may give a turn another id. */
+/** A stored event without a turn id is the same turn if it is stored
+ *  within this long of the turn's time. A stored time
+ *  is a millisecond past the event stored before it, so it can run ahead. */
 const SAME_TURN_MS = 1_000;
 
 /** A read blocks the process for as long as its page takes, and requests
@@ -181,12 +246,15 @@ const STORED_TURN_PAGE_ROWS = 8;
 const MAX_REMEMBERED_EVENTS = 100_000;
 
 const storedTurns = new WeakMap<Storage, Map<string, StoredTurns>>();
+const rereadLog = createLogger("capture.reread");
+const saidOverCap = new WeakMap<Storage, Set<string>>();
 
 /** What is stored for one session file, read once in bounded pages and kept
  *  until the files read since need the room. */
 async function storedTurnsOf(
   storage: Storage,
   source: string,
+  read: StoredTurns["read"],
 ): Promise<StoredTurns> {
   let files = storedTurns.get(storage);
   if (files === undefined) {
@@ -199,7 +267,8 @@ async function storedTurnsOf(
     files.set(source, known);
     return known;
   }
-  let turns: StoredTurns = { ids: new Set(), times: new Map(), events: 0 };
+  let turns: StoredTurns = { said: new Map(), events: 0, read };
+  let notRemembered = 0;
   try {
     const pages = readPages(storage, {
       source,
@@ -208,19 +277,27 @@ async function storedTurnsOf(
     });
     for await (const page of pages) {
       for (const event of page.events) {
-        if (
-          turns.events < MAX_REMEMBERED_EVENTS &&
-          event.metadata?.["capture_fragment"] === undefined
-        ) {
-          rememberTurn(turns, event);
-        }
+        if (event.metadata?.["capture_fragment"] !== undefined) continue;
+        if (turns.events < MAX_REMEMBERED_EVENTS) rememberTurn(turns, event);
+        else notRemembered += 1;
       }
     }
   } catch (err) {
     // An event too large to read back cannot be compared. The file's turns
     // are then stored again rather than the file never being read.
     if (!(err instanceof StorageBudgetExceededError)) throw err;
-    turns = { ids: new Set(), times: new Map(), events: 0 };
+    turns = { said: new Map(), events: 0, read };
+  }
+  const said = saidOverCap.get(storage) ?? new Set<string>();
+  saidOverCap.set(storage, said);
+  if (notRemembered > 0 && !said.has(source)) {
+    // Their turns are stored once more when the file is read again.
+    said.add(source);
+    rereadLog.warn("stored_turns_not_all_remembered", {
+      path: source.slice("fs:".length),
+      remembered: turns.events,
+      not_remembered: notRemembered,
+    });
   }
   files.set(source, turns);
   let kept = 0;
@@ -237,8 +314,19 @@ async function storedTurnsOf(
  *  ends, so a replayed page stores nothing twice. Once a file has been found
  *  changed and read again (generation above zero), positions mean nothing: a
  *  turn already stored for the file is not stored again wherever it now
- *  sits, and any other turn is keyed by the turn itself. Returns the
- *  timestamp the file's next event must follow. */
+ *  sits, and any other turn is keyed by the turn itself.
+ *
+ *  A stored event is the same turn when it says the same and, if it carries
+ *  a turn id, the turn's id is equal. If it carries none, its time stands
+ *  in: the event must be stored within a second of the turn, and it stands
+ *  for one turn only, so not for a turn met earlier, in this run or one
+ *  before it. A turn given another id, one that lost its id, or one without
+ *  an id moved by more than a second, is therefore stored once more.
+ *
+ *  Never lose a changed turn, then never hand an unchanged one to a waiter;
+ *  a repeat is the lesser fault, so a turn that may be new is stored.
+ *
+ *  Returns the timestamp the file's next event must follow. */
 export async function storeJsonlTurn(opts: {
   extractor: Parameters<typeof captureDedupeKey>[0];
   /** Path, session, end offset and, for one record in parts, which part. */
@@ -273,22 +361,50 @@ export async function storeJsonlTurn(opts: {
     );
   // The pipeline rejects a time it cannot store; leave that to it.
   const storedTime = storableTime(timestamp);
-  const ownTime = storableTime(candidate.timestamp);
-  if (opts.generation === 0 || storedTime === undefined || ownTime === undefined) {
+  if (opts.generation === 0 || storedTime === undefined) {
     return {
       result: await store(captureDedupeKey(opts.extractor, opts.position)),
       timestamp,
     };
   }
   const id = turnId(candidate.metadata);
-  const known = await storedTurnsOf(storage, candidate.source);
-  const near = [Date.parse(storedTime), Date.parse(ownTime)];
-  const stored =
-    (id !== undefined && known.ids.has(`${id} ${said}`)) ||
-    (known.times.get(said) ?? []).some((at) =>
-      near.some((time) => Math.abs(at - time) <= SAME_TURN_MS),
-    );
-  if (stored) return { result: { accepted: true }, timestamp };
+  const { generation } = opts;
+  const at = Date.parse(storedTime);
+  const own = Date.parse(storableTime(candidate.timestamp) ?? storedTime);
+  const previous = Date.parse(opts.previousTimestamp ?? "");
+  const known = await storedTurnsOf(storage, candidate.source, {
+    generation,
+    // 0.1.0-beta.11 carries the time of a file's last event into a re-read
+    // of it. A time that far past this turn's own says nothing of what the
+    // re-read has met.
+    through: previous <= own + SAME_TURN_MS ? previous : NaN,
+  });
+  const rows = known.said.get(said) ?? [];
+  if (id !== undefined && rows.some((row) => row.id === id)) {
+    return { result: { accepted: true }, timestamp };
+  }
+  const near = [at, own];
+  const turn = { generation, position: JSON.stringify(opts.position) };
+  const spokenFor = (row: StoredEvent): boolean =>
+    (row.stoodFor?.generation === generation &&
+      row.stoodFor.position !== turn.position) ||
+    (known.read.generation === generation && row.at <= known.read.through);
+  const standIn = rows
+    .filter(
+      (row) =>
+        row.id === undefined &&
+        !spokenFor(row) &&
+        near.some((time) => Math.abs(row.at - time) <= SAME_TURN_MS),
+    )
+    .sort((a, b) => a.at - b.at)[0];
+  if (standIn !== undefined) {
+    standIn.stoodFor = turn;
+    return {
+      result: { accepted: true },
+      // Keeps the event spoken for when the file is next looked at.
+      timestamp: standIn.at > at ? new Date(standIn.at).toISOString() : timestamp,
+    };
+  }
   const result = await store(
     captureDedupeKey(opts.extractor, [
       candidate.source,
@@ -298,7 +414,7 @@ export async function storeJsonlTurn(opts: {
     ]),
   );
   if (result.accepted) {
-    rememberTurn(known, { ...candidate, timestamp: storedTime });
+    rememberTurn(known, { ...candidate, timestamp: storedTime }, turn);
   }
   return { result, timestamp };
 }

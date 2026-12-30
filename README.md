@@ -37,26 +37,69 @@ again from the start. A file is read again only when it was replaced by
 another file, cut short, or rewritten before the point capture had reached.
 
 On such a re-read every turn is compared with what is already stored for the
-file. A stored event is the same turn when it holds the same part of the turn,
-the same words, tool calls and thinking, and either the same provider turn id
-or a time within one second of the turn's. A turn that is already stored is
-not stored again, wherever it now sits in the file, and `wait_for_new_turns`
-does not report it. A turn that is new, or whose
-words, tool calls or thinking changed, is stored beside the earlier version.
-A first read stores events under the same ids as 0.1.0-beta.11, so the two
-versions can take turns on one database.
+file. A turn that is already stored is not stored again, wherever it now sits
+in the file, and `wait_for_new_turns` does not report it. Any other turn is
+stored beside what is there. A first read stores events under the same ids as
+0.1.0-beta.11, so the two versions can take turns on one database.
+
+A stored event is the same turn when both of these hold:
+
+1. It says the same: the same text and the same metadata. Everything stored
+   is compared except where the turn sat and when it was read (`turn_index`,
+   `byte_offset`, `mtime`, `source_generation`, and `project` and
+   `session_id`, which come from the file's path); what was sampled from the
+   disk at that time (`git_state`, `branch`, `canonical_root`,
+   `project_key`); and session state carried in from earlier records
+   (`codex`, `history_mode`, `observation_kind`), which changes when Codex
+   rewrites a file without its copied history.
+2. It is that turn. If the stored event carries a provider turn id, the
+   turn's id must be equal and time plays no part. If the stored event has no
+   id, it must be stored within one second of the turn, and one stored event
+   stands for one turn only: a second turn that says the same within that
+   second has to find an event of its own, or is stored.
+
+The order of concern is: never lose a turn that is new or changed; then never
+report an unchanged turn as new; a turn stored once more is the lesser fault.
+So whatever is not surely the same turn is stored, at its own time, which a
+waiter that has read the file is already past. These are stored once more on
+a re-read by design:
+
+- A turn whose provider turn id changed, or that was stored with one and no
+  longer has it.
+- A turn without a turn id whose time moved by more than a second, or whose
+  stored time ran more than a second ahead of its own because thousands of
+  events before it shared one timestamp and have since left the file.
+- A turn first stored in two segments, because the session paused for more
+  than a minute: it is stored as one whole turn.
+- A Codex turn with tool calls that 0.1.0-beta.10 or earlier stored. Those
+  versions kept only the name of each tool call; the new event also carries
+  its arguments and output.
+- Events of one file beyond the 100,000 stored events capture keeps in mind
+  for the files it is re-reading. Capture logs
+  `stored_turns_not_all_remembered` once for such a file, with the counts.
 
 Known limits:
 
-- A turn first stored in two segments, because the session paused for more
-  than a minute, is stored once more as one whole turn when its file is read
-  again.
-- A Codex turn with tool calls that 0.1.0-beta.10 or earlier stored is stored
-  once more when its file is read again. Those versions kept only the name of
-  each tool call; the new event also carries its arguments and output.
-- A turn that has no provider turn id, and whose stored time ran more than a
-  second ahead of its own because thousands of events before it shared one
-  timestamp, is stored once more when those events leave the file.
+- A new turn, with a turn id or without, is not stored when all of these
+  hold: the daemon restarted after the file's last re-read; the turn says the
+  same as a stored turn of the file that has no id; and the turn's own time
+  is earlier than the turn before it, so that it would be stored within a
+  second of that stored turn.
+- A new turn that says exactly the same as a stored event without a turn id,
+  within one second of it, is taken to be that event's turn when that turn
+  has left the file: nothing is stored for it and, if it carries a turn id,
+  the id is not recorded. If that turn is still in the file further down, it
+  is the one stored once more.
+- Two segments of one turn that say exactly the same, with no tool call in
+  either, are one stored event after a re-read.
+- If 0.1.0-beta.11 is killed part-way through a re-read and this version
+  finishes it, and every stored event of the file lies within one second (a
+  short file, or a fork's copied history at one timestamp), the turns without
+  a turn id that were still to come are stored once more and reported as new,
+  as that version would have done itself.
+- If this version is killed part-way through a re-read and 0.1.0-beta.11
+  finishes it, that version stores every turn of the page it resumes in once
+  more.
 - A change to an early turn that keeps the file's inode and length is not
   noticed, whether or not the file's modification time moves: capture proves
   the file's length and the last page it read, not the whole file.
@@ -438,7 +481,9 @@ and normalization layers continue to recognize those historical records.
 ## Founder-live and cutover
 
 First prove the exact installed artifact in an isolated lane. Its database,
-home, port, and launchd label are intentionally separate from final authority:
+home, port, and launchd label are intentionally separate from final authority.
+Give it a port that no other agent uses: `install` refuses a port that another
+enabled or running agent of this package names in its plist, and says which.
 
 ```sh
 FOUNDER_HOME="$HOME/.echo-context-founder-live"
@@ -451,10 +496,10 @@ FOUNDER_HOME="$HOME/.echo-context-founder-live"
   --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST" \
   --home "$FOUNDER_HOME" \
   --db "$FOUNDER_HOME/data/context.db" \
-  --port 39478 \
+  --port 39479 \
   --label com.echo.context.candidate
 
-"$EXACT_CLI" status --port 39478
+"$EXACT_CLI" status --port 39479
 ```
 
 Exercise health, the service API, all six MCP tools, capture catch-up, bounded
@@ -484,6 +529,10 @@ FINAL_DB="$FINAL_HOME/data/context.db"
   --db "$FINAL_DB" \
   --label com.echo.context
 ```
+
+`--legacy-db` is the database the legacy agent runs on. For an agent of this
+package that is the `ECHO_CONTEXT_DB_PATH` in its plist, and `cutover` refuses
+any other path; the copy check below compares the new database against it.
 
 `cutover` unloads the named legacy service when it is running, starts the exact
 package at the configured endpoint, and accepts readiness only
@@ -527,28 +576,37 @@ service and gives it as long to become healthy as a cutover gives the next one;
 if that is not long enough it reports so and leaves the service running, and
 running it again finishes the recovery. For an interrupted rollback it finishes
 the rollback; if the legacy service does not become healthy in time it returns
-to the next service, as `rollback` itself does, and reports `next` as the
-accepted authority.
+to the next service, as `rollback` itself does. It then reports `next` as the
+accepted authority, prints why the rollback was not finished
+(`rollbackNotFinished`), and exits with status 2 rather than 0, because the
+service running is the one the operator was leaving.
 
 `cutover`, `rollback` and `recover` manage only the two labels they are given.
-Any other agent that uses the same port must be disabled by hand before a
-cutover, or it can win the port at the next login. A machine upgraded from
-0.1.0-beta.10 still has that version's agent, `com.echo.context.live`, enabled
-and not loaded. List what is disabled with
-`launchctl print-disabled gui/$(id -u)`, then either disable the old agent:
+Any other agent that uses the same port could win it at the next login, so
+`cutover` and `install` first read `~/Library/LaunchAgents` and refuse, before
+changing anything, while another agent of this package names the same port
+and is enabled or loaded. The message names the agent and the commands. A
+plist there that cannot be read is refused too, by its path, since it may
+name the port; a folder or a dangling link with that ending is passed over. A
+machine upgraded from 0.1.0-beta.10 still has that version's agent,
+`com.echo.context.live`, enabled and not loaded. Either boot it out and
+disable it, with both commands in this order, since `disable` alone leaves a
+loaded agent loaded:
 
 ```sh
+launchctl bootout gui/$(id -u)/com.echo.context.live   # "No such process" is fine
 launchctl disable gui/$(id -u)/com.echo.context.live
 ```
 
 or cut over onto its label, which replaces its plist (here from an agent
-labelled `com.echo.context.beta11`; add the port if it is not the default):
+labelled `com.echo.context.beta11`, whose database is the
+`ECHO_CONTEXT_DB_PATH` in its plist; add the port if it is not the default):
 
 ```sh
 "$EXACT_CLI" cutover \
   --label com.echo.context.live --replace \
   --legacy-label com.echo.context.beta11 \
-  --legacy-db "$LEGACY_DB" \
+  --legacy-db "$BETA11_DB" \
   --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
   --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST" \
   --home "$FINAL_HOME" --db "$FINAL_DB"
@@ -578,16 +636,30 @@ working. The same steps are the way out when `recover` reports that the
 legacy service of an interrupted cutover cannot start, and when neither service
 was accepted after a failed rollback.
 
+If a command reports `authority receipt is not readable`, the receipt file it
+names was damaged, by a power cut for instance. Move that file aside, stop and
+disable the agent that should not run, and reinstall the other with
+`install --replace`. `rollback` and `recover` need a new cutover after that.
+
 ### Restoring the database from a backup
 
 The daemon is bound to its database by path and inode. Stop the service, then
-restore in a way that keeps the file:
+restore into the file that is there:
 
 ```sh
 sqlite3 "$FINAL_DB" ".restore '/path/to/backup.db'"
-# or
-cp /path/to/backup.db "$FINAL_DB"
 ```
+
+Do not copy a backup over the database. After a crash the old write-ahead log
+(`context.db-wal`) is still beside it, and SQLite would write that log into
+the copied file and damage it. The daemon checks for this before it opens the
+database and refuses to start, leaving the file as it is, with
+`context.db-wal does not belong to this database file`. The agent discards the
+message; `install --replace` with the usual arguments makes the same check and
+prints it. If the file was copied from a backup, delete
+`context.db-wal` and `context.db-shm` and start the service again. The check
+cannot see a log that was restarted after the backup was taken while the
+database did not grow in between, so `.restore` remains the way to restore.
 
 A restore that puts another file at the path is refused at start with
 `configured database digest does not match runtime database identity`, which

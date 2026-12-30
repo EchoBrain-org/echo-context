@@ -10,6 +10,7 @@ import {
   DEFAULT_LAUNCHD_LABEL,
   cutoverLaunchdAgent,
   installLaunchdAgent,
+  RECOVER_RETURNED_TO_NEXT_EXIT_CODE,
   recoverLaunchdAuthority,
   rollbackLaunchdCutover,
   uninstallLaunchdAgent,
@@ -315,14 +316,21 @@ async function main(): Promise<void> {
         'recover requires --expected-promotion-receipt-digest SHA256',
       );
     }
-    print(
-      await recoverLaunchdAuthority({
-        cliPath: fileURLToPath(import.meta.url),
-        expectedArtifactDigest,
-        expectedPromotionReceiptDigest,
-        config: resolveContextRuntimeConfig(configEnvironment(recoverArgs)),
-      }),
-    );
+    const recovered = await recoverLaunchdAuthority({
+      cliPath: fileURLToPath(import.meta.url),
+      expectedArtifactDigest,
+      expectedPromotionReceiptDigest,
+      config: resolveContextRuntimeConfig(configEnvironment(recoverArgs)),
+    });
+    print(recovered);
+    if (recovered.rollbackNotFinished !== undefined) {
+      process.stderr.write(
+        `echo-context: the rollback to ${recovered.legacyLabel} was not finished; ` +
+          `${recovered.nextLabel} is the running service again: ` +
+          `${recovered.rollbackNotFinished}\n`,
+      );
+      process.exitCode = RECOVER_RETURNED_TO_NEXT_EXIT_CODE;
+    }
     return;
   }
 

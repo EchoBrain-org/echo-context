@@ -1,6 +1,7 @@
 import {
   closeSync,
   fchmodSync,
+  fsyncSync,
   lstatSync,
   openSync,
   renameSync,
@@ -122,6 +123,8 @@ export function atomicWrite(opts: AtomicWriteOpts): void {
       // Re-apply existing mode in case the process umask stripped bits.
       fchmodSync(fd, existingMode);
     }
+    // A rename can reach the disk before the bytes it names.
+    fsyncSync(fd);
   } catch (err) {
     if (fd !== undefined) {
       try {

@@ -2,6 +2,7 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   unlinkSync,
@@ -17,6 +18,7 @@ import { atomicWrite } from '../echo-home/adapters/atomic-write.js';
 import type { ContextRuntimeConfig } from './config.js';
 import { ECHO_CONTEXT_VERSION } from '../version.js';
 import { inspectSchemaCompatibility } from '../storage/migrate.js';
+import { assertWalFitsDatabase } from '../storage/wal-fit.js';
 import {
   authorityReceiptPath,
   createAuthorityReceipt,
@@ -389,6 +391,15 @@ function xml(value: string): string {
     .replaceAll("'", '&apos;');
 }
 
+function unxml(value: string): string {
+  return value
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll('&amp;', '&');
+}
+
 interface LaunchIdentity {
   instanceNonce: string;
   artifactDigest: string;
@@ -592,6 +603,67 @@ function launchdAgentIsDisabled(label: string): boolean {
   );
 }
 
+/** Refuse while another agent of this package names the same port and can
+ * start at login or is loaded now, since launchd starts a loaded agent again
+ * even when it is disabled: whichever starts first takes the port, and the
+ * commands here manage only the labels they are given. */
+function assertNoOtherAgentOnPort(port: number, managed: readonly string[]): void {
+  const folder = join(homedir(), 'Library', 'LaunchAgents');
+  if (!existsSync(folder)) return;
+  for (const file of readdirSync(folder).sort()) {
+    if (!file.endsWith('.plist')) continue;
+    let raw: string;
+    try {
+      raw = readFileSync(join(folder, file), 'utf8');
+    } catch (err) {
+      // A folder or a dangling link is not an agent.
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'EISDIR' || code === 'ENOENT') continue;
+      throw new Error(
+        `could not read ${join(folder, file)} to see whether that launch agent uses ` +
+          `port ${port}: ${errorMessage(err)}`,
+      );
+    }
+    const label = /<key>Label<\/key>\s*<string>([^<]+)<\/string>/.exec(raw)?.[1];
+    if (
+      label === undefined ||
+      managed.includes(label) ||
+      !new RegExp(`<key>ECHO_CONTEXT_PORT</key>\\s*<string>${port}</string>`).test(raw)
+    ) {
+      continue;
+    }
+    if (!launchdAgentIsDisabled(label) || launchdProcess(label).loaded) {
+      const target = `${launchDomain()}/${label}`;
+      throw new Error(
+        `launch agent ${label} also uses port ${port} and can start; ` +
+          `disabling it alone leaves it loaded, so run both, in this order: ` +
+          `launchctl bootout ${target}; launchctl disable ${target}`,
+      );
+    }
+  }
+}
+
+/** An agent of this package names its database in its plist. A cutover from
+ * any other ledger would leave behind what that agent has stored. */
+function assertLegacyDatabaseIsTheAgents(
+  legacyLabel: string,
+  legacyPlistPath: string,
+  legacyDbPath: string,
+): void {
+  const recorded = /<key>ECHO_CONTEXT_DB_PATH<\/key>\s*<string>([^<]+)<\/string>/.exec(
+    readFileSync(legacyPlistPath, 'utf8'),
+  )?.[1];
+  if (recorded === undefined) return;
+  const agentsDb = unxml(recorded);
+  const real = (path: string): string =>
+    existsSync(path) ? realpathSync(path) : resolve(path);
+  if (real(legacyDbPath) !== real(agentsDb)) {
+    throw new Error(
+      `--legacy-db ${legacyDbPath} is not the database ${legacyLabel} runs on: ${agentsDb}`,
+    );
+  }
+}
+
 async function ensureLaunchdAgentStarted(
   label: string,
   plistPath: string,
@@ -617,6 +689,7 @@ function assertContextDatabase(path: string): void {
   if (!existsSync(path)) {
     throw new Error(`context database does not exist: ${path} (run echo-context migrate first)`);
   }
+  assertWalFitsDatabase(path);
   const db = new Database(path, { readonly: true, fileMustExist: true });
   try {
     const migrationsDir = join(
@@ -1046,6 +1119,14 @@ async function installLaunchdAgentUnlocked(
     } catch (recoveryErr) {
       recoveryErrors.push(`candidate bootout: ${errorMessage(recoveryErr)}`);
     }
+    if (!candidateStopped && previousPlist === null) {
+      // Its plist stays on disk, so it would start at the next login.
+      try {
+        disableLaunchdAgent(label);
+      } catch (recoveryErr) {
+        recoveryErrors.push(`candidate disable: ${errorMessage(recoveryErr)}`);
+      }
+    }
     if (candidateStopped) {
       try {
         if (previousPlist !== null) {
@@ -1102,6 +1183,7 @@ export async function installLaunchdAgent(
           `stop and disable it first: launchctl bootout ${target}; launchctl disable ${target}`,
       );
     }
+    assertNoOtherAgentOnPort(options.config.port, [label]);
     const installed = await installLaunchdAgentUnlocked(options);
     if (supersedes !== undefined) {
       writeAuthorityReceipt(options.config.home, {
@@ -1392,6 +1474,8 @@ async function cutoverLaunchdAgentUnlocked(
   if (resolve(options.legacyDbPath) === resolve(options.config.dbPath)) {
     throw new Error('legacy and next database paths must differ');
   }
+  assertLegacyDatabaseIsTheAgents(options.legacyLabel, legacyPlistPath, options.legacyDbPath);
+  assertNoOtherAgentOnPort(options.config.port, [nextLabel, options.legacyLabel]);
   assertContextDatabase(options.config.dbPath);
   const artifact = verifyExpectedArtifact(
     options.cliPath,
@@ -1714,7 +1798,14 @@ export interface LaunchdRecoverResult {
   legacyLabel: string;
   nextLabel: string;
   authorityReceiptPath: string;
+  /** Why an interrupted rollback could not be finished, when recover went
+   * back to the next service the operator was leaving. */
+  rollbackNotFinished?: string;
 }
+
+/** recover exits with this when it settled on the service an interrupted
+ * rollback was leaving, so a script does not go on as if it had rolled back. */
+export const RECOVER_RETURNED_TO_NEXT_EXIT_CODE = 2;
 
 async function recoverLaunchdAuthorityUnlocked(
   options: LaunchdRecoverOptions,
@@ -1780,6 +1871,7 @@ async function recoverLaunchdAuthorityUnlocked(
   }
 
   if (receipt.status === 'rollback_ambiguous') {
+    let rollbackNotFinished: string | undefined;
     try {
       await rollbackLaunchdCutoverUnlocked({
         legacyLabel: receipt.legacyLabel,
@@ -1797,6 +1889,7 @@ async function recoverLaunchdAuthorityUnlocked(
         err.acceptedAuthority === 'next' &&
         err.failedPhase !== 'persist_failure_state';
       if (!settledOnNext) throw err;
+      rollbackNotFinished = errorMessage(err);
     }
     const settled = readAuthorityReceipt(options.config.home);
     return {
@@ -1805,6 +1898,7 @@ async function recoverLaunchdAuthorityUnlocked(
       legacyLabel: receipt.legacyLabel,
       nextLabel: receipt.nextLabel,
       authorityReceiptPath: receiptPath,
+      ...(rollbackNotFinished !== undefined ? { rollbackNotFinished } : {}),
     };
   }
 

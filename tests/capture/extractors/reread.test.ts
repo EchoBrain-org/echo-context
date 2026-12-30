@@ -449,6 +449,172 @@ describe.each([claudeCode, codex])(
       expect(await handedToWaiter(since)).toEqual([text(THREE[0]!)]);
     });
 
+    // An event keeps every tool call of its turn and the files they name.
+    it.runIf(provider === claudeCode)(
+      "stores a running turn again, and wakes a waiter, when tool calls past its fiftieth were added before the file was replaced",
+      async () => {
+        const edit = (n: number): unknown => ({
+          type: "assistant",
+          sessionId: "s1",
+          cwd: "/Users/x/proj",
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: `t${n}`,
+                name: "Edit",
+                input: { file_path: `/p/f${n}.ts`, old_string: "a", new_string: "b" },
+              },
+            ],
+            stop_reason: "tool_use",
+          },
+          uuid: `e${n}`,
+          timestamp: new Date(Date.parse(at(1, 2)) + n * 1_000).toISOString(),
+        });
+        const running = (edits: number): unknown[] => [
+          provider.exchange(1, THREE[0]!)[0],
+          ...Array.from({ length: edits }, (_, n) => edit(n)),
+        ];
+        const quiet = new Date(Date.now() - 2 * JSONL_QUIET_MS);
+        writeJsonl(path, running(60));
+        utimesSync(path, quiet, quiet);
+        await pass();
+        const toolCalls = (event: { metadata?: Record<string, unknown> }) =>
+          (event.metadata?.["tool_calls"] as unknown[]).length;
+        const first = await allEvents(storage, { order: "asc" });
+        expect(first.map(toolCalls)).toEqual([60]);
+        const since = first[0]!.timestamp;
+
+        const replacement = `${path}.replacement`;
+        writeJsonl(replacement, running(80));
+        utimesSync(replacement, quiet, quiet);
+        renameSync(replacement, path);
+        await pass();
+
+        const events = await allEvents(storage, { order: "asc" });
+        expect(events.map(toolCalls).sort()).toEqual([60, 80]);
+        expect(
+          new Set(
+            events.flatMap(
+              (event) => event.metadata?.["files_referenced"] as string[],
+            ),
+          ).size,
+        ).toBe(80);
+        expect(await handedToWaiter(since)).toHaveLength(1);
+      },
+    );
+
+    // Two quick identical prompts with identical replies. Claude Code gives
+    // each turn its own id; these Codex records carry none.
+    it("stores and hands over a turn appended after a re-read that repeats the last turn's words within a second", async () => {
+      await firstRead();
+      const copy = `${path}.copy`;
+      copyFileSync(path, copy);
+      renameSync(copy, path);
+      await pass();
+      expect(await stored()).toEqual(THREE.map(text));
+      const since = (
+        await waitForNewTurns(storage, {
+          sources: [`fs:${path}`],
+          since: "2026-01-01T00:00:00.000Z",
+          timeout: 0,
+        })
+      ).next_since;
+
+      const again = (
+        provider.exchange(3, THREE[2]!) as Array<{
+          timestamp: string;
+          uuid?: string;
+        }>
+      ).map((record) => ({
+        ...record,
+        timestamp: new Date(Date.parse(record.timestamp) + 700).toISOString(),
+        ...(record.uuid === undefined ? {} : { uuid: `${record.uuid}-again` }),
+      }));
+      appendJsonl(path, again);
+      await pass();
+
+      expect(await stored()).toEqual([...THREE, THREE[2]!].map(text));
+      expect(await handedToWaiter(since)).toEqual([text(THREE[2]!)]);
+
+      copyFileSync(path, copy);
+      renameSync(copy, path);
+      await pass();
+      expect(await stored()).toHaveLength(4);
+    });
+
+    // A process killed after the checkpoint that starts a re-read: from then
+    // on nothing it writes reaches the database.
+    async function killedAfterCheckpoint(nth: number): Promise<void> {
+      const upsert = storage.upsertCaptureCheckpoint.bind(storage);
+      const append = storage.append.bind(storage);
+      let checkpoints = 0;
+      const dead = (): never => {
+        throw new Error("killed");
+      };
+      storage.upsertCaptureCheckpoint = async (checkpoint) => {
+        if (checkpoints >= nth) dead();
+        checkpoints += 1;
+        return upsert(checkpoint);
+      };
+      storage.append = async (event, options) => {
+        if (checkpoints >= nth) dead();
+        return append(event, options);
+      };
+      handle = await provider.start(storage, root);
+      await handle.initialCatchUp.catch(() => undefined);
+      await handle.stop();
+      handle = null;
+      storage.upsertCaptureCheckpoint = upsert;
+      storage.append = append;
+      expect(checkpoints).toBe(nth);
+    }
+
+    it.each([1, 2, 3])(
+      "stores nothing when a re-read of turns without ids at one timestamp is killed after checkpoint %i",
+      async (nth) => {
+        const flat = (
+          records(THREE) as Array<{ timestamp: string; uuid?: string }>
+        ).map((record) => ({
+          ...Object.fromEntries(
+            Object.entries(record).filter(([key]) => key !== "uuid"),
+          ),
+          timestamp: "2026-05-01T10:01:00.000Z",
+        }));
+        writeJsonl(path, flat);
+        await pass();
+        const before = await allEvents(storage, { order: "asc" });
+        expect(before).toHaveLength(3);
+        const since = before.at(-1)!.timestamp;
+
+        const copy = `${path}.copy`;
+        copyFileSync(path, copy);
+        renameSync(copy, path);
+        await killedAfterCheckpoint(nth);
+        await pass();
+
+        expect(
+          (await allEvents(storage, { order: "asc" })).map((event) => event.id),
+        ).toEqual(before.map((event) => event.id));
+        expect(await handedToWaiter(since)).toEqual([]);
+      },
+    );
+
+    it("stores a changed early turn at its own time, and wakes no waiter, when the re-read is killed after its first checkpoint", async () => {
+      const since = await firstRead();
+      const corrected = { question: "Q2", answer: "a longer B2" };
+
+      writeJsonl(path, records([THREE[0]!, corrected, THREE[2]!]));
+      await killedAfterCheckpoint(1);
+      await pass();
+
+      expect((await stored()).sort()).toEqual(
+        [...THREE, corrected].map(text).sort(),
+      );
+      expect(await handedToWaiter(since)).toEqual([]);
+    });
+
     // State written by the installed 0.1.0-beta.11: a file it read, re-read
     // after a replacement, and then saw grow, so its last turn is stored
     // under a re-read key only. tests/fixtures/beta11-reread-state.json is
@@ -884,16 +1050,38 @@ describe("Codex: a fork is rewritten in place without its copied history", () =>
     expect(await ids()).toEqual(before);
   }, 120_000);
 
-  it("stores nothing when the rewritten file gives the surviving turns other turn ids", async () => {
+  // Both sides carry a turn id, so the ids decide: these are other turns to
+  // a re-read, stored at their own times, which no waiter is past.
+  it("stores the surviving turns once more, and wakes no waiter, when the rewritten file gives them other turn ids", async () => {
     writeJsonl(path, [header("legacy"), ...copiedHistory(8), ...ownTurns("b2")]);
     await pass();
     const before = await ids();
     expect(before).toHaveLength(11);
+    const since = (await storage.query({ order: "desc", limit: 1 })).events[0]!
+      .timestamp;
 
     rewriteInPlace([header("paginated"), ...ownTurns("c3")]);
     await pass();
 
     expect(captured.writes.join("")).toContain("jsonl_source_reset");
-    expect(await ids()).toEqual(before);
+    const after = await allEvents(storage, { order: "asc" });
+    expect(after).toHaveLength(14);
+    expect(
+      after
+        .filter((event) => !before.includes(event.id))
+        .map((event) => event.content),
+    ).toEqual([1, 2, 3].map((n) => `USER: Q${n}\n\nASSISTANT: A${n}`));
+    const woken = await waitForNewTurns(storage, {
+      sources: [`fs:${path}`],
+      since,
+      timeout: 0,
+    });
+    expect(woken.turn_ids).toEqual([]);
+
+    const copy = `${path}.copy`;
+    writeJsonl(copy, [header("paginated"), ...ownTurns("c3")]);
+    renameSync(copy, path);
+    await pass();
+    expect(await ids()).toHaveLength(14);
   });
 });

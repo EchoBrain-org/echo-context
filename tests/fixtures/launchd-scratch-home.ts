@@ -129,7 +129,14 @@ export interface ScratchHome {
   /** Install the old agent again over itself, with `--replace`. */
   reinstallOld: () => Promise<unknown>;
   installNew: () => Promise<unknown>;
-  cutover: (options?: { replace?: boolean; deadlineMs?: number }) => Promise<unknown>;
+  /** Install the new version's agent under another label, same port. */
+  installAs: (label: string, replace?: boolean) => Promise<unknown>;
+  plistPath: (label: string) => string;
+  cutover: (options?: {
+    replace?: boolean;
+    deadlineMs?: number;
+    legacyDbPath?: string;
+  }) => Promise<unknown>;
   rollback: () => ReturnType<typeof rollbackLaunchdCutover>;
   recover: () => ReturnType<typeof recoverLaunchdAuthority>;
   backdateReceiptDigests: () => void;
@@ -212,6 +219,8 @@ export function useScratchHome(deadlineMs: number): ScratchHome {
     installOld: () => install(OLD, oldConfig, false),
     reinstallOld: () => install(OLD, oldConfig, true),
     installNew: () => install(NEW, newConfig, true),
+    installAs: (label, replace = false) => install(label, newConfig, replace),
+    plistPath: (label) => join(home, 'Library', 'LaunchAgents', `${label}.plist`),
     cutover: (options = {}) =>
       cutoverLaunchdAgent({
         ...ARTIFACT,
@@ -219,7 +228,7 @@ export function useScratchHome(deadlineMs: number): ScratchHome {
         config: newConfig,
         label: NEW,
         legacyLabel: OLD,
-        legacyDbPath: oldConfig.dbPath,
+        legacyDbPath: options.legacyDbPath ?? oldConfig.dbPath,
         healthTimeoutMs: options.deadlineMs ?? deadlineMs,
         replace: options.replace ?? false,
       }),

@@ -35,6 +35,7 @@ import {
   readJsonlOpenTurn,
   readJsonlRawFallback,
   segmentParts,
+  lastTimestampAt,
   storeJsonlTurn,
   readJsonlTail,
   storeOversizedRecordPage,
@@ -2148,9 +2149,10 @@ export async function startCodexExtractor(
     if (entry.open_turn !== undefined) {
       state["jsonl_open_turn"] = entry.open_turn;
     }
-    // Only a stored event moves this; every other checkpoint keeps it.
+    // Only a stored event moves this, and only a move back forgets it.
     const lastTimestamp =
-      entry.last_timestamp ?? offsetMap.get(path)?.last_timestamp;
+      entry.last_timestamp ??
+      lastTimestampAt(entry.offset, offsetMap.get(path));
     if (lastTimestamp !== undefined)
       state["jsonl_last_timestamp"] = lastTimestamp;
     await storage.upsertCaptureCheckpoint({
@@ -2268,6 +2270,7 @@ export async function startCodexExtractor(
       sourceAtResume = retryAtDurable
         ? resumeProof.inspection
         : await inspectJsonlSource(path, resetOffset);
+      const keptTimestamp = lastTimestampAt(resetOffset, cur);
       const reset: OffsetEntry = {
         offset: resetOffset,
         turn_index: retryAtDurable
@@ -2275,6 +2278,9 @@ export async function startCodexExtractor(
           : (boundedPageStart?.turn_index ?? cur.turn_index),
         source: makeJsonlCheckpointSource(sourceAtResume, generation),
         ...boundaryState(retryAtDurable ? cur : boundedPageStart),
+        ...(keptTimestamp !== undefined
+          ? { last_timestamp: keptTimestamp }
+          : {}),
       };
       cur = reset;
       // A replaced/truncated source rewinds to zero. A mismatch confined to
