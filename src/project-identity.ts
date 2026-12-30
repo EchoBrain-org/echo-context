@@ -21,7 +21,6 @@ export const GIT_PROBE_TIMEOUT_MS = 1_500;
 
 /** Safe to write into SQL text: storage builds the same key there. */
 export const WORKSPACE_PROJECT_KEY_PREFIX = 'local:workspace:';
-const OBSERVED_PROJECT_KEY_PREFIX = 'local:observed:';
 /** A longer value is not a path a row could have stored as its source. */
 const MAX_ROOT_BYTES = STORAGE_DESCRIPTOR_SOURCE_BYTES;
 
@@ -35,22 +34,20 @@ export function canonicalRootOfProjectKey(projectKey: string): string | undefine
   return root.length > 0 ? root : undefined;
 }
 
-/** A key that names only the directory a row was observed in. */
-export function isObservedProjectKey(projectKey: string): boolean {
-  return projectKey.startsWith(OBSERVED_PROJECT_KEY_PREFIX);
-}
-
 export interface RowProject {
   key: string;
   canonical_root?: string;
   observed_root?: string;
+  /** The key is the directory the row was observed in, taken as a workspace
+   * because the row stored nothing stronger. */
+  fallback?: true;
 }
 
 /** The project a stored row is in, whatever query reads it. Which field is
  * present decides, strongest first: a field that is there but unusable names
  * no project and never falls back to a weaker one. A row that stored only the
- * directory it was observed in is in that directory's own key space, because
- * nothing stored says which workspace the directory belongs to.
+ * directory it was observed in is in the workspace of that directory, marked
+ * as a fallback: nothing stored says the directory is a workspace root.
  * `observedRoot` is where the row was observed when its provider recorded
  * that somewhere other than `repo_root`. */
 export function projectOfRow(
@@ -59,6 +56,7 @@ export function projectOfRow(
 ): RowProject | undefined {
   const canonicalRoot = stringField(metadata, 'canonical_root');
   let key: string | undefined;
+  let fallback = false;
   if (hasField(metadata, 'project_key')) {
     key = stringField(metadata, 'project_key');
   } else if (hasField(metadata, 'canonical_root')) {
@@ -67,12 +65,14 @@ export function projectOfRow(
         ? projectKeyForCanonicalRoot(canonicalRoot)
         : undefined;
   } else if (observedRoot !== undefined && observedRoot.length > 0) {
-    key = `${OBSERVED_PROJECT_KEY_PREFIX}${observedRoot}`;
+    key = projectKeyForCanonicalRoot(observedRoot);
+    fallback = true;
   }
   if (key === undefined || key.length === 0) return undefined;
   const project: RowProject = { key };
   if (canonicalRoot !== undefined) project.canonical_root = canonicalRoot;
   if (observedRoot !== undefined) project.observed_root = observedRoot;
+  if (fallback) project.fallback = true;
   return project;
 }
 
@@ -87,7 +87,7 @@ export interface ProjectScope {
 /** Whether a repository-scoped query reaches the row. The same precedence as
  * `projectOfRow`; storage's SQL filter is its translation. A row that stored
  * only a directory is reached when that directory is inside the repository,
- * and keeps its own project. A row with no identity at all is reached only
+ * and keeps the project of its own directory. A row with no identity at all is reached only
  * when the caller proved it another way. */
 export function rowIsInScope(
   metadata: Record<string, unknown> | undefined,

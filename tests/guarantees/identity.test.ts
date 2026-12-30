@@ -182,9 +182,44 @@ describe('which project a row is in', () => {
     expect(await projectOf(subdir)).toEqual(unscoped);
     expect(unscoped['project_key']).toBe(project_key);
     expect(unscoped['canonical_root_only']).toBe(project_key);
-    // A row that stored only a directory never claims a workspace.
-    expect(unscoped['repo_root_only']).not.toMatch(/^local:workspace:/);
-    expect(unscoped['repo_root_only_subdirectory']).not.toMatch(/^local:workspace:/);
+    // A row that stored only a directory is in that directory's workspace.
+    expect(unscoped['repo_root_only']).toBe(projectKeyForCanonicalRoot(repo));
+    expect(unscoped['repo_root_only_subdirectory']).toBe(projectKeyForCanonicalRoot(subdir));
+  });
+
+  it('joins an old row at a workspace\'s own directory to that workspace, and marks a group of only old rows', async () => {
+    const store = new SqliteStorage(':memory:');
+    stores.push(store);
+    const thread = (session: string) => ({
+      session_id: session,
+      thread_kind: 'root',
+      thread_id: session,
+      root_thread_id: session,
+      observation_kind: 'original',
+    });
+    const at = (minute: number, session: string, project: Record<string, unknown>) => ({
+      source: `fs:/Users/dev/.claude/projects/-x/${session}.jsonl`,
+      timestamp: `2026-12-01T10:0${minute}:00.000Z`,
+      content: `USER: q${minute}\n\nASSISTANT: a${minute}`,
+      metadata: { ...thread(session), ...project, logical_turn_id: `turn-${minute}` },
+    });
+    await store.append(at(1, 'old-root', { repo_root: '/srv/repo' }));
+    await store.append(at(2, 'old-subdir', { repo_root: '/srv/repo/packages/api' }));
+    await store.append(
+      at(3, 'current', {
+        repo_root: '/srv/repo/packages/api',
+        canonical_root: '/srv/repo',
+        project_key: 'local:workspace:/srv/repo',
+      }),
+    );
+
+    const result = await findClusters(store, { since: SINCE, until: UNTIL, group_by: 'project' });
+    expect(
+      result.groups!.map((group) => [group.project_key, group.segment_count, group.identity_quality]).sort(),
+    ).toEqual([
+      ['local:workspace:/srv/repo', 2, 'canonical'],
+      ['local:workspace:/srv/repo/packages/api', 1, 'fallback'],
+    ]);
   });
 });
 

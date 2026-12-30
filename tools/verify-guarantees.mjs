@@ -927,18 +927,12 @@ export const GUARANTEES = [
     proof: 'is the same whether or not the query names a repository',
   },
   {
-    id: 'identity-project-no-invented-workspace',
-    rule: 'A row that stored only the directory it was observed in never names a workspace.',
+    id: 'identity-project-fallback-marked',
+    rule: 'A row that stored only the directory it was observed in is marked as a fallback identity, and joins the workspace at that directory.',
     where: OWNER_IDENTITY,
-    violation: [
-      text(
-        PROJECT,
-        'key = `${OBSERVED_PROJECT_KEY_PREFIX}${observedRoot}`;',
-        'key = projectKeyForCanonicalRoot(observedRoot);',
-      ),
-    ],
-    tests: [PROJECT_RULE],
-    proof: 'a row that stored only a directory never names a workspace',
+    violation: [text(PROJECT, 'if (fallback) project.fallback = true;', 'if (fallback) delete project.fallback;')],
+    tests: [IDENTITY],
+    proof: 'joins an old row at a workspace',
   },
   {
     id: 'identity-project-sql-translation',

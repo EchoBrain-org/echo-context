@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { threadOwner, turnKey } from '../../normalize/identity.js';
 import type { NormalizedContextEvent } from '../../normalize/types.js';
-import { isObservedProjectKey, projectKeyForCanonicalRoot } from '../../project-identity.js';
+import { projectKeyForCanonicalRoot } from '../../project-identity.js';
 import type { RecentWorkContextResponse } from '../../trace/types.js';
 import { compareTimestampInstants } from '../../util/timestamp.js';
 import { normaliseRepoPath } from '../util/repo-path.js';
@@ -180,7 +180,7 @@ function projectIdentity(
   if (projectKey !== undefined) {
     return {
       key: `project\u0000${projectKey}`,
-      quality: isObservedProjectKey(projectKey) ? 'fallback' : 'canonical',
+      quality: atom.project?.fallback === true ? 'fallback' : 'canonical',
       projectKey,
     };
   }
@@ -209,7 +209,7 @@ function explicitThreadIdentity(
   return {
     key: `thread\u0000${projectPart}\u0000${provider}\u0000root\u0000${owner}`,
     quality:
-      rootThreadId === undefined || projectKey === undefined || isObservedProjectKey(projectKey)
+      rootThreadId === undefined || projectKey === undefined || atom.project?.fallback === true
         ? 'fallback'
         : 'canonical',
     projectKey: projectKey ?? null,
@@ -246,6 +246,8 @@ function addToGroup(
     };
     groups.set(identity.key, group);
   }
+  // One canonically identified member makes the group's identity canonical.
+  if (identity.quality === 'canonical') group.identity = identity;
   group.atoms.set(atom.id, atom);
   if (threadKey !== undefined) group.threadKeys.add(threadKey);
 }

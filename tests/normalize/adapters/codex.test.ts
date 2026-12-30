@@ -169,7 +169,7 @@ describe('codex adapter', () => {
     expect(malformedCanonicalRoot.project).toBeUndefined();
   });
 
-  it('puts a row that stored only a directory in that directory\'s own key space', () => {
+  it('takes the directory of a row that stored nothing stronger as its workspace, and says so', () => {
     const normalized = normalizeEvent({
       ...codexFixture,
       id: 'evt_codex_legacy_project',
@@ -178,8 +178,9 @@ describe('codex adapter', () => {
     if (normalized === null) throw new Error('expected adapter to match');
 
     expect(normalized.project).toEqual({
-      key: 'local:observed:/Users/dev/Desktop/demo-repo',
+      key: 'local:workspace:/Users/dev/Desktop/demo-repo',
       observed_root: '/Users/dev/Desktop/demo-repo',
+      fallback: true,
     });
   });
 });

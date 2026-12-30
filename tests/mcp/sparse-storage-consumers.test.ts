@@ -688,8 +688,8 @@ describe('bounded sparse-scan MCP consumers', () => {
         .map((atom) => atom.project)
         .sort((left, right) => left!.key.localeCompare(right!.key));
     expect(projects(scoped)).toEqual([
-      { key: 'local:observed:/repo/packages/a', observed_root: '/repo/packages/a' },
-      { key: 'local:observed:/repo/packages/b', observed_root: '/repo/packages/b' },
+      { key: 'local:workspace:/repo/packages/a', observed_root: '/repo/packages/a', fallback: true },
+      { key: 'local:workspace:/repo/packages/b', observed_root: '/repo/packages/b', fallback: true },
     ]);
     expect(projects(unscoped)).toEqual(projects(scoped));
   });

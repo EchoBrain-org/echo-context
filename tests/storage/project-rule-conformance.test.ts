@@ -1,7 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { normalizeEvent } from '../../src/context-adapters/normalization.js';
 import {
-  isObservedProjectKey,
   projectKeyForCanonicalRoot,
   projectOfRow,
   rowIsInScope,
@@ -25,7 +24,7 @@ const PROJECT_KEYS: Field[] = [
   ABSENT,
   projectKeyForCanonicalRoot(REPO),
   projectKeyForCanonicalRoot('/other'),
-  'local:observed:/users/dev/myrepo',
+  'another:key:/users/dev/myrepo',
   'github.com/org/repo',
   null,
   '',
@@ -126,7 +125,7 @@ describe('the row-to-project rule and its SQL translation', () => {
   it('a workspace query reaches every row whose project is that workspace', () => {
     for (const row of rows) {
       const project = projectOfRow(row.metadata);
-      if (project === undefined || isObservedProjectKey(project.key)) continue;
+      if (project === undefined || project.fallback === true) continue;
       const scope = { key: project.key, roots: normalizeLegacyProjectRoots(project.key, undefined) };
       expect(rowIsInScope(row.metadata, scope), JSON.stringify(row.metadata)).toBe(true);
     }
@@ -136,7 +135,7 @@ describe('the row-to-project rule and its SQL translation', () => {
     const other = { key: projectKeyForCanonicalRoot('/third'), roots: ['/third', '/users', '/'] };
     for (const row of rows) {
       const project = projectOfRow(row.metadata);
-      if (project === undefined || isObservedProjectKey(project.key)) continue;
+      if (project === undefined || project.fallback === true) continue;
       expect(rowIsInScope(row.metadata, other), JSON.stringify(row.metadata)).toBe(false);
     }
   });
@@ -149,12 +148,14 @@ describe('the row-to-project rule and its SQL translation', () => {
     }
   });
 
-  it('a row that stored only a directory never names a workspace', () => {
+  it('a row that stored only a directory is marked as a fallback, and no other row is', () => {
     for (const row of rows) {
-      const { project_key, canonical_root } = row.metadata;
-      if (project_key !== undefined || canonical_root !== undefined) continue;
+      const { project_key, canonical_root, repo_root } = row.metadata;
+      const onlyDirectory = project_key === undefined && canonical_root === undefined;
       const project = projectOfRow(row.metadata);
-      if (project !== undefined) expect(isObservedProjectKey(project.key)).toBe(true);
+      if (project === undefined) continue;
+      expect(project.fallback === true, JSON.stringify(row.metadata)).toBe(onlyDirectory);
+      if (onlyDirectory) expect(project.key).toBe(projectKeyForCanonicalRoot(repo_root as string));
     }
   });
 });
