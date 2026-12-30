@@ -1,11 +1,23 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { echoResolveMru } from '../../src/mcp/tools/echo-resolve-mru.js';
 import { findClusters } from '../../src/mcp/tools/find-clusters.js';
+import { searchMemories } from '../../src/mcp/tools/search-memories.js';
+import { waitForNewTurns } from '../../src/mcp/tools/wait-for-new-turns.js';
 import { projectKeyForCanonicalRoot, resolveCanonicalRoot } from '../../src/project-identity.js';
+import type { StorageSelectPageObservation } from '../../src/storage/budgets.js';
 import type { CaptureEvent } from '../../src/storage/interface.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
+import { captureOutput } from '../fixtures/output.js';
+import {
+  createScratchHome,
+  startScratchRuntime,
+  type ScratchHome,
+  type ScratchRuntime,
+} from '../fixtures/scratch-runtime.js';
+import { seedClaudeSession, seedCodexSession } from '../fixtures/sessions.js';
 
 // Owner decision 5: "a turn is one logical conversational turn even when
 // stored as several segments; expose segment counts separately when useful.
@@ -252,5 +264,153 @@ describe('rows of one session', () => {
     const projects = await findClusters(store, { since: SINCE, until: UNTIL, group_by: 'project' });
     const group = projects.groups!.find((candidate) => candidate.representative_atom_ids.includes(broken));
     expect(group!.project_key).toBeNull();
+  });
+});
+
+// The scratch home keeps its sessions in `claude-projects/` and
+// `codex-sessions/`: neither path says which app wrote the files.
+describe('sessions captured from a directory that does not name its app', () => {
+  let scratch: ScratchHome;
+  let daemon: ScratchRuntime | undefined;
+  let output: ReturnType<typeof captureOutput>;
+  beforeEach(() => {
+    scratch = createScratchHome();
+    output = captureOutput();
+  });
+  afterEach(async () => {
+    await daemon?.stop();
+    daemon = undefined;
+    output.restore();
+    scratch.remove();
+  });
+
+  const call = async (tool: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    const result = await daemon!.callTool(tool, args);
+    expect(result.isError, result.text).toBe(false);
+    return JSON.parse(result.text) as Record<string, unknown>;
+  };
+
+  it('are found by app name in every tool, and every stored row says its app, project and thread', async () => {
+    const requestCopy = JSON.stringify({
+      type: 'api-request-blob',
+      sessionId: 'c1a0de00-0000-4000-8000-000000000001',
+      hash: 'h',
+      message: { role: 'user', content: 'a copy of the request, not a turn' },
+    });
+    const files = {
+      claude_code: seedClaudeSession(scratch.claudeProjectsDir, {
+        id: 'c1a0de00-0000-4000-8000-000000000001',
+        turns: [
+          { user: 'first prompt', assistant: 'first reply' },
+          { raw: requestCopy },
+          { user: 'second prompt', assistant: 'second reply' },
+        ],
+      }),
+      codex: seedCodexSession(scratch.codexSessionsDir, {
+        id: '019f5f43-20f0-7000-8000-0000000000c1',
+        turns: [{ user: 'codex prompt', assistant: 'codex reply' }],
+      }),
+    };
+    daemon = await startScratchRuntime(scratch);
+
+    for (const [app, file] of Object.entries(files)) {
+      const found = (await call('search_memories', { source_app: app })) as {
+        matches: { source: string; metadata: Record<string, unknown> }[];
+      };
+      expect(found.matches.length, app).toBe(app === 'codex' ? 1 : 2);
+      for (const match of found.matches) {
+        expect(match.source).toBe(`fs:${file}`);
+        expect(match.metadata).toMatchObject({
+          source_app: app,
+          project_key: expect.stringMatching(/^local:workspace:/),
+          root_thread_id: expect.any(String),
+          thread_id: expect.any(String),
+        });
+      }
+
+      const newest = (await call('echo_resolve_mru', { sources: [app] })) as {
+        sources: Record<string, { source: string } | null>;
+      };
+      expect(newest.sources[app]?.source, app).toBe(`fs:${file}`);
+
+      const woken = (await call('wait_for_new_turns', {
+        sources: [app],
+        since: '2026-01-01T00:00:00.000Z',
+        timeout: 0,
+      })) as { turn_ids: string[] };
+      expect(woken.turn_ids, app).toHaveLength(found.matches.length);
+    }
+
+    const threads = (await call('find_clusters', {
+      since: '2026-08-03T00:00:00.000Z',
+      until: '2026-08-04T00:00:00.000Z',
+      group_by: 'thread',
+    })) as { groups: { provider: string; unique_turn_count: number }[] };
+    expect(
+      threads.groups.map((group) => [group.provider, group.unique_turn_count]).sort(),
+    ).toEqual([
+      ['claude_code', 2],
+      ['codex', 1],
+    ]);
+  });
+});
+
+// AGENTS.md: "Keep query/startup memory bounded regardless of database or
+// source-history size." Asking for a quiet app must not read a busy one.
+describe('asking for one app behind a busier one', () => {
+  it('reads only that app\'s rows, in search, most-recent lookup and wait alike', async () => {
+    const read: StorageSelectPageObservation[] = [];
+    const store = new SqliteStorage(':memory:', { onSelectPage: (page) => read.push(page) });
+    try {
+      for (let n = 0; n < 3000; n += 1) {
+        await store.append({
+          source: `fs:/Users/dev/.codex/sessions/2026/12/01/rollout-${n % 7}.jsonl`,
+          timestamp: new Date(Date.parse('2026-12-01T00:00:00.000Z') + n * 1000).toISOString(),
+          content: `USER: busy ${n}\n\nASSISTANT: ok`,
+          metadata: { session_id: `s-${n % 7}` },
+        });
+      }
+      const quiet = await store.append({
+        source: 'api:granola',
+        timestamp: '2026-11-01T00:00:00.000Z',
+        content: 'an old note',
+        metadata: { note_id: 'n1' },
+      });
+      const rowsRead = async (call: () => Promise<unknown>): Promise<number> => {
+        read.length = 0;
+        await call();
+        return read
+          .filter((page) => page.phase === 'descriptor')
+          .reduce((sum, page) => sum + page.rows, 0);
+      };
+
+      expect(
+        await rowsRead(async () => {
+          const found = await searchMemories(store, { source_app: 'granola' });
+          expect(found.matches.map((match) => match.id)).toEqual([quiet]);
+        }),
+      ).toBe(1);
+      expect(
+        await rowsRead(async () => {
+          const newest = await echoResolveMru(store, { sources: ['granola'] });
+          expect(newest.sources['granola']).toEqual({ source: 'api:granola', filter: {} });
+        }),
+      ).toBe(1);
+      expect(
+        await rowsRead(async () => {
+          const woken = await waitForNewTurns(store, {
+            sources: ['granola'],
+            since: '2026-10-01T00:00:00.000Z',
+            timeout: 0,
+          });
+          expect(woken.turn_ids).toEqual([quiet]);
+        }),
+      ).toBe(1);
+      expect(
+        await rowsRead(() => echoResolveMru(store, { sources: ['cursor'] })),
+      ).toBe(0);
+    } finally {
+      store.close();
+    }
   });
 });

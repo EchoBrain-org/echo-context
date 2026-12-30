@@ -1,5 +1,3 @@
-import type { SourceFamily } from './source-match.js';
-
 export type EventId = string;
 
 export interface CaptureEvent {
@@ -51,9 +49,9 @@ export interface CaptureCheckpointInput extends CaptureCheckpointKey {
 export interface QueryFilter {
   source?: string;
   source_prefix?: string;
-  /** Candidate bound for app-scoped prefix retrieval. ANDed with source_prefix,
-   * which remains the authoritative filter. */
-  source_family?: SourceFamily;
+  /** Rows of one app: what capture recorded on the row, else what its source
+   * path says. Any name is valid; an unknown one matches nothing. */
+  source_app?: string;
   since?: string;
   until?: string;
   /** Maximum returned rows. Omitted uses the storage default; adapters enforce

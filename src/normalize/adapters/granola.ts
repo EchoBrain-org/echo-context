@@ -9,13 +9,10 @@ import type {
 import { buildProvenance, fail, getString } from './_shared.js';
 
 export const GRANOLA_VERSION = 'granola@1';
-export const GRANOLA_SOURCE_RE = /^api:granola$/;
 
-export function matchesGranola(source: string): boolean {
-  return GRANOLA_SOURCE_RE.test(source);
-}
-
-export const adaptGranola: Adapter = (event: CaptureEvent): NormalizedContextEvent => {
+export const adaptGranola: Adapter = (event: CaptureEvent): NormalizedContextEvent | null => {
+  // The app also stores rows that are not notes, under longer source names.
+  if (event.source !== 'api:granola') return null;
   const meta = event.metadata;
   const noteId = getString(meta, 'note_id');
   if (noteId === undefined) {

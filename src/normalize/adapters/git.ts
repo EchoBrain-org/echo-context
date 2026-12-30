@@ -19,12 +19,6 @@ import { projectOfRow } from '../../project-identity.js';
 
 export const GIT_VERSION = 'git@2';
 
-export const GIT_SOURCE_RE = /^git:/;
-
-export function matchesGit(source: string): boolean {
-  return GIT_SOURCE_RE.test(source);
-}
-
 const COMMIT_RE = /^COMMIT [^:]+: (.*?)\n\n([\s\S]*?)--- DIFF ---\n([\s\S]*)$/;
 
 export const adaptGit: Adapter = (event: CaptureEvent): NormalizedContextEvent => {

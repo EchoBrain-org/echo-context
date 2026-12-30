@@ -170,16 +170,20 @@ registry are unaffected.
 
 ## Adapter incubation boundary
 
-The context-adapter registry is the single composition point for observational
-source integrations. Core normalization accepts an immutable registration list
-from that outer layer; it does not import bundled adapters or capture code.
-Every bundled adapter has a stable identity and normalization registration.
-Live capture is an optional capability whose descriptor, startup priority, and
-factory live together on the same definition. Concrete extractor code loads
-only when that adapter starts, and every non-helper extractor entrypoint must
-be bound exactly once. Codex and Claude Code currently provide both. Cursor,
-Git, and Granola remain normalization-only registrations, so historical data
-stays readable without silently activating provider access or background work.
+The provider registry holds one definition per provider: its app name, the
+reader for its stored rows, and, when it captures, its startup priority and
+factory. The app name is the provider's only name. Capture writes it on every
+row it stores as `metadata.source_app`; storage keeps it in one indexed column;
+`source_app` filters, most-recent lookup, waits and normalization all go by
+that value, so a session directory may be anywhere. A row stored before the
+name was recorded is told by its source path, which is how Cursor, Git and
+Granola rows and earlier Codex and Claude Code rows are still read.
+
+Core normalization accepts the list of readers from that outer layer; it does
+not import the registry or capture code. Concrete extractor code loads only
+when its provider starts. Codex and Claude Code capture. Cursor, Git, and
+Granola are read-only definitions, so historical data stays readable without
+silently activating provider access or background work.
 
 The runtime starts enabled capture registrations sequentially and stops them in
 reverse order. Adding an incubating source here does not make it an Echo Brain
@@ -417,7 +421,10 @@ conversion and destination overwrite, verifies snapshot event-count parity and
 SQLite integrity, and publishes the completed copy atomically. Event IDs,
 sources, content, metadata, and embeddings are preserved. Migration 0003
 canonicalizes legacy timestamps to UTC `Z`; migration 0005 additively backfills
-an indexed normalized source key. The legacy database is never rewritten.
+an indexed normalized source key; migration 0007 replaces the path-derived
+source-family mask and its five indexes with one virtual `source_app` column
+and one index, without rewriting a row. The legacy database is never rewritten.
+A database at schema 7 is not opened by 0.1.0-beta.11 or earlier.
 
 Capture is enabled by default for Codex and Claude Code. Use
 `--no-capture-codex` or `--no-capture-claude` for an unused source; source paths

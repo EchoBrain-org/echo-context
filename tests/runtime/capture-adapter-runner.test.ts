@@ -29,9 +29,7 @@ function registration(
   } = {},
 ): CaptureAdapterRegistration {
   return {
-    identity: { adapter_id: id, version: '1' },
-    component_id: id,
-    checkpoint_namespace: id,
+    app: id,
     enabled: options.enabled ?? true,
     async start(): Promise<ExtractorHandle> {
       order.push(`start:${id}`);

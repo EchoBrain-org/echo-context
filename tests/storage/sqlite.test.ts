@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CaptureEvent } from '../../src/storage/interface.js';
 import { loadMigrations, migrate } from '../../src/storage/migrate.js';
 import { normalizePathLikeSource } from '../../src/storage/source-match.js';
+import { sourceAppOf } from '../../src/source-app.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 
 const MIGRATIONS_DIR = new URL('../../src/storage/migrations/', import.meta.url).pathname;
@@ -377,9 +378,41 @@ describe('migration runner', () => {
     db.close();
   });
 
-  it('upgrades a version-5 ledger with generated overlapping source-family indexes', () => {
-    const root = mkdtempSync(join(tmpdir(), 'echo-source-family-migration-'));
+  it('upgrades the ledger 0.1.0-beta.11 leaves to one app column and one index', () => {
+    const root = mkdtempSync(join(tmpdir(), 'echo-source-app-migration-'));
     const dbPath = join(root, 'context.db');
+    // Every historical source spelling, with and without a recorded app, and
+    // metadata that is absent, not an object, or not JSON at all.
+    const sources = [
+      'fs:/Users/dev/.claude/projects/-x/s.jsonl',
+      'fs:C:\\Users\\Dev\\.CLAUDE\\Projects\\x\\s.jsonl',
+      'fs:/Users/dev/.codex/sessions/2026/01/01/rollout.jsonl',
+      'fs:/home/.codex/sessions/nested/.claude/projects/a.jsonl',
+      'fs:/Users/dev/Library/Application Support/Cursor/User/globalStorage/state.vscdb',
+      'fs:/home/dev/.config/Cursor/User/globalStorage/state.vscdb',
+      'fs:/data/relocated/sessions/a.jsonl',
+      'fs:/Users/dev/.claude/projects',
+      'FS:/Users/dev/.claude/projects/-x/s.jsonl',
+      '/Users/dev/.claude/projects/-x/s.jsonl',
+      'git:/Users/dev/repo',
+      'GIT:/Users/dev/repo',
+      'api:granola',
+      'api:granola-archive',
+      'derived:granola-signals',
+      'coord:channel',
+      'app:com.example',
+    ];
+    const metadatas = [
+      null,
+      '{}',
+      '{"source_app":"codex"}',
+      '{"source_app":"a_new_provider"}',
+      '{"source_app":7}',
+      '{"source_app":null}',
+      '{"nested":{"source_app":"codex"}}',
+      '[]',
+      'not json',
+    ];
     try {
       const legacy = new Database(dbPath);
       legacy.function(
@@ -387,48 +420,65 @@ describe('migration runner', () => {
         { deterministic: true },
         (source: string) => normalizePathLikeSource(source),
       );
-      for (const migration of MIGRATIONS.slice(0, 5)) {
+      for (const migration of MIGRATIONS.slice(0, 6)) {
         legacy.transaction(() => {
           legacy.exec(migration.sql);
           legacy.pragma(`user_version = ${migration.version}`);
         })();
       }
-      legacy
-        .prepare(
-          `INSERT INTO events (id, source, source_key, timestamp, content)
-           VALUES (?, ?, ?, ?, 'legacy overlap')`,
-        )
-        .run(
-          'overlap',
-          'fs:/home/.codex/sessions/nested/.claude/projects/a.jsonl',
-          normalizePathLikeSource('fs:/home/.codex/sessions/nested/.claude/projects/a.jsonl'),
-          '2026-04-30T12:00:00.000Z',
-        );
+      const insert = legacy.prepare(
+        `INSERT INTO events (id, source, source_key, timestamp, content, metadata)
+         VALUES (?, ?, ?, '2026-04-30T12:00:00.000Z', 'row', ?)`,
+      );
+      for (const [s, source] of sources.entries()) {
+        for (const [m, metadata] of metadatas.entries()) {
+          insert.run(`row-${s}-${m}`, source, normalizePathLikeSource(source), metadata);
+        }
+      }
       legacy.close();
 
       new SqliteStorage(dbPath).close();
       const inspect = new Database(dbPath, { readonly: true });
       expect(inspect.pragma('user_version', { simple: true })).toBe(LATEST_SCHEMA_VERSION);
-      expect(
-        inspect
-          .prepare('SELECT source_family_mask FROM events WHERE id = ?')
-          .pluck()
-          .get('overlap'),
-      ).toBe(6);
+      const rows = inspect
+        .prepare('SELECT source, metadata, source_app FROM events')
+        .all() as { source: string; metadata: string | null; source_app: string | null }[];
+      expect(rows).toHaveLength(sources.length * metadatas.length);
+      for (const row of rows) {
+        let metadata: unknown;
+        try {
+          metadata = row.metadata === null ? undefined : JSON.parse(row.metadata);
+        } catch {
+          metadata = undefined;
+        }
+        const expected = sourceAppOf({
+          source: row.source,
+          ...(typeof metadata === 'object' && metadata !== null && !Array.isArray(metadata)
+            ? { metadata: metadata as Record<string, unknown> }
+            : {}),
+        });
+        expect(row.source_app, `${row.source} ${row.metadata}`).toBe(expected ?? null);
+      }
+      expect(new Set(rows.map((row) => row.source_app))).toEqual(
+        new Set([null, 'claude_code', 'codex', 'cursor', 'git', 'granola', 'a_new_provider']),
+      );
+      const columns = (inspect.pragma('table_xinfo(events)') as { name: string }[]).map(
+        (column) => column.name,
+      );
+      expect(columns).toContain('source_app');
+      expect(columns).not.toContain('source_family_mask');
       const indexes = inspect
         .prepare(
           `SELECT name FROM sqlite_master
-            WHERE type = 'index' AND name LIKE 'idx_events_source_family_%'
+            WHERE type = 'index' AND name LIKE 'idx_events_source_%'
             ORDER BY name`,
         )
         .pluck()
         .all();
       expect(indexes).toEqual([
-        'idx_events_source_family_claude_code_timestamp_id',
-        'idx_events_source_family_codex_timestamp_id',
-        'idx_events_source_family_cursor_timestamp_id',
-        'idx_events_source_family_git_timestamp_id',
-        'idx_events_source_family_granola_timestamp_id',
+        'idx_events_source_app_timestamp_id',
+        'idx_events_source_key_timestamp_id',
+        'idx_events_source_timestamp_id',
       ]);
       inspect.close();
     } finally {

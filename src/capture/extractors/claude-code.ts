@@ -10,12 +10,13 @@ import {
   projectKeyForCanonicalRoot,
   resolveCanonicalRoot,
 } from "../../project-identity.js";
+import { SOURCE_APP_FIELD } from "../../source-app.js";
 import {
   classifyContextInitiator,
   type ContextInitiator,
   type ObservationKind,
 } from "../logical-identity.js";
-import { CLAUDE_CODE_CHECKPOINT_NAMESPACE } from "../checkpoint-namespaces.js";
+import { CLAUDE_CODE_APP } from "../provider-apps.js";
 import {
   consumeRecord,
   dedupStrings,
@@ -56,7 +57,7 @@ const log = createLogger("capture.claude-code");
 
 const HOME = homedir();
 const DEFAULT_PROJECTS_PREFIX = `${HOME}/.claude/projects/`;
-export { CLAUDE_CODE_CHECKPOINT_NAMESPACE } from "../checkpoint-namespaces.js";
+export { CLAUDE_CODE_APP } from "../provider-apps.js";
 
 export interface ClaudeCodeTurn {
   project: string;
@@ -936,7 +937,7 @@ export async function startClaudeCodeExtractor(
     const cached = offsetMap.get(path);
     if (cached !== undefined) return cached;
     const persisted = await storage.getCaptureCheckpoint({
-      extractor: CLAUDE_CODE_CHECKPOINT_NAMESPACE,
+      extractor: CLAUDE_CODE_APP,
       resource: path,
     });
     const entry: ClaudeCodeOffsetEntry = {
@@ -1039,7 +1040,7 @@ export async function startClaudeCodeExtractor(
     const lastTimestamp =
       entry.last_timestamp ?? offsetMap.get(path)?.last_timestamp;
     await storage.upsertCaptureCheckpoint({
-      extractor: CLAUDE_CODE_CHECKPOINT_NAMESPACE,
+      extractor: CLAUDE_CODE_APP,
       resource: path,
       position: entry.offset,
       ...(entry.turn_index >= 0 ? { ordinal: entry.turn_index } : {}),
@@ -1236,7 +1237,7 @@ export async function startClaudeCodeExtractor(
           record: rawRecord,
           fallback: cur.raw_fallback,
           generation: cur.source?.generation ?? 0,
-          namespace: CLAUDE_CODE_CHECKPOINT_NAMESPACE,
+          namespace: CLAUDE_CODE_APP,
           extractor: "claude-code",
           storage,
           policy: capturePolicy,
@@ -1263,6 +1264,7 @@ export async function startClaudeCodeExtractor(
           turn.byte_offset,
         );
         const metadata: Record<string, unknown> = {
+          [SOURCE_APP_FIELD]: CLAUDE_CODE_APP,
           project: turn.project,
           session_id: turn.session_id,
           turn_index: nextTurnIndex,

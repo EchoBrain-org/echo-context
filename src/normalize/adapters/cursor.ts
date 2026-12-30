@@ -25,12 +25,6 @@ import { projectOfRow } from '../../project-identity.js';
 
 export const CURSOR_VERSION = 'cursor@2';
 
-export const CURSOR_SOURCE_RE = /^fs:.*\/Cursor\/User\/globalStorage\/state\.vscdb$/;
-
-export function matchesCursor(source: string): boolean {
-  return CURSOR_SOURCE_RE.test(source);
-}
-
 export const adaptCursor: Adapter = (
   event: CaptureEvent,
 ): NormalizedContextEvent | null => {

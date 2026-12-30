@@ -1,14 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import {
-  CLAUDE_CODE_CHECKPOINT_NAMESPACE,
-  CODEX_CHECKPOINT_NAMESPACE,
-} from '../../src/capture/checkpoint-namespaces.js';
-import type { ContextAdapterDefinition } from '../../src/context-adapters/contracts.js';
+import { CLAUDE_CODE_APP, CODEX_APP } from '../../src/capture/provider-apps.js';
 import {
   captureAdapterStatus,
   createCaptureAdapterRegistrations,
   getNormalizationAdapterRegistry,
-  validateContextAdapterDefinitions,
+  PROVIDERS,
+  SOURCE_APP_NAMES,
+  SOURCE_APPS_PROSE,
 } from '../../src/context-adapters/registry.js';
 import type { CaptureRuntimeConfig } from '../../src/runtime/config.js';
 
@@ -19,138 +17,27 @@ const CONFIG: CaptureRuntimeConfig = {
   claudeProjectsDir: '/tmp/claude-projects',
 };
 
-function definition(
-  adapterId: string,
-  options: {
-    version?: string;
-    normalizationName?: string;
-    normalizationVersion?: string;
-    componentId?: string;
-    checkpointNamespace?: string;
-    startupPriority?: number;
-  } = {},
-): ContextAdapterDefinition<CaptureRuntimeConfig> {
-  const version = options.version ?? '1';
-  return {
-    identity: { adapter_id: adapterId, version },
-    normalization: {
-      name: options.normalizationName ?? adapterId,
-      version: options.normalizationVersion ?? version,
-      matches: () => false,
-      adapter: () => null,
-    },
-    ...(options.componentId !== undefined ||
-    options.checkpointNamespace !== undefined ||
-    options.startupPriority !== undefined
-      ? {
-          capture: {
-            component_id: options.componentId ?? `${adapterId}_component`,
-            checkpoint_namespace:
-              options.checkpointNamespace ?? `${adapterId}_checkpoint`,
-            startup_priority: options.startupPriority ?? 10,
-            configure: () => ({
-              enabled: false,
-              start: async () => {
-                throw new Error('test capture must not start');
-              },
-            }),
-          },
-        }
-      : {}),
-  };
-}
-
-describe('context adapter registry', () => {
-  it('keeps one stable adapter order for normalization', () => {
-    expect(
-      getNormalizationAdapterRegistry().map((entry) => entry.name),
-    ).toEqual(['claude-code', 'codex', 'cursor', 'git', 'granola']);
+describe('the provider definitions', () => {
+  it('name each provider once, and a reader for each', () => {
+    expect(SOURCE_APP_NAMES).toEqual(['claude_code', 'codex', 'cursor', 'git', 'granola']);
+    expect(new Set(SOURCE_APP_NAMES).size).toBe(SOURCE_APP_NAMES.length);
+    expect(getNormalizationAdapterRegistry().map((entry) => entry.app)).toEqual(SOURCE_APP_NAMES);
   });
 
-  it('exposes live capture only for Codex and Claude Code', () => {
+  it('capture only Codex and Claude Code, Codex first, under the name their rows carry', () => {
     const captures = createCaptureAdapterRegistrations(CONFIG);
-    expect(
-      captures.map((entry) => ({
-        adapter: entry.identity.adapter_id,
-        component: entry.component_id,
-        checkpoint: entry.checkpoint_namespace,
-        enabled: entry.enabled,
-      })),
-    ).toEqual([
-      {
-        adapter: 'codex',
-        component: 'codex',
-        checkpoint: CODEX_CHECKPOINT_NAMESPACE,
-        enabled: true,
-      },
-      {
-        adapter: 'claude-code',
-        component: 'claude_code',
-        checkpoint: CLAUDE_CODE_CHECKPOINT_NAMESPACE,
-        enabled: false,
-      },
+    expect(captures.map((entry) => [entry.app, entry.enabled])).toEqual([
+      [CODEX_APP, true],
+      [CLAUDE_CODE_APP, false],
     ]);
-    expect(captureAdapterStatus(captures)).toEqual({
-      codex: true,
-      claude_code: false,
-    });
+    expect(captureAdapterStatus(captures)).toEqual({ codex: true, claude_code: false });
+    const priorities = PROVIDERS.flatMap((provider) => provider.capture?.startup_priority ?? []);
+    expect(new Set(priorities).size).toBe(priorities.length);
   });
 
-  it('rejects ambiguous or mismatched definitions before runtime startup', () => {
-    expect(() =>
-      validateContextAdapterDefinitions([
-        definition('same'),
-        definition('same'),
-      ]),
-    ).toThrow('context adapter already registered: same');
-
-    expect(() =>
-      validateContextAdapterDefinitions([
-        definition('alpha', { normalizationName: 'other' }),
-      ]),
-    ).toThrow('context adapter normalization identity mismatch: alpha');
-
-    expect(() =>
-      validateContextAdapterDefinitions([
-        definition('alpha', { componentId: 'shared', startupPriority: 1 }),
-        definition('beta', { componentId: 'shared', startupPriority: 2 }),
-      ]),
-    ).toThrow('capture health component already registered: shared');
-
-    expect(() =>
-      validateContextAdapterDefinitions([
-        definition('alpha', {
-          checkpointNamespace: 'shared',
-          startupPriority: 1,
-        }),
-        definition('beta', {
-          checkpointNamespace: 'shared',
-          startupPriority: 2,
-        }),
-      ]),
-    ).toThrow('capture checkpoint namespace already registered: shared');
-
-    expect(() =>
-      validateContextAdapterDefinitions([
-        definition('alpha', { componentId: '', checkpointNamespace: 'alpha' }),
-      ]),
-    ).toThrow('context adapter capture identity must be non-empty: alpha');
-
-    for (const startupPriority of [-1, 1.5, Number.POSITIVE_INFINITY]) {
-      expect(() =>
-        validateContextAdapterDefinitions([
-          definition('alpha', { startupPriority }),
-        ]),
-      ).toThrow(
-        'context adapter capture startup priority must be a non-negative safe integer: alpha',
-      );
-    }
-
-    expect(() =>
-      validateContextAdapterDefinitions([
-        definition('alpha', { startupPriority: 1 }),
-        definition('beta', { startupPriority: 1 }),
-      ]),
-    ).toThrow('capture startup priority already registered: 1');
+  it('give the tool descriptions their list of app names', () => {
+    expect(SOURCE_APPS_PROSE).toBe(
+      '`claude_code`, `codex`, `cursor`, `git`, `granola`; this runtime captures `claude_code`, `codex`, and the rest are historical records',
+    );
   });
 });

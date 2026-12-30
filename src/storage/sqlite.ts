@@ -58,12 +58,7 @@ import {
   pathEqualsOrDescendsFrom,
   WORKSPACE_PROJECT_KEY_PREFIX,
 } from "../project-identity.js";
-import {
-  isSourceFamily,
-  normalizePathLikeSource,
-  SOURCE_FAMILY_BITS,
-  sourceHasPrefix,
-} from "./source-match.js";
+import { normalizePathLikeSource, sourceHasPrefix } from "./source-match.js";
 import { canonicalizeTimestamp } from "../util/timestamp.js";
 
 const MIGRATIONS_DIR = join(
@@ -572,13 +567,8 @@ export class SqliteStorage implements Storage {
     if (filter?.source_prefix !== undefined) {
       assertStorageDescriptorField("query", "source", filter.source_prefix);
     }
-    if (
-      filter?.source_family !== undefined &&
-      !isSourceFamily(filter.source_family)
-    ) {
-      throw new RangeError(
-        `QueryFilter.source_family is invalid: ${String(filter.source_family)}`,
-      );
+    if (filter?.source_app !== undefined) {
+      assertStorageDescriptorField("query", "source", filter.source_app);
     }
     if (filter?.since !== undefined) {
       assertStorageDescriptorField("query", "timestamp", filter.since);
@@ -635,11 +625,9 @@ export class SqliteStorage implements Storage {
         params["source_key"] = normalizedSource;
       }
     }
-    if (filter?.source_family !== undefined) {
-      const familyBit = SOURCE_FAMILY_BITS[filter.source_family];
-      // The finite, validated bit is literal so SQLite can prove the query's
-      // WHERE predicate implies the corresponding partial-index predicate.
-      clauses.push(`(source_family_mask & ${familyBit}) != 0`);
+    if (filter?.source_app !== undefined) {
+      clauses.push("source_app = @source_app");
+      params["source_app"] = filter.source_app;
     }
     if (
       filter?.source_prefix !== undefined &&

@@ -25,16 +25,9 @@ import { projectOfRow } from '../../project-identity.js';
 
 export const CLAUDE_CODE_VERSION = 'claude-code@2';
 
-export const CLAUDE_CODE_SOURCE_RE = /^fs:.*[\\/]\.claude[\\/]projects[\\/].*\.jsonl$/;
-
-export function matchesClaudeCode(source: string): boolean {
-  return CLAUDE_CODE_SOURCE_RE.test(source);
-}
-
 export const adaptClaudeCode: Adapter = (event: CaptureEvent): NormalizedContextEvent | null => {
-  // Source-prefix dispatch is coarse: an event under this prefix may be a turn
-  // pair or a raw stat notification for the same path. Only the turn-pair
-  // envelope belongs to this adapter.
+  // The app also stores rows that are not turns: raw file notifications and
+  // fragments of oversized records.
   const pair = tryParseTurnPair(event.content);
   if (pair === null) return null;
 

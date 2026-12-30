@@ -1,6 +1,6 @@
 // `wait_for_new_turns`: stateless long-poll. No subscriber registry and no module-level
-// mutable state; each call polls storage independently. A source_app name in `sources` is
-// a prefix match across all sessions of that app.
+// mutable state; each call polls storage independently. An app name in `sources` matches
+// every session of that app.
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
@@ -20,7 +20,7 @@ import {
   resolveRepoPath,
   type ResolvedRepoPath,
 } from '../util/repo-path.js';
-import { buildSourceAppMap, SOURCE_APP_VALUES, type SourceApp } from '../util/source-app.js';
+import { SOURCE_APP_NAMES, SOURCE_APPS_PROSE } from '../../context-adapters/registry.js';
 
 const SCHEMA_VERSION = 1;
 
@@ -34,11 +34,13 @@ export const WAIT_MAX_RETURNED_TURNS = 20;
 // than this window can still be split.
 export const WAIT_PER_POLL_LIMIT_PER_SOURCE = 2 * WAIT_MAX_RETURNED_TURNS + 1;
 
-// Names in this set resolve by prefix; any other source is an exact match.
-const SOURCE_APP_SET = new Set<string>(SOURCE_APP_VALUES);
+// Names in this set select an app; any other source is an exact match.
+const SOURCE_APP_SET = new Set<string>(SOURCE_APP_NAMES);
 
 export const WAIT_FOR_NEW_TURNS_DESCRIPTION =
-  'Long-poll for new context atoms. Provide non-empty `sources`, non-empty `source_prefix`, or both. In `sources`, app names (`cursor`, `claude_code`, `codex`, `git`, `granola`) match every captured source for that app; other strings are exact sources. `source_prefix` is additive, so combining it with `sources` returns their union. Duplicate selectors are de-duplicated.\n\n' +
+  'Long-poll for new context atoms. Provide non-empty `sources`, non-empty `source_prefix`, or both. In `sources`, app names (' +
+  SOURCE_APPS_PROSE +
+  ') match every captured source for that app; other strings are exact sources. `source_prefix` is additive, so combining it with `sources` returns their union. Duplicate selectors are de-duplicated.\n\n' +
   '`since` is exclusive and must carry an explicit UTC offset (`Z` or `±HH:MM`) — offset-less timestamps are rejected, because a local-time misparse feeds a future watermark into the `next_since` loop and silently hides every new turn. The response contains oldest-first `turn_ids`; fetch bodies with `get_atoms`. Always pass the returned `next_since` into the next call, including after an empty timeout. At most 20 IDs normally return per wake, with warnings for a backlog or a split timestamp tie. `timeout` defaults to 30 seconds and is capped at 60. Client cancellation stops polling promptly.';
 
 export interface WaitForNewTurnsParams {
@@ -64,21 +66,15 @@ export interface WaitForNewTurnsResult {
 
 interface ResolvedSources {
   exact: string[];
+  apps: string[];
   prefixes: string[];
 }
 
 export function resolveSources(sources: readonly string[]): ResolvedSources {
-  const sourceAppMap = buildSourceAppMap();
   const exact = new Set<string>();
-  const prefixes = new Set<string>();
-  for (const s of sources) {
-    if (SOURCE_APP_SET.has(s)) {
-      prefixes.add(sourceAppMap[s as SourceApp]);
-    } else {
-      exact.add(s);
-    }
-  }
-  return { exact: [...exact], prefixes: [...prefixes] };
+  const apps = new Set<string>();
+  for (const s of sources) (SOURCE_APP_SET.has(s) ? apps : exact).add(s);
+  return { exact: [...exact], apps: [...apps], prefixes: [] };
 }
 
 interface PollPage {
@@ -242,6 +238,7 @@ async function pollOnce(
   // One source at a time: each poll holds full rows until they are reduced to wake rows.
   const filters: QueryFilter[] = [
     ...resolved.exact.map((source) => ({ ...filterCommonAsc, source })),
+    ...resolved.apps.map((source_app) => ({ ...filterCommonAsc, source_app })),
     ...resolved.prefixes.map((source_prefix) => ({ ...filterCommonAsc, source_prefix })),
   ];
   const results: WaitRow[][] = [];
@@ -372,13 +369,13 @@ export async function waitForNewTurns(
 
   const resolved = hasSources
     ? resolveSources(params.sources!)
-    : { exact: [] as string[], prefixes: [] as string[] };
+    : { exact: [] as string[], apps: [] as string[], prefixes: [] as string[] };
   if (hasSourcePrefix) {
     if (!resolved.prefixes.includes(params.source_prefix!)) {
       resolved.prefixes.push(params.source_prefix!);
     }
   }
-  if (resolved.exact.length === 0 && resolved.prefixes.length === 0) {
+  if (resolved.exact.length + resolved.apps.length + resolved.prefixes.length === 0) {
     warnings.push('wait_for_new_turns: no sources resolved to a query');
     return {
       schema_version: SCHEMA_VERSION,

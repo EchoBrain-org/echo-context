@@ -9,6 +9,7 @@ import {
   projectKeyForCanonicalRoot,
   resolveCanonicalRoot,
 } from "../../project-identity.js";
+import { SOURCE_APP_FIELD } from "../../source-app.js";
 import {
   classifyCodexObservation,
   classifyContextInitiator,
@@ -17,7 +18,7 @@ import {
   type ContextInitiator,
   type ObservationKind,
 } from "../logical-identity.js";
-import { CODEX_CHECKPOINT_NAMESPACE } from "../checkpoint-namespaces.js";
+import { CODEX_APP } from "../provider-apps.js";
 import {
   consumeRecord,
   assertJsonlReadSnapshotCurrent,
@@ -58,7 +59,7 @@ const log = createLogger("capture.codex");
 
 const HOME = homedir();
 const DEFAULT_SESSIONS_PREFIX = `${HOME}/.codex/sessions/`;
-export { CODEX_CHECKPOINT_NAMESPACE } from "../checkpoint-namespaces.js";
+export { CODEX_APP } from "../provider-apps.js";
 
 export interface CodexGitMeta {
   sha?: string;
@@ -2026,7 +2027,7 @@ export async function startCodexExtractor(
     const cached = offsetMap.get(path);
     if (cached !== undefined) return cached;
     const persisted = await storage.getCaptureCheckpoint({
-      extractor: CODEX_CHECKPOINT_NAMESPACE,
+      extractor: CODEX_APP,
       resource: path,
     });
     const entry: OffsetEntry = {
@@ -2153,7 +2154,7 @@ export async function startCodexExtractor(
     if (lastTimestamp !== undefined)
       state["jsonl_last_timestamp"] = lastTimestamp;
     await storage.upsertCaptureCheckpoint({
-      extractor: CODEX_CHECKPOINT_NAMESPACE,
+      extractor: CODEX_APP,
       resource: path,
       position: entry.offset,
       ...(entry.turn_index >= 0 ? { ordinal: entry.turn_index } : {}),
@@ -2349,7 +2350,7 @@ export async function startCodexExtractor(
           record: rawRecord,
           fallback: cur.raw_fallback,
           generation: cur.source?.generation ?? 0,
-          namespace: CODEX_CHECKPOINT_NAMESPACE,
+          namespace: CODEX_APP,
           extractor: "codex",
           storage,
           policy: capturePolicy,
@@ -2376,6 +2377,7 @@ export async function startCodexExtractor(
           turn.byte_offset,
         );
         const metadata: Record<string, unknown> = {
+          [SOURCE_APP_FIELD]: CODEX_APP,
           session_id: turn.session_id,
           turn_index: nextTurnIndex,
           mtime: turn.mtime,

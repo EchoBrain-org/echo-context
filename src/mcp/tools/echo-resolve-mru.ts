@@ -16,13 +16,15 @@ import {
   resolveRepoPath,
   type ResolvedRepoPath,
 } from '../util/repo-path.js';
-import { buildSourceAppMap, SOURCE_APP_VALUES, type SourceApp } from '../util/source-app.js';
+import { SOURCE_APP_NAMES, SOURCE_APPS_PROSE } from '../../context-adapters/registry.js';
 import { strictInputSchema } from '../util/strict-input.js';
 
 const ECHO_RESOLVE_MRU_PAGE_ROWS = 8;
 
 export const ECHO_RESOLVE_MRU_DESCRIPTION =
-  'Resolve each requested app or exact source to one most-recently-active exact source; no bodies are fetched. App names (`cursor`, `claude_code`, `codex`, `git`, `granola`) search across that app, while other strings are exact-source lookups. Optional `repo_path` restricts eligible activity. Each non-null result is a `search_memories` descriptor: pass its `source` and spread its `filter`. This tool selects one newest source; use `wait_for_new_turns` when you need to watch all sessions for an app.';
+  'Resolve each requested app or exact source to one most-recently-active exact source; no bodies are fetched. App names (' +
+  SOURCE_APPS_PROSE +
+  ') search across that app, while other strings are exact-source lookups. Optional `repo_path` restricts eligible activity. Each non-null result is a `search_memories` descriptor: pass its `source` and spread its `filter`. This tool selects one newest source; use `wait_for_new_turns` when you need to watch all sessions for an app.';
 
 /** `filter` holds the scoping predicates callers spread into `search_memories`. */
 export interface ResolvedSourceDescriptor {
@@ -44,11 +46,7 @@ export interface EchoResolveMruParams {
   repo_path?: string;
 }
 
-const SOURCE_APP_SET = new Set<string>(SOURCE_APP_VALUES);
-
-function isSourceAppName(s: string): s is SourceApp {
-  return SOURCE_APP_SET.has(s);
-}
+const SOURCE_APP_SET = new Set<string>(SOURCE_APP_NAMES);
 
 async function hydrateFirstEligibleMatch(
   storage: Storage,
@@ -121,12 +119,10 @@ async function newestMatching(
 
 async function resolveAppNameEntry(
   storage: Storage,
-  app: SourceApp,
+  app: string,
   repoPath: ResolvedRepoPath | null,
   signal: AbortSignal | undefined,
 ): Promise<ResolvedSourceDescriptor | null> {
-  const prefix = buildSourceAppMap()[app];
-
   if (app === 'git' && repoPath !== null) {
     const exactSources = [
       ...new Set(
@@ -139,7 +135,7 @@ async function resolveAppNameEntry(
       newestMatching(
         storage,
         withFsExclusion({
-          source_prefix: prefix,
+          source_app: app,
           project_key: repoPath.project_key,
           legacy_project_roots: repoPath.legacy_project_roots,
         }),
@@ -183,7 +179,7 @@ async function resolveAppNameEntry(
     };
   }
 
-  const filter: QueryFilter = withFsExclusion({ source_prefix: prefix });
+  const filter: QueryFilter = withFsExclusion({ source_app: app });
   if (repoPath !== null) {
     filter.project_key = repoPath.project_key;
     filter.legacy_project_roots = repoPath.legacy_project_roots;
@@ -234,7 +230,7 @@ export async function echoResolveMru(
   const uniqueSources = [...new Set(params.sources)];
   // One source at a time: each scan holds a page of full rows.
   for (const entry of uniqueSources) {
-    result[entry] = isSourceAppName(entry)
+    result[entry] = SOURCE_APP_SET.has(entry)
       ? await resolveAppNameEntry(storage, entry, repoPath, signal)
       : await resolveLiteralSourceEntry(storage, entry, repoPath, signal);
   }

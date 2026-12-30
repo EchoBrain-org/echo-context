@@ -1,245 +1,86 @@
-import {
-  CLAUDE_CODE_CHECKPOINT_NAMESPACE,
-  CODEX_CHECKPOINT_NAMESPACE,
-} from '../capture/checkpoint-namespaces.js';
-import {
-  adaptClaudeCode,
-  CLAUDE_CODE_VERSION,
-  matchesClaudeCode,
-} from '../normalize/adapters/claude-code.js';
-import {
-  adaptCodex,
-  CODEX_VERSION,
-  matchesCodex,
-} from '../normalize/adapters/codex.js';
-import {
-  adaptCursor,
-  CURSOR_VERSION,
-  matchesCursor,
-} from '../normalize/adapters/cursor.js';
-import {
-  adaptGit,
-  GIT_VERSION,
-  matchesGit,
-} from '../normalize/adapters/git.js';
-import {
-  adaptGranola,
-  GRANOLA_VERSION,
-  matchesGranola,
-} from '../normalize/adapters/granola.js';
+import { CLAUDE_CODE_APP, CODEX_APP } from '../capture/provider-apps.js';
+import { adaptClaudeCode } from '../normalize/adapters/claude-code.js';
+import { adaptCodex } from '../normalize/adapters/codex.js';
+import { adaptCursor } from '../normalize/adapters/cursor.js';
+import { adaptGit } from '../normalize/adapters/git.js';
+import { adaptGranola } from '../normalize/adapters/granola.js';
 import type { AdapterRegistration } from '../normalize/types.js';
 import type { CaptureRuntimeConfig } from '../runtime/config.js';
-import type {
-  CaptureAdapterRegistration,
-  ContextAdapterDefinition,
-  ContextCaptureDefinition,
-} from './contracts.js';
+import type { CaptureAdapterRegistration, ProviderDefinition } from './contracts.js';
 
 function withTrailingSlash(path: string): string {
   return path.endsWith('/') ? path : `${path}/`;
 }
 
-type BundledContextAdapterDefinition = ContextAdapterDefinition<CaptureRuntimeConfig>;
-type LiveContextAdapterDefinition = BundledContextAdapterDefinition & {
-  capture: ContextCaptureDefinition<CaptureRuntimeConfig>;
-};
-
-const CLAUDE_CODE_ADAPTER: BundledContextAdapterDefinition = {
-  identity: {
-    adapter_id: 'claude-code',
-    version: CLAUDE_CODE_VERSION,
-  },
-  normalization: {
-    name: 'claude-code',
-    version: CLAUDE_CODE_VERSION,
-    matches: matchesClaudeCode,
-    adapter: adaptClaudeCode,
-  },
-  capture: {
-    component_id: 'claude_code',
-    checkpoint_namespace: CLAUDE_CODE_CHECKPOINT_NAMESPACE,
-    startup_priority: 20,
-    configure: (config) => ({
-      enabled: config.claudeCode,
-      start: async (storage) => {
-        const { startClaudeCodeExtractor } = await import(
-          '../capture/extractors/claude-code.js'
-        );
-        return startClaudeCodeExtractor(storage, {
-          projectsPrefix: withTrailingSlash(config.claudeProjectsDir),
-        });
-      },
-    }),
-  },
-};
-
-const CODEX_ADAPTER: BundledContextAdapterDefinition = {
-  identity: {
-    adapter_id: 'codex',
-    version: CODEX_VERSION,
-  },
-  normalization: {
-    name: 'codex',
-    version: CODEX_VERSION,
-    matches: matchesCodex,
-    adapter: adaptCodex,
-  },
-  capture: {
-    component_id: 'codex',
-    checkpoint_namespace: CODEX_CHECKPOINT_NAMESPACE,
-    startup_priority: 10,
-    configure: (config) => ({
-      enabled: config.codex,
-      start: async (storage) => {
-        const { startCodexExtractor } = await import(
-          '../capture/extractors/codex.js'
-        );
-        return startCodexExtractor(storage, {
-          sessionsPrefix: withTrailingSlash(config.codexSessionsDir),
-        });
-      },
-    }),
-  },
-};
-
-const CONTEXT_ADAPTERS: readonly BundledContextAdapterDefinition[] =
-  Object.freeze([
-    CLAUDE_CODE_ADAPTER,
-    CODEX_ADAPTER,
-    {
-      identity: { adapter_id: 'cursor', version: CURSOR_VERSION },
-      normalization: {
-        name: 'cursor',
-        version: CURSOR_VERSION,
-        matches: matchesCursor,
-        adapter: adaptCursor,
-      },
+/** The providers, one definition each. Cursor, Git and Granola rows were
+ * stored by earlier releases and are only read. */
+export const PROVIDERS: readonly ProviderDefinition<CaptureRuntimeConfig>[] = Object.freeze([
+  {
+    app: CLAUDE_CODE_APP,
+    normalize: adaptClaudeCode,
+    capture: {
+      startup_priority: 20,
+      configure: (config) => ({
+        enabled: config.claudeCode,
+        start: async (storage) => {
+          const { startClaudeCodeExtractor } = await import('../capture/extractors/claude-code.js');
+          return startClaudeCodeExtractor(storage, {
+            projectsPrefix: withTrailingSlash(config.claudeProjectsDir),
+          });
+        },
+      }),
     },
-    {
-      identity: { adapter_id: 'git', version: GIT_VERSION },
-      normalization: {
-        name: 'git',
-        version: GIT_VERSION,
-        matches: matchesGit,
-        adapter: adaptGit,
-      },
+  },
+  {
+    app: CODEX_APP,
+    normalize: adaptCodex,
+    capture: {
+      startup_priority: 10,
+      configure: (config) => ({
+        enabled: config.codex,
+        start: async (storage) => {
+          const { startCodexExtractor } = await import('../capture/extractors/codex.js');
+          return startCodexExtractor(storage, {
+            sessionsPrefix: withTrailingSlash(config.codexSessionsDir),
+          });
+        },
+      }),
     },
-    {
-      identity: { adapter_id: 'granola', version: GRANOLA_VERSION },
-      normalization: {
-        name: 'granola',
-        version: GRANOLA_VERSION,
-        matches: matchesGranola,
-        adapter: adaptGranola,
-      },
-    },
-  ]);
+  },
+  { app: 'cursor', normalize: adaptCursor },
+  { app: 'git', normalize: adaptGit },
+  { app: 'granola', normalize: adaptGranola },
+]);
 
-export function validateContextAdapterDefinitions<Config>(
-  definitions: readonly ContextAdapterDefinition<Config>[],
-): void {
-  const adapterIds = new Set<string>();
-  const components = new Set<string>();
-  const checkpoints = new Set<string>();
-  const startupPriorities = new Set<number>();
-  for (const definition of definitions) {
-    const { adapter_id, version } = definition.identity;
-    if (adapter_id.length === 0 || version.length === 0) {
-      throw new Error('context adapter identity must be non-empty');
-    }
-    if (adapterIds.has(adapter_id)) {
-      throw new Error(`context adapter already registered: ${adapter_id}`);
-    }
-    adapterIds.add(adapter_id);
-    if (
-      definition.normalization.name !== adapter_id ||
-      definition.normalization.version !== version
-    ) {
-      throw new Error(
-        `context adapter normalization identity mismatch: ${adapter_id}`,
-      );
-    }
-    const capture = definition.capture;
-    if (capture === undefined) continue;
-    if (
-      capture.component_id.length === 0 ||
-      capture.checkpoint_namespace.length === 0
-    ) {
-      throw new Error(
-        `context adapter capture identity must be non-empty: ${adapter_id}`,
-      );
-    }
-    if (
-      !Number.isSafeInteger(capture.startup_priority) ||
-      capture.startup_priority < 0
-    ) {
-      throw new Error(
-        `context adapter capture startup priority must be a non-negative safe integer: ${adapter_id}`,
-      );
-    }
-    if (startupPriorities.has(capture.startup_priority)) {
-      throw new Error(
-        `capture startup priority already registered: ${capture.startup_priority}`,
-      );
-    }
-    if (components.has(capture.component_id)) {
-      throw new Error(
-        `capture health component already registered: ${capture.component_id}`,
-      );
-    }
-    if (checkpoints.has(capture.checkpoint_namespace)) {
-      throw new Error(
-        `capture checkpoint namespace already registered: ${capture.checkpoint_namespace}`,
-      );
-    }
-    components.add(capture.component_id);
-    checkpoints.add(capture.checkpoint_namespace);
-    startupPriorities.add(capture.startup_priority);
-  }
-}
+/** Every app name a caller may filter by. */
+export const SOURCE_APP_NAMES = PROVIDERS.map((provider) => provider.app) as [string, ...string[]];
 
-validateContextAdapterDefinitions(CONTEXT_ADAPTERS);
+const quoted = (apps: readonly ProviderDefinition<CaptureRuntimeConfig>[]): string =>
+  apps.map((provider) => `\`${provider.app}\``).join(', ');
 
-const NORMALIZATION_ADAPTERS: readonly AdapterRegistration[] = Object.freeze(
-  CONTEXT_ADAPTERS.map((definition) => definition.normalization),
-);
-
-const CAPTURE_ADAPTERS: readonly LiveContextAdapterDefinition[] = Object.freeze(
-  CONTEXT_ADAPTERS.filter(
-    (definition): definition is LiveContextAdapterDefinition =>
-      definition.capture !== undefined,
-  ).sort(
-    (left, right) =>
-      left.capture.startup_priority - right.capture.startup_priority,
-  ),
-);
+/** The app names as a tool description lists them. */
+export const SOURCE_APPS_PROSE = `${quoted(PROVIDERS)}; this runtime captures ${quoted(
+  PROVIDERS.filter((provider) => provider.capture !== undefined),
+)}, and the rest are historical records`;
 
 export function getNormalizationAdapterRegistry(): readonly AdapterRegistration[] {
-  return NORMALIZATION_ADAPTERS;
+  return PROVIDERS.map((provider) => ({ app: provider.app, adapter: provider.normalize }));
 }
 
 export function createCaptureAdapterRegistrations(
   config: CaptureRuntimeConfig,
 ): readonly CaptureAdapterRegistration[] {
-  return CAPTURE_ADAPTERS.map((definition) => {
-    const binding = definition.capture.configure(config);
-    return {
-      identity: definition.identity,
-      component_id: definition.capture.component_id,
-      checkpoint_namespace: definition.capture.checkpoint_namespace,
-      enabled: binding.enabled,
-      start: binding.start,
-    };
-  });
+  return PROVIDERS.flatMap((provider) =>
+    provider.capture === undefined ? [] : [{ app: provider.app, capture: provider.capture }],
+  )
+    .sort((left, right) => left.capture.startup_priority - right.capture.startup_priority)
+    .map(({ app, capture }) => ({ app, ...capture.configure(config) }));
 }
 
 export function captureAdapterStatus(
   registrations: readonly CaptureAdapterRegistration[],
 ): Readonly<Record<string, boolean>> {
-  return Object.freeze(Object.fromEntries(
-    registrations.map((registration) => [
-      registration.component_id,
-      registration.enabled,
-    ]),
-  ));
+  return Object.freeze(
+    Object.fromEntries(registrations.map((registration) => [registration.app, registration.enabled])),
+  );
 }

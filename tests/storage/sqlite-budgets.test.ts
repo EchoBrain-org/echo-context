@@ -138,14 +138,14 @@ describe('SqliteStorage hard read budgets', () => {
     storage.close();
   });
 
-  it('uses the source-family index to reach a sparse old app prefix directly', async () => {
+  it('uses the app index to reach a sparse old app directly', async () => {
     const observations: StorageSelectPageObservation[] = [];
     const storage = new SqliteStorage(dbPath, {
       onSelectPage: (observation) => observations.push(observation),
     });
 
     const rows = await storage.query({
-      source_family: 'codex',
+      source_app: 'codex',
       source_prefix: 'fs:/benchmark-home/.codex/sessions',
       limit: 1,
     });
@@ -157,7 +157,7 @@ describe('SqliteStorage hard read budgets', () => {
     storage.close();
   });
 
-  it('uses the source-family index to prove an app prefix is absent', async () => {
+  it('uses the app index to prove an app is absent', async () => {
     const observations: StorageSelectPageObservation[] = [];
     const storage = new SqliteStorage(dbPath, {
       onSelectPage: (observation) => observations.push(observation),
@@ -165,8 +165,7 @@ describe('SqliteStorage hard read budgets', () => {
 
     expect(
       await storage.query({
-        source_family: 'granola',
-        source_prefix: 'api:granola',
+        source_app: 'granola',
         limit: 1,
       }),
     ).toEqual([]);
@@ -176,8 +175,8 @@ describe('SqliteStorage hard read budgets', () => {
     storage.close();
   });
 
-  it('keeps a broad source-family candidate page on its ordered partial index', () => {
-    const planPath = join(dir, 'source-family-plan.db');
+  it('keeps a broad app candidate page on the ordered app index', () => {
+    const planPath = join(dir, 'source-app-plan.db');
     new SqliteStorage(planPath).close();
     const db = new Database(planPath);
     const insert = db.prepare(
@@ -203,7 +202,7 @@ describe('SqliteStorage hard read budgets', () => {
     });
     const candidateSql = `SELECT rowid, id, source, timestamp
                             FROM events
-                           WHERE (source_family_mask & 4) != 0
+                           WHERE source_app = 'codex'
                              AND echo_probe(source) = 1
                            ORDER BY timestamp DESC, id DESC
                            LIMIT ${STORAGE_DESCRIPTOR_PAGE_ROWS}`;
@@ -215,7 +214,7 @@ describe('SqliteStorage hard read budgets', () => {
     expect(rows).toHaveLength(STORAGE_DESCRIPTOR_PAGE_ROWS);
     expect(visits).toBe(STORAGE_DESCRIPTOR_PAGE_ROWS);
     expect(plan.map((row) => row.detail).join('\n')).toMatch(
-      /idx_events_source_family_codex_timestamp_id/,
+      /idx_events_source_app_timestamp_id/,
     );
     expect(plan.map((row) => row.detail).join('\n')).not.toMatch(/TEMP B-TREE FOR ORDER BY/);
     db.close();

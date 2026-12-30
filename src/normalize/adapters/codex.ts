@@ -25,12 +25,6 @@ import { projectOfRow } from '../../project-identity.js';
 
 export const CODEX_VERSION = 'codex@2';
 
-export const CODEX_SOURCE_RE = /^fs:.*[\\/]\.codex[\\/]sessions[\\/].*\.jsonl$/;
-
-export function matchesCodex(source: string): boolean {
-  return CODEX_SOURCE_RE.test(source);
-}
-
 export const adaptCodex: Adapter = (event: CaptureEvent): NormalizedContextEvent | null => {
   const pair = tryParseTurnPair(event.content);
   if (pair === null) return null;

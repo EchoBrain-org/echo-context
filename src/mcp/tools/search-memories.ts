@@ -24,7 +24,7 @@ import {
   resolveRepoPath,
   type ResolvedRepoPath,
 } from '../util/repo-path.js';
-import { buildSourceAppMap, SOURCE_APP_VALUES, type SourceApp } from '../util/source-app.js';
+import { SOURCE_APP_NAMES, SOURCE_APPS_PROSE } from '../../context-adapters/registry.js';
 import { strictInputSchema } from '../util/strict-input.js';
 import { jsonByteLength, largestFitting } from '../wire-shape/bytes.js';
 import { RESULT_BYTE_CEILING } from '../wire-shape/caps.js';
@@ -35,7 +35,9 @@ export { CursorDecodeError, decodeCursor, encodeCursor, type DecodedCursor } fro
 
 export const SEARCH_MEMORIES_DESCRIPTION =
   "Search the user's captured ECHO memories with case-insensitive literal substring matching; this is NOT a semantic search. Use exact phrases, paths, SHAs, IDs, or error text. Results are newest first.\n\n" +
-  'Choose at most one source selector: `source` (one exact captured source), `source_prefix` (all sources beginning with a prefix), or `source_app` (`cursor`, `claude_code`, `codex`, `git`, `granola`). `cursor` covers historical Cursor records; this runtime does not capture new ones. `repo_path` and `metadata_match` add AND filters.\n\n' +
+  'Choose at most one source selector: `source` (one exact captured source), `source_prefix` (all sources beginning with a prefix), or `source_app` (' +
+  SOURCE_APPS_PROSE +
+  '). `repo_path` and `metadata_match` add AND filters.\n\n' +
   'Each call scans back through the requested range until it has `limit` matches, the result is full, or the range ends. Pass `next_cursor` back unchanged as `cursor` for more; `next_cursor: null` means the range ended, but a manifest-cap warning can still make older Granola coverage incomplete. `limit` defaults to 10. Matches carry content and metadata as stored; a match larger than one result comes back as an ID with `truncations: ["content", "metadata"]` for `get_atoms`.';
 
 export const DEFAULT_LIMIT = 10;
@@ -57,8 +59,6 @@ const TOOL_METADATA_MATCH_KEYS: ReadonlySet<string> = new Set([
   'extraction_run_id',
 ]);
 
-const SOURCE_APP_MAP = buildSourceAppMap();
-
 export interface SearchMatch {
   id: string;
   source: string;
@@ -79,7 +79,7 @@ export interface SearchResult {
   next_cursor: string | null;
   query_echo: {
     query: string | null;
-    source_app: SourceApp | null;
+    source_app: string | null;
     source_prefix: string | null;
     source: string | null;
     since: string | null;
@@ -99,7 +99,7 @@ type SearchQueryEcho = SearchResult['query_echo'];
 
 export interface SearchMemoriesParams {
   query?: string;
-  source_app?: SourceApp;
+  source_app?: string;
   source_prefix?: string;
   /** Exact-source filter; at most one source selector per call. */
   source?: string;
@@ -473,8 +473,7 @@ export async function searchMemories(
   if ([source, source_prefix, source_app].filter((selector) => selector !== undefined).length > 1) {
     throw new Error('search_memories: pass only one of source, source_prefix, or source_app');
   }
-  const effectivePrefix =
-    source_prefix ?? (source_app !== undefined ? SOURCE_APP_MAP[source_app] : undefined);
+  const effectivePrefix = source_prefix;
 
   let storageMetadataMatch = storageMetadataMatchFrom(metadata_match);
   if (metadata_match !== undefined) {
@@ -512,7 +511,7 @@ export async function searchMemories(
   const filter: QueryFilter = withFsExclusion({});
   if (source !== undefined) filter.source = source;
   if (effectivePrefix !== undefined) filter.source_prefix = effectivePrefix;
-  if (source_app !== undefined) filter.source_family = source_app;
+  if (source_app !== undefined) filter.source_app = source_app;
   // Coord atoms are excluded unless the caller asks for a `coord:` source or source_prefix.
   const coordExplicitlyRequested =
     (source !== undefined && source.startsWith('coord:')) ||
@@ -653,7 +652,7 @@ const searchMemoriesOutputSchema = {
   next_cursor: z.string().nullable(),
   query_echo: z.object({
     query: z.string().nullable(),
-    source_app: z.enum(SOURCE_APP_VALUES).nullable(),
+    source_app: z.enum(SOURCE_APP_NAMES).nullable(),
     source_prefix: z.string().nullable(),
     source: z.string().nullable(),
     since: z.string().nullable(),
@@ -675,7 +674,7 @@ export function registerSearchMemories(server: McpServer, storage: Storage): voi
       description: SEARCH_MEMORIES_DESCRIPTION,
       inputSchema: strictInputSchema('search_memories', {
         query: z.string().max(4096).optional(),
-        source_app: z.enum(SOURCE_APP_VALUES).optional(),
+        source_app: z.enum(SOURCE_APP_NAMES).optional(),
         source_prefix: z.string().max(4096).optional(),
         source: z
           .string()

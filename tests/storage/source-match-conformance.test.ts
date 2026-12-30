@@ -63,8 +63,8 @@ describe.each(backends)('source matching conformance — $name', ({ create }) =>
     });
   });
 
-  describe('source-family candidates', () => {
-    it('keeps the finite app-family vocabulary aligned across adapters', async () => {
+  describe('rows of one app', () => {
+    it('tells every historical app by its source in both adapters', async () => {
       const cases = [
         ['cursor', 'fs:/home/Library/Application Support/Cursor/session.jsonl'],
         ['claude_code', 'fs:/home/.claude/projects/session.jsonl'],
@@ -82,32 +82,29 @@ describe.each(backends)('source matching conformance — $name', ({ create }) =>
         );
       }
       for (const [family] of cases) {
-        expect((await store.query({ source_family: family })).map((e) => e.content)).toEqual([
+        expect((await store.query({ source_app: family })).map((e) => e.content)).toEqual([
           family,
         ]);
       }
     });
 
-    it('classifies a backslash-stored app source without changing prefix authority', async () => {
+    it('classifies a backslash-stored app source', async () => {
       await store.append(
         eventInput({
           source: 'fs:C:\\Users\\me\\.codex\\sessions\\a.jsonl',
           content: 'windows-codex',
         }),
       );
-      const r = await store.query({
-        source_family: 'codex',
-        source_prefix: 'fs:C:/Users/me/.codex/sessions',
-      });
+      const r = await store.query({ source_app: 'codex' });
       expect(r.map((e) => e.content)).toEqual(['windows-codex']);
     });
 
-    it('keeps the canonical prefix authoritative over same-family candidates', async () => {
+    it('finds an app in every home directory, and narrows to one with a prefix', async () => {
       await store.append(
         eventInput({
           source: 'fs:/other-home/.codex/sessions/newer.jsonl',
           timestamp: '2026-04-30T12:01:00.000Z',
-          content: 'wrong-home',
+          content: 'other-home',
         }),
       );
       await store.append(
@@ -116,26 +113,64 @@ describe.each(backends)('source matching conformance — $name', ({ create }) =>
           content: 'wanted-home',
         }),
       );
+      expect((await store.query({ source_app: 'codex' })).map((e) => e.content)).toEqual([
+        'other-home',
+        'wanted-home',
+      ]);
       const r = await store.query({
-        source_family: 'codex',
+        source_app: 'codex',
         source_prefix: 'fs:/current-home/.codex/sessions',
       });
       expect(r.map((e) => e.content)).toEqual(['wanted-home']);
     });
 
-    it('allows synthetic paths to belong to every embedded app family', async () => {
+    it('gives a path that names two apps to one of them', async () => {
       await store.append(
         eventInput({
           source: 'fs:/home/.codex/sessions/nested/.claude/projects/a.jsonl',
           content: 'overlapping-markers',
         }),
       );
-      expect((await store.query({ source_family: 'codex' })).map((e) => e.content)).toEqual([
+      expect(await store.query({ source_app: 'codex' })).toEqual([]);
+      expect((await store.query({ source_app: 'claude_code' })).map((e) => e.content)).toEqual([
         'overlapping-markers',
       ]);
-      expect((await store.query({ source_family: 'claude_code' })).map((e) => e.content)).toEqual([
-        'overlapping-markers',
+    });
+
+    it('goes by the app capture recorded, whatever the path says', async () => {
+      await store.append(
+        eventInput({
+          source: 'fs:/data/sessions/a.jsonl',
+          content: 'relocated',
+          metadata: { source_app: 'codex' },
+        }),
+      );
+      await store.append(
+        eventInput({
+          source: 'fs:/home/.claude/projects/b.jsonl',
+          timestamp: '2026-04-30T12:01:00.000Z',
+          content: 'recorded-wins',
+          metadata: { source_app: 'a_new_provider' },
+        }),
+      );
+      await store.append(
+        eventInput({
+          source: 'fs:/home/.claude/projects/c.jsonl',
+          timestamp: '2026-04-30T12:02:00.000Z',
+          content: 'unusable-stamp',
+          metadata: { source_app: 7 },
+        }),
+      );
+      expect((await store.query({ source_app: 'codex' })).map((e) => e.content)).toEqual([
+        'relocated',
       ]);
+      expect((await store.query({ source_app: 'a_new_provider' })).map((e) => e.content)).toEqual([
+        'recorded-wins',
+      ]);
+      expect((await store.query({ source_app: 'claude_code' })).map((e) => e.content)).toEqual([
+        'unusable-stamp',
+      ]);
+      expect(await store.query({ source_app: 'unheard_of' })).toEqual([]);
     });
   });
 

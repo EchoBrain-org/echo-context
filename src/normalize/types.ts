@@ -109,8 +109,7 @@ export interface ProvenanceRef {
 export type Adapter = (event: CaptureEvent) => NormalizedContextEvent | null;
 
 export interface AdapterRegistration {
-  name: string;
-  version: string;
-  matches: (source: string) => boolean;
+  /** The app whose rows this adapter reads; see `sourceAppOf`. */
+  app: string;
   adapter: Adapter;
 }

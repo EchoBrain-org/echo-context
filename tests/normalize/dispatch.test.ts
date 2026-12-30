@@ -1,30 +1,26 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeEvent } from '../../src/context-adapters/normalization.js';
-import { getNormalizationAdapterRegistry } from '../../src/context-adapters/registry.js';
 import {
   createNormalizer,
   NormalizationError,
   type AdapterRegistration,
 } from '../../src/normalize/index.js';
+import { legacySourceApp } from '../../src/source-app.js';
 import type { CaptureEvent } from '../../src/storage/interface.js';
 import { claudeCodeFixture } from './fixtures/claude-code.js';
 import { codexFixture } from './fixtures/codex.js';
 import { cursorFixture } from './fixtures/cursor.js';
 import { gitFixture } from './fixtures/git.js';
 
-/** The name of the bundled adapter that takes a source, as dispatch picks it. */
-function findAdapter(source: string): { name: string } | null {
-  return getNormalizationAdapterRegistry().find((entry) => entry.matches(source)) ?? null;
-}
+/** The app whose adapter reads a row with this source and no stamp. */
+const appOf = (source: string): string | undefined => legacySourceApp(source);
 
 describe('normalize dispatch', () => {
   it('uses an immutable registration snapshot supplied by composition', () => {
     const called: string[] = [];
     const supplied: AdapterRegistration[] = [
       {
-        name: 'fixture',
-        version: 'fixture@1',
-        matches: (source) => source === 'fixture:event',
+        app: 'fixture',
         adapter: () => {
           called.push('fixture');
           return null;
@@ -33,27 +29,49 @@ describe('normalize dispatch', () => {
     ];
     const isolated = createNormalizer(supplied);
     supplied.push({
-      name: 'late-mutation',
-      version: 'late@1',
-      matches: () => true,
+      app: 'other',
       adapter: () => {
         called.push('late-mutation');
         return null;
       },
     });
 
-    isolated.normalizeEvent({ ...claudeCodeFixture, source: 'fixture:event' });
-    isolated.normalizeEvent({ ...claudeCodeFixture, source: 'other:event' });
+    const stamped = (source_app: string): CaptureEvent => ({
+      ...claudeCodeFixture,
+      metadata: { ...claudeCodeFixture.metadata, source_app },
+    });
+    isolated.normalizeEvent(stamped('fixture'));
+    isolated.normalizeEvent(stamped('other'));
 
     expect(called).toEqual(['fixture']);
   });
 
-  it('matches each adapter by source pattern', () => {
-    expect(findAdapter(claudeCodeFixture.source)?.name).toBe('claude-code');
-    expect(findAdapter(codexFixture.source)?.name).toBe('codex');
-    expect(findAdapter(cursorFixture.source)?.name).toBe('cursor');
-    expect(findAdapter(gitFixture.source)?.name).toBe('git');
-    expect(findAdapter('api:granola')?.name).toBe('granola');
+  it('reads a row stored before the app was recorded by its source', () => {
+    expect(appOf(claudeCodeFixture.source)).toBe('claude_code');
+    expect(appOf(codexFixture.source)).toBe('codex');
+    expect(appOf(cursorFixture.source)).toBe('cursor');
+    expect(appOf(gitFixture.source)).toBe('git');
+    expect(appOf('api:granola')).toBe('granola');
+  });
+
+  it('reads a row by the app capture recorded, wherever its file is', () => {
+    const relocated: CaptureEvent = {
+      ...codexFixture,
+      source: 'fs:/data/codex-logs/2026/05/06/rollout.jsonl',
+    };
+    expect(normalizeEvent(relocated)).toBeNull();
+    expect(
+      normalizeEvent({ ...relocated, metadata: { ...relocated.metadata, source_app: 'codex' } })
+        ?.source.app,
+    ).toBe('codex');
+    // The recorded app wins over a path that looks like another app's.
+    expect(
+      normalizeEvent({
+        ...claudeCodeFixture,
+        source: codexFixture.source,
+        metadata: { ...claudeCodeFixture.metadata, source_app: 'claude_code' },
+      })?.source.app,
+    ).toBe('claude_code');
   });
 
   it('matches and normalizes live Windows coding-session sources', () => {
@@ -66,8 +84,8 @@ describe('normalize dispatch', () => {
       source: 'fs:C:\\Users\\runner\\.codex\\sessions\\2026\\08\\03\\rollout.jsonl',
     };
 
-    expect(findAdapter(claude.source)?.name).toBe('claude-code');
-    expect(findAdapter(codex.source)?.name).toBe('codex');
+    expect(appOf(claude.source)).toBe('claude_code');
+    expect(appOf(codex.source)).toBe('codex');
     expect(normalizeEvent(claude)?.source.app).toBe('claude_code');
     expect(normalizeEvent(codex)?.source.app).toBe('codex');
   });
@@ -80,18 +98,17 @@ describe('normalize dispatch', () => {
       content: '{"event_type":"add","path":"/tmp/foo.txt"}',
       metadata: { surface: 'fs' },
     };
-    expect(findAdapter(evt.source)).toBeNull();
+    expect(appOf(evt.source)).toBeUndefined();
     expect(normalizeEvent(evt)).toBeNull();
   });
 
-  it('first-match-wins: a source that satisfies more than one regex resolves to the earlier registration', () => {
-    // The two adapter regexes are disjoint, so a source only the first adapter
-    // matches confirms registration order.
-    const reg = getNormalizationAdapterRegistry();
-    const claudeCodeMatch = reg.findIndex((r) => r.matches(claudeCodeFixture.source));
-    expect(claudeCodeMatch).toBe(0);
-    const codexMatch = reg.findIndex((r) => r.matches(codexFixture.source));
-    expect(codexMatch).toBe(1);
+  it('gives a path that names two apps to the first of Claude Code, Codex, Cursor', () => {
+    expect(appOf('fs:/Users/dev/.codex/sessions/.claude/projects/x/session.jsonl')).toBe(
+      'claude_code',
+    );
+    expect(
+      appOf('fs:/Users/dev/Library/Application Support/Cursor/.codex/sessions/rollout.jsonl'),
+    ).toBe('codex');
   });
 
   it('returns null on a source-matched historical stat event without the adapter envelope', () => {

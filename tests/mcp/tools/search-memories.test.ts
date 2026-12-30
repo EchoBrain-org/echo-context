@@ -1142,14 +1142,14 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
     expect(r3.structuredContent).toBeUndefined();
   });
 
-  it('description documents source apps, historical Cursor, and pagination', async () => {
+  it('description documents source apps, which are historical, and pagination', async () => {
     const { SEARCH_MEMORIES_DESCRIPTION } =
       await import('../../../src/mcp/tools/search-memories.js');
     expect(SEARCH_MEMORIES_DESCRIPTION).toMatch(/source_app/);
-    expect(SEARCH_MEMORIES_DESCRIPTION).toMatch(/historical Cursor/);
     expect(SEARCH_MEMORIES_DESCRIPTION).toMatch(
-      /cursor.*claude_code.*codex.*git.*granola|next_cursor/,
+      /`claude_code`, `codex`, `cursor`, `git`, `granola`; this runtime captures `claude_code`, `codex`, and the rest are historical records/,
     );
+    expect(SEARCH_MEMORIES_DESCRIPTION).toMatch(/next_cursor/);
   });
 
   it('AC3: repo_path filters results to atoms whose metadata.repo_root matches', async () => {

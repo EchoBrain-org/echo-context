@@ -19,6 +19,7 @@ import {
   STORAGE_QUERY_STORED_BYTES,
   StorageBudgetExceededError,
 } from "../../storage/budgets.js";
+import { SOURCE_APP_FIELD } from "../../source-app.js";
 import type { Storage } from "../../storage/interface.js";
 import { BoundedLruMap } from "../../util/bounded-lru-map.js";
 import { captureDedupeKey, processExtractorCandidate } from "../pipeline.js";
@@ -1453,6 +1454,7 @@ export async function storeOversizedRecordPage(opts: {
             metadata: {
               capture_fragment: "oversized_jsonl_cluster",
               fragment_schema: "jsonl_raw_v1",
+              [SOURCE_APP_FIELD]: opts.namespace,
               extractor: opts.namespace,
               encoding: "base64",
               source_generation: generation,

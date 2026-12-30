@@ -20,31 +20,24 @@ function ev(
 }
 
 describe('wait_for_new_turns — source resolution', () => {
-  it('source_app names map to PREFIX MATCH (different from echo_resolve_mru MRU)', () => {
+  it('app names select every session of the app', () => {
     const r = resolveSources(['cursor', 'claude_code']);
-    expect(r.exact).toEqual([]);
-    expect(r.prefixes).toHaveLength(2);
-    expect(r.prefixes[0]).toContain('Cursor');
-    expect(r.prefixes[1]).toContain('.claude/projects');
+    expect(r).toEqual({ exact: [], apps: ['cursor', 'claude_code'], prefixes: [] });
   });
 
   it('literal source paths are EXACT match', () => {
     const r = resolveSources(['fs:/Users/x/state.vscdb', 'git:/repo']);
-    expect(r.exact).toEqual(['fs:/Users/x/state.vscdb', 'git:/repo']);
-    expect(r.prefixes).toEqual([]);
+    expect(r).toEqual({ exact: ['fs:/Users/x/state.vscdb', 'git:/repo'], apps: [], prefixes: [] });
   });
 
-  it('mixed: literals + source_apps in one call', () => {
+  it('mixed: literals + app names in one call', () => {
     const r = resolveSources(['fs:/exact.jsonl', 'codex']);
-    expect(r.exact).toEqual(['fs:/exact.jsonl']);
-    expect(r.prefixes).toHaveLength(1);
-    expect(r.prefixes[0]).toContain('.codex/sessions');
+    expect(r).toEqual({ exact: ['fs:/exact.jsonl'], apps: ['codex'], prefixes: [] });
   });
 
   it('de-duplicates repeated exact and app selectors before polling', () => {
     const r = resolveSources(['fs:/exact.jsonl', 'codex', 'fs:/exact.jsonl', 'codex']);
-    expect(r.exact).toEqual(['fs:/exact.jsonl']);
-    expect(r.prefixes).toHaveLength(1);
+    expect(r).toEqual({ exact: ['fs:/exact.jsonl'], apps: ['codex'], prefixes: [] });
   });
 });
 
