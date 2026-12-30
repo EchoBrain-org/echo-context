@@ -37,26 +37,56 @@ again from the start. A file is read again only when it was replaced by
 another file, cut short, or rewritten before the point capture had reached.
 
 On such a re-read every turn is compared with what is already stored for the
-file. A stored event is the same turn when it holds the same part of the turn,
-the same words, tool calls and thinking, and either the same provider turn id
-or a time within one second of the turn's. A turn that is already stored is
-not stored again, wherever it now sits in the file, and `wait_for_new_turns`
-does not report it. A turn that is new, or whose
-words, tool calls or thinking changed, is stored beside the earlier version.
-A first read stores events under the same ids as 0.1.0-beta.11, so the two
-versions can take turns on one database.
+file. A turn that is already stored is not stored again, wherever it now sits
+in the file, and `wait_for_new_turns` does not report it. Any other turn is
+stored beside what is there. A first read stores events under the same ids as
+0.1.0-beta.11, so the two versions can take turns on one database.
+
+A stored event is the same turn when both of these hold:
+
+1. It says the same: the same text and the same metadata. Everything stored
+   is compared except where the turn sat and when it was read (`turn_index`,
+   `byte_offset`, `mtime`, `source_generation`, and `project` and
+   `session_id`, which come from the file's path); what was sampled from the
+   disk at that time (`git_state`, `branch`, `canonical_root`,
+   `project_key`); and session state carried in from earlier records
+   (`codex`, `history_mode`, `observation_kind`), which changes when Codex
+   rewrites a file without its copied history.
+2. It is that turn. If the turn and the stored event both carry a provider
+   turn id, the ids must be equal and time plays no part. If either has no
+   id, the event must be stored within one second of the turn, and one stored
+   event stands for one turn only: the next turn has to find a later one.
+
+The order of concern is: never lose a turn that is new or changed; then never
+report an unchanged turn as new; a turn stored once more is the lesser fault.
+So whatever is not surely the same turn is stored, at its own time, which a
+waiter that has read the file is already past. These are stored once more on
+a re-read by design:
+
+- A turn whose provider turn id changed.
+- A turn without a turn id whose time moved by more than a second, or whose
+  stored time ran more than a second ahead of its own because thousands of
+  events before it shared one timestamp and have since left the file.
+- Turns without a turn id that share one timestamp, when a turn is put in
+  before them.
+- A turn first stored in two segments, because the session paused for more
+  than a minute: it is stored as one whole turn.
+- A Codex turn with tool calls that 0.1.0-beta.10 or earlier stored. Those
+  versions kept only the name of each tool call; the new event also carries
+  its arguments and output.
+- Events of one file beyond the 100,000 stored events capture keeps in mind
+  for the files it is re-reading. Nothing is logged when that happens.
 
 Known limits:
 
-- A turn first stored in two segments, because the session paused for more
-  than a minute, is stored once more as one whole turn when its file is read
-  again.
-- A Codex turn with tool calls that 0.1.0-beta.10 or earlier stored is stored
-  once more when its file is read again. Those versions kept only the name of
-  each tool call; the new event also carries its arguments and output.
-- A turn that has no provider turn id, and whose stored time ran more than a
-  second ahead of its own because thousands of events before it shared one
-  timestamp, is stored once more when those events leave the file.
+- Two segments of one turn that say exactly the same, with no tool call in
+  either, are one stored event after a re-read.
+- If 0.1.0-beta.11 is killed part-way through a re-read and this version
+  finishes it, the turns without a turn id that were still to come are stored
+  once more and reported as new, as that version would have done itself.
+- If this version is killed part-way through a re-read and 0.1.0-beta.11
+  finishes it, that version stores every turn of the page it resumes in once
+  more.
 - A change to an early turn that keeps the file's inode and length is not
   noticed, whether or not the file's modification time moves: capture proves
   the file's length and the last page it read, not the whole file.
