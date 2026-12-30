@@ -444,10 +444,20 @@ const JSONL_RECONCILIATION_INTERVAL_MS = 60_000;
  * is stored as a segment instead of waiting for a close that may never come. */
 export const JSONL_QUIET_MS = JSONL_RECONCILIATION_INTERVAL_MS;
 
+/** How long after it is created a watcher is taken to be delivering events,
+ * and how often a missing folder is looked for. */
+const JSONL_WATCH_SETTLE_MS = 1_000;
+
+/** Watches a provider's folder, from whenever the folder exists. `armed`
+ * says when the watcher was created. */
 function nativeJsonlWatcher(prefix: string): FSWatcher {
   const emitter = new EventEmitter();
   let native: NativeFSWatcher | undefined;
-  if (existsSync(prefix)) {
+  let lookingForFolder: NodeJS.Timeout | undefined;
+
+  function arm(): boolean {
+    if (!existsSync(prefix)) return false;
+    const armedAt = Date.now();
     try {
       native = watchFs(
         prefix,
@@ -461,13 +471,26 @@ function nativeJsonlWatcher(prefix: string): FSWatcher {
         },
       );
       native.on("error", (err) => emitter.emit("error", err));
+      setImmediate(() => emitter.emit("armed", armedAt));
     } catch (err) {
       setImmediate(() => emitter.emit("error", err));
     }
+    return true;
+  }
+
+  if (!arm()) {
+    lookingForFolder = setInterval(() => {
+      if (!arm()) return;
+      clearInterval(lookingForFolder);
+      // Everything in the folder is new to this watcher.
+      emitter.emit("raw", "unknown", undefined, undefined);
+    }, JSONL_WATCH_SETTLE_MS);
+    lookingForFolder.unref();
   }
   setImmediate(() => emitter.emit("ready"));
   const watcher = emitter as unknown as FSWatcher;
   watcher.close = async () => {
+    clearInterval(lookingForFolder);
     native?.close();
   };
   return watcher;
@@ -1758,6 +1781,7 @@ export async function wireJsonlExtractor(opts: {
   async function handleSafely(path: string): Promise<void> {
     activePath = path;
     activePathDirty = false;
+    sourceStatus = "active";
     const offsetBefore = offsetMap.get(path)?.offset ?? 0;
     let retryAfterTransientChange = false;
     let readShort = false;
@@ -1945,10 +1969,7 @@ export async function wireJsonlExtractor(opts: {
   });
 
   function dispatch(p: string): void {
-    if (isJsonl(p)) {
-      sourceStatus = "active";
-      queuePath(p);
-    }
+    if (isJsonl(p)) queuePath(p);
   }
 
   watcher.on("add", dispatch);
@@ -1969,6 +1990,44 @@ export async function wireJsonlExtractor(opts: {
     reconciliationEpoch += 1;
     reconciliationRequested = true;
     kickWorker();
+  });
+
+  // The OS starts delivering a watcher's events a moment after the watcher
+  // is created and says nothing of when, so a file written in between raises
+  // no event. Once the watcher has settled, look at the files written since.
+  let settling: NodeJS.Timeout | undefined;
+  let settledLook: Promise<void> | null = null;
+  async function queueWrittenSince(since: number): Promise<void> {
+    try {
+      for await (const path of discoverJsonlPaths(prefix)) {
+        if (stopped) return;
+        const written = await stat(path).then(
+          (st) => st.mtimeMs,
+          () => undefined,
+        );
+        if (
+          written !== undefined &&
+          written >= since &&
+          (await pathNeedsCatchUp(path))
+        ) {
+          queuePath(path);
+        }
+      }
+    } catch (err) {
+      const message = (err as Error).message;
+      errorCount += 1;
+      lastError = message;
+      healthState = "unhealthy";
+      log.warn("settled_watcher_look_failed", { prefix, message });
+    }
+  }
+  (watcher as unknown as EventEmitter).on("armed", (armedAt: number) => {
+    if (stopped) return;
+    settling = setTimeout(() => {
+      // A second of slack for a clock that ran ahead of the file system's.
+      settledLook = queueWrittenSince(armedAt - JSONL_WATCH_SETTLE_MS);
+    }, JSONL_WATCH_SETTLE_MS);
+    settling.unref();
   });
 
   let cachedProbe: Promise<void> | null = null;
@@ -2089,7 +2148,9 @@ export async function wireJsonlExtractor(opts: {
         activePathDirty = false;
         reconciliationRequested = false;
         clearInterval(reconciliationTimer);
+        clearTimeout(settling);
         if (cachedProbe !== null) await cachedProbe;
+        if (settledLook !== null) await settledLook;
         resolveWatcherReady();
         notifyWaiters();
         await watcher.close();
