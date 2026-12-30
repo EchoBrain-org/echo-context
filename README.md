@@ -669,6 +669,24 @@ starts), run `upgrade` again: it tries the return once more and, when that
 fails, goes forward to the new version from where the database stands, with a
 fresh backup if the database had already been returned.
 
+If `restore` itself fails, it says what it did and why it stopped. The
+database is then either untouched or holds the backup, and the database it
+replaced is in the copy described below; nothing is lost. Fix what it names
+and run `restore` again, or run `upgrade`, which ends with one of the two
+versions running. If neither works, set the record aside and install the new
+release over the plist that is in `~/Library/LaunchAgents` (add `--label` when
+that is an adopted agent's old label): it keeps that agent's port and database
+path, backs the database up to `context.before-install.db` if it has to
+migrate it, and starts it.
+
+```sh
+mv ~/.echo-context-authority/com.echo.context.upgrade.json \
+   ~/.echo-context-authority/com.echo.context.upgrade.failed.json
+"$EXACT_CLI" install --replace \
+  --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
+  --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST"
+```
+
 A return to 0.1.0-beta.11 or an earlier release lasts only until the disk's
 device number changes, which a reboot can do: those releases then refuse their
 own database, and the agent's output is discarded, so nothing shows. `upgrade`
