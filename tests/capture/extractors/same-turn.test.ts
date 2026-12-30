@@ -215,4 +215,94 @@ describe("a re-read asks whether a turn is already stored", () => {
     await reread({ metadata: reversed(WHOLE) as Record<string, unknown> });
     expect(await rows()).toBe(1);
   });
+
+  describe("both the turn and the stored event carry a turn id", () => {
+    it("stores a turn with its own id that repeats another turn's words within a second", async () => {
+      const previous = await firstRead();
+      await reread({}, undefined);
+      await reread(
+        { timestamp: later(700), metadata: { ...WHOLE, logical_turn_id: "turn-2" } },
+        previous,
+      );
+      expect(await rows()).toBe(2);
+    });
+
+    it("stores a turn with another id even at the very same time", async () => {
+      await firstRead();
+      await reread({ metadata: { ...WHOLE, logical_turn_id: "turn-2" } });
+      expect(await rows()).toBe(2);
+    });
+
+    it("stores nothing for the same id and words at another time", async () => {
+      await firstRead();
+      await reread({ timestamp: later(3_600_000) });
+      await reread({ timestamp: later(-3_600_000) });
+      expect(await rows()).toBe(1);
+    });
+  });
+
+  describe("a turn id is missing on one side", () => {
+    const bare = without("logical_turn_id");
+
+    it.each([
+      ["the stored event", bare, WHOLE],
+      ["the turn", WHOLE, bare],
+      ["both", bare, bare],
+    ])("stores nothing when %s has no id and the times agree", async (_, stored, turn) => {
+      await firstRead({ metadata: stored });
+      await reread({ metadata: turn });
+      expect(await rows()).toBe(1);
+    });
+
+    it.each([
+      ["the stored event", bare, WHOLE, 1_001],
+      ["the stored event", bare, WHOLE, -1_001],
+      ["the turn", WHOLE, bare, 1_001],
+      ["the turn", WHOLE, bare, -1_001],
+      ["both", bare, bare, 1_001],
+      ["both", bare, bare, -1_001],
+    ])("stores the turn when %s has no id and the turn's time is %i ms away", async (_, stored, turn, away) => {
+      await firstRead({ metadata: stored });
+      await reread({ metadata: turn, timestamp: later(away) });
+      expect(await rows()).toBe(2);
+    });
+
+    it("knows a turn whose stored time ran ahead of its own by up to a second", async () => {
+      // Stored a millisecond after each of 900 events that share its time.
+      await firstRead({ metadata: bare }, later(899));
+      await reread({ metadata: bare });
+      expect(await rows()).toBe(1);
+    });
+
+    it("stores the second of two turns that say the same within a second, appended after the first", async () => {
+      const previous = await firstRead({ metadata: bare });
+      expect(await reread({ metadata: bare })).toBe(previous);
+      await reread({ metadata: bare, timestamp: later(700) }, previous);
+      expect(await rows()).toBe(2);
+    });
+
+    it("stores the second of two such turns when both are new to a re-read", async () => {
+      const previous = await reread({ metadata: bare });
+      await reread({ metadata: bare, timestamp: later(700) }, previous);
+      expect(await rows()).toBe(2);
+    });
+
+    it("stores a turn put before a stored one that says the same within a second", async () => {
+      await firstRead({ metadata: bare, timestamp: later(700) });
+      const previous = await reread({ metadata: bare });
+      await reread({ metadata: bare, timestamp: later(700) }, previous);
+      expect(await rows()).toBe(2);
+    });
+
+    it("stores nothing when both of two such turns are already stored", async () => {
+      const first = await firstRead({ metadata: bare });
+      await firstRead(
+        { metadata: { ...bare, byte_offset: 8_192 }, timestamp: later(700) },
+        first,
+      );
+      const previous = await reread({ metadata: bare });
+      await reread({ metadata: bare, timestamp: later(700) }, previous);
+      expect(await rows()).toBe(2);
+    });
+  });
 });

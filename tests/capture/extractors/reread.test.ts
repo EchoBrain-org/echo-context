@@ -506,6 +506,45 @@ describe.each([claudeCode, codex])(
       },
     );
 
+    // Two quick identical prompts with identical replies. Claude Code gives
+    // each turn its own id; these Codex records carry none.
+    it("stores and hands over a turn appended after a re-read that repeats the last turn's words within a second", async () => {
+      await firstRead();
+      const copy = `${path}.copy`;
+      copyFileSync(path, copy);
+      renameSync(copy, path);
+      await pass();
+      expect(await stored()).toEqual(THREE.map(text));
+      const since = (
+        await waitForNewTurns(storage, {
+          sources: [`fs:${path}`],
+          since: "2026-01-01T00:00:00.000Z",
+          timeout: 0,
+        })
+      ).next_since;
+
+      const again = (
+        provider.exchange(3, THREE[2]!) as Array<{
+          timestamp: string;
+          uuid?: string;
+        }>
+      ).map((record) => ({
+        ...record,
+        timestamp: new Date(Date.parse(record.timestamp) + 700).toISOString(),
+        ...(record.uuid === undefined ? {} : { uuid: `${record.uuid}-again` }),
+      }));
+      appendJsonl(path, again);
+      await pass();
+
+      expect(await stored()).toEqual([...THREE, THREE[2]!].map(text));
+      expect(await handedToWaiter(since)).toEqual([text(THREE[2]!)]);
+
+      copyFileSync(path, copy);
+      renameSync(copy, path);
+      await pass();
+      expect(await stored()).toHaveLength(4);
+    });
+
     // A process killed after the checkpoint that starts a re-read: from then
     // on nothing it writes reaches the database.
     async function killedAfterCheckpoint(nth: number): Promise<void> {
@@ -924,16 +963,38 @@ describe("Codex: a fork is rewritten in place without its copied history", () =>
     expect(await ids()).toEqual(before);
   }, 120_000);
 
-  it("stores nothing when the rewritten file gives the surviving turns other turn ids", async () => {
+  // Both sides carry a turn id, so the ids decide: these are other turns to
+  // a re-read, stored at their own times, which no waiter is past.
+  it("stores the surviving turns once more, and wakes no waiter, when the rewritten file gives them other turn ids", async () => {
     writeJsonl(path, [header("legacy"), ...copiedHistory(8), ...ownTurns("b2")]);
     await pass();
     const before = await ids();
     expect(before).toHaveLength(11);
+    const since = (await storage.query({ order: "desc", limit: 1 }))[0]!
+      .timestamp;
 
     rewriteInPlace([header("paginated"), ...ownTurns("c3")]);
     await pass();
 
     expect(captured.writes.join("")).toContain("jsonl_source_reset");
-    expect(await ids()).toEqual(before);
+    const after = await storage.query({ order: "asc" });
+    expect(after).toHaveLength(14);
+    expect(
+      after
+        .filter((event) => !before.includes(event.id))
+        .map((event) => event.content),
+    ).toEqual([1, 2, 3].map((n) => `USER: Q${n}\n\nASSISTANT: A${n}`));
+    const woken = await waitForNewTurns(storage, {
+      sources: [`fs:${path}`],
+      since,
+      timeout: 0,
+    });
+    expect(woken.turn_ids).toEqual([]);
+
+    const copy = `${path}.copy`;
+    writeJsonl(copy, [header("paginated"), ...ownTurns("c3")]);
+    renameSync(copy, path);
+    await pass();
+    expect(await ids()).toHaveLength(14);
   });
 });

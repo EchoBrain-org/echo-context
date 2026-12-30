@@ -205,11 +205,9 @@ function storableTime(timestamp: string): string | undefined {
   }
 }
 
-/** What is stored for one session file, by what each event says: the turn
- *  ids that said it and the times it is stored under. */
+/** The events stored for one session file, by what each says. */
 interface StoredTurns {
-  ids: Set<string>;
-  times: Map<string, number[]>;
+  said: Map<string, { id: string | undefined; at: number }[]>;
   events: number;
 }
 
@@ -218,18 +216,16 @@ function rememberTurn(
   event: { timestamp: string; content: string; metadata?: Record<string, unknown> },
 ): void {
   const said = saidKey(event);
-  const id = turnId(event.metadata);
-  if (id !== undefined) turns.ids.add(`${id} ${said}`);
-  const times = turns.times.get(said);
-  if (times === undefined) turns.times.set(said, [Date.parse(event.timestamp)]);
-  else times.push(Date.parse(event.timestamp));
+  const row = { id: turnId(event.metadata), at: Date.parse(event.timestamp) };
+  const rows = turns.said.get(said);
+  if (rows === undefined) turns.said.set(said, [row]);
+  else rows.push(row);
   turns.events += 1;
 }
 
-/** A stored event is the same turn when it says the same and either carries
- *  the same turn id or is stored within this long of the turn's time. A time
- *  is moved a millisecond past the event stored before it, and a provider
- *  that rewrites a file may give a turn another id. */
+/** Where a turn id is missing on either side, a stored event is the same
+ *  turn if it is stored within this long of the turn's time. A stored time
+ *  is a millisecond past the event stored before it, so it can run ahead. */
 const SAME_TURN_MS = 1_000;
 
 /** One query may return this many events of the largest storable size. */
@@ -259,7 +255,7 @@ async function storedTurnsOf(
     files.set(source, known);
     return known;
   }
-  let turns: StoredTurns = { ids: new Set(), times: new Map(), events: 0 };
+  let turns: StoredTurns = { said: new Map(), events: 0 };
   let after: { timestamp: string; id: string } | undefined;
   try {
     for (;;) {
@@ -285,7 +281,7 @@ async function storedTurnsOf(
     // An event too large to read back cannot be compared. The file's turns
     // are then stored again rather than the file never being read.
     if (!(err instanceof StorageBudgetExceededError)) throw err;
-    turns = { ids: new Set(), times: new Map(), events: 0 };
+    turns = { said: new Map(), events: 0 };
   }
   files.set(source, turns);
   let kept = 0;
@@ -302,8 +298,19 @@ async function storedTurnsOf(
  *  ends, so a replayed page stores nothing twice. Once a file has been found
  *  changed and read again (generation above zero), positions mean nothing: a
  *  turn already stored for the file is not stored again wherever it now
- *  sits, and any other turn is keyed by the turn itself. Returns the
- *  timestamp the file's next event must follow. */
+ *  sits, and any other turn is keyed by the turn itself.
+ *
+ *  A stored event is the same turn when it says the same and, if both carry
+ *  a turn id, the ids are equal. If either lacks one, its time stands in: the
+ *  event must be stored within a second of the turn, and after the event that
+ *  stood for the turn before it, so one event never stands for two turns. A
+ *  turn given another id, or one without an id moved by more than a second,
+ *  is therefore stored once more.
+ *
+ *  Never lose a changed turn, then never hand an unchanged one to a waiter;
+ *  a repeat is the lesser fault, so a turn that may be new is stored.
+ *
+ *  Returns the timestamp the file's next event must follow. */
 export async function storeJsonlTurn(opts: {
   extractor: Parameters<typeof captureDedupeKey>[0];
   /** Path, session, end offset and, for one record in parts, which part. */
@@ -335,8 +342,7 @@ export async function storeJsonlTurn(opts: {
     );
   // The pipeline rejects a time it cannot store; leave that to it.
   const storedTime = storableTime(timestamp);
-  const ownTime = storableTime(candidate.timestamp);
-  if (opts.generation === 0 || storedTime === undefined || ownTime === undefined) {
+  if (opts.generation === 0 || storedTime === undefined) {
     return {
       result: await store(captureDedupeKey(opts.extractor, opts.position)),
       timestamp,
@@ -345,13 +351,26 @@ export async function storeJsonlTurn(opts: {
   const said = saidKey(candidate);
   const id = turnId(candidate.metadata);
   const known = await storedTurnsOf(storage, candidate.source);
-  const near = [Date.parse(storedTime), Date.parse(ownTime)];
-  const stored =
-    (id !== undefined && known.ids.has(`${id} ${said}`)) ||
-    (known.times.get(said) ?? []).some((at) =>
-      near.some((time) => Math.abs(at - time) <= SAME_TURN_MS),
-    );
-  if (stored) return { result: { accepted: true }, timestamp };
+  const rows = known.said.get(said) ?? [];
+  if (id !== undefined && rows.some((row) => row.id === id)) {
+    return { result: { accepted: true }, timestamp };
+  }
+  const at = Date.parse(storedTime);
+  const previous = Date.parse(opts.previousTimestamp ?? "");
+  const standIn = rows
+    .filter(
+      (row) =>
+        (id === undefined || row.id === undefined) &&
+        !(row.at <= previous) &&
+        Math.abs(row.at - at) <= SAME_TURN_MS,
+    )
+    .reduce((first, row) => Math.min(first, row.at), Infinity);
+  if (standIn !== Infinity) {
+    return {
+      result: { accepted: true },
+      timestamp: standIn > at ? new Date(standIn).toISOString() : timestamp,
+    };
+  }
   const result = await store(
     captureDedupeKey(opts.extractor, [
       candidate.source,
