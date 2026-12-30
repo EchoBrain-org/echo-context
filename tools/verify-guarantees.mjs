@@ -1813,11 +1813,10 @@ export const GUARANTEES = [
     rule: 'A restore writes into the database file that is there, which earlier releases are bound to by inode.',
     where: OWNER_UPGRADE,
     violation: [
-      text(BACKUP, "import { chmodSync, closeSync, fsyncSync, openSync, renameSync, rmSync } from 'node:fs';", "import { chmodSync, closeSync, copyFileSync, fsyncSync, openSync, renameSync, rmSync } from 'node:fs';"),
       text(
         BACKUP,
-        '    await source.backup(dbPath);',
-        "    rmSync(dbPath);\n    for (const suffix of ['-wal', '-shm']) rmSync(`${dbPath}${suffix}`, { force: true });\n    copyFileSync(backupPath, dbPath);",
+        '      await source.backup(dbPath);',
+        "      rmSync(dbPath);\n      for (const suffix of ['-wal', '-shm']) rmSync(`${dbPath}${suffix}`, { force: true });\n      copyFileSync(backupPath, dbPath);",
       ),
     ],
     tests: [BACKUPS],
