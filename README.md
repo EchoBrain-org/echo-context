@@ -157,8 +157,10 @@ stored, and by nothing else:
 Every turn, commit and note in the window is in exactly one group of each
 view. Groups are ordered by their newest row. Nothing is ranked, labelled or
 left out, and no row is given a project or thread it did not store. Rows that
-no provider reads (coordination and derived records) are not listed; search
-and `get_atoms` read them.
+no provider reads are not listed. `get_atoms` reads any of them by ID. Search
+finds coordination rows only when given a `coord:` source, and finds neither
+the fragments of an oversized record (`wait_for_new_turns` returns those for
+their exact source) nor raw file notifications.
 
 A thread group may carry `unanswered_question_atom_id`: its last turn in
 that window and project, where a person is known to have started it and the
