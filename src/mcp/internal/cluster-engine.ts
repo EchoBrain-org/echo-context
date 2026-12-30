@@ -3,7 +3,7 @@
 import { normalizeEvent } from '../../context-adapters/normalization.js';
 import { isInheritedCopy, segmentKey } from '../../normalize/identity.js';
 import type { NormalizedContextEvent } from '../../normalize/types.js';
-import { eventStoredBytes } from '../../storage/budgets.js';
+import { storedBytesOf } from '../../storage/budgets.js';
 import type { CaptureEvent, QueryFilter, Storage } from '../../storage/interface.js';
 import { readPages } from '../../storage/pages.js';
 import {
@@ -142,18 +142,6 @@ function inspectLogicalCandidate(
 
 type ClusterInputTruncationReason = 'raw_observations' | 'raw_bytes' | 'storage_pages';
 
-function captureEventStoredBytes(event: CaptureEvent): number {
-  const encodedMetadata =
-    event.metadata === undefined ? null : (JSON.stringify(event.metadata) ?? null);
-  return eventStoredBytes({
-    id: event.id,
-    source: event.source,
-    timestamp: event.timestamp,
-    content: event.content,
-    metadataJson: encodedMetadata,
-  });
-}
-
 /** Reads cluster input through two lanes: first the indexed `[since, until)` observation
  * window, then observations captured at or after `until` whose occurrence time falls in
  * the window. Each lane runs to the end of its range; both share the retained row/byte
@@ -189,7 +177,7 @@ async function queryClusterEvents(
       if (events.length >= CLUSTER_MAX_RAW_OBSERVATIONS) {
         return 'raw_observations';
       }
-      const storedBytes = captureEventStoredBytes(event);
+      const storedBytes = storedBytesOf(event);
       if (retainedBytes + storedBytes > CLUSTER_MAX_RAW_STORED_BYTES) {
         return 'raw_bytes';
       }

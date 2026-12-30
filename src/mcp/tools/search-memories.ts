@@ -11,6 +11,7 @@ import {
   type QueryFilter,
   type Storage,
 } from '../../storage/interface.js';
+import { storedBytesOf } from '../../storage/budgets.js';
 import { readPages } from '../../storage/pages.js';
 import { withFsExclusion } from '../util/fs-exclusion.js';
 import { assertIsoWithOffset, isoStringWithOffset } from '../util/iso8601.js';
@@ -169,18 +170,6 @@ function identityStub(event: CaptureEvent): ProjectedMatch {
   };
 }
 
-function eventBytes(event: CaptureEvent): number {
-  let bytes =
-    Buffer.byteLength(event.id, 'utf8') +
-    Buffer.byteLength(event.source, 'utf8') +
-    Buffer.byteLength(event.timestamp, 'utf8') +
-    Buffer.byteLength(event.content, 'utf8');
-  if (event.metadata !== undefined) {
-    bytes += Buffer.byteLength(JSON.stringify(event.metadata), 'utf8');
-  }
-  return bytes;
-}
-
 interface ScanResult {
   matches: CaptureEvent[];
   next_cursor: string | null;
@@ -231,7 +220,7 @@ async function scanPages(
         const { kept, next_cursor } = emitCursor(matches, limit);
         return { matches: kept, next_cursor };
       }
-      matchedBytes += eventBytes(row);
+      matchedBytes += storedBytesOf(row);
       if (matchedBytes > RESULT_BYTE_CEILING) limit = matches.length;
     }
   }

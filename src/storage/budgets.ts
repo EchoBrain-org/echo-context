@@ -1,3 +1,5 @@
+import type { CaptureEvent } from './interface.js';
+
 /** Default and hard ceilings on the rows of one page. */
 export const STORAGE_DEFAULT_ROW_LIMIT = 1_000;
 export const STORAGE_MAX_ROW_LIMIT = 5_000;
@@ -119,6 +121,17 @@ export function cappedStorageRowLimit(requested: number | undefined): number {
     throw new RangeError('storage row limit must be a non-negative integer');
   }
   return Math.min(requested, STORAGE_MAX_ROW_LIMIT);
+}
+
+/** What a stored event counts for against the event and page budgets. */
+export function storedBytesOf(event: CaptureEvent): number {
+  return eventStoredBytes({
+    id: event.id,
+    source: event.source,
+    timestamp: event.timestamp,
+    content: event.content,
+    metadataJson: event.metadata === undefined ? null : JSON.stringify(event.metadata),
+  });
 }
 
 export function eventStoredBytes(args: {
