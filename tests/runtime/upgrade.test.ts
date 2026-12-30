@@ -576,8 +576,10 @@ describe('upgrade and restore against a scratch home', () => {
       untilHealthy: 'catching_up',
       captureFailsOnStart: 2,
     });
+    // Watched long enough that catching up alone would have been accepted.
+    clockRuns(40);
 
-    const result = await scratch.upgrade();
+    const result = await scratch.upgrade({ deadlineMs: WATCHED_DEADLINE_MS });
 
     expect(result).toMatchObject({ outcome: 'restored', label: OLD });
     expect(result.error).toMatch(/did not start as the expected artifact.*status=catching_up, unhealthy=claude_code/);
