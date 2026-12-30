@@ -19,7 +19,7 @@ describe('a cluster query', () => {
     calls.ids.length = 0;
   });
 
-  it('reads each stored row once, and again only a row its session gave a stamp to', async () => {
+  it('reads each stored row once', async () => {
     const store = new SqliteStorage(':memory:');
     const session = 'a1b2c3d4-0000-4000-8000-000000000001';
     const source = `fs:/Users/dev/.claude/projects/-x/${session}.jsonl`;
@@ -56,8 +56,8 @@ describe('a cluster query', () => {
         until: '2026-12-02T00:00:00.000Z',
         group_by: 'thread',
       });
-      expect(result.groups).toHaveLength(1);
-      expect([...calls.ids].sort()).toEqual([...ids, unstamped, unstamped].sort());
+      expect(result.groups).toHaveLength(2);
+      expect([...calls.ids].sort()).toEqual([...ids, unstamped].sort());
     } finally {
       store.close();
     }

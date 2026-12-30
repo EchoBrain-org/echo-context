@@ -919,8 +919,8 @@ export const GUARANTEES = [
     violation: [
       text(
         ENGINE,
-        'buildRecentWorkContext(withSessionStamps(events), query, asScanned, mode)',
-        'buildRecentWorkContext(withSessionStamps(events.map((event) => repoPath === null || event.metadata === undefined || "project_key" in event.metadata || "canonical_root" in event.metadata ? event : { ...event, metadata: { ...event.metadata, project_key: repoPath.project_key } })), query, asScanned, mode)',
+        'buildRecentWorkContext(events, query, asScanned, mode)',
+        'buildRecentWorkContext(events.map((event) => repoPath === null || event.metadata === undefined || "project_key" in event.metadata || "canonical_root" in event.metadata ? event : { ...event, metadata: { ...event.metadata, project_key: repoPath.project_key } }), query, asScanned, mode)',
       ),
     ],
     tests: [IDENTITY],
@@ -949,34 +949,26 @@ export const GUARANTEES = [
     proof: 'reaches the rows the rule says',
   },
   {
-    id: 'identity-session-stamps',
-    rule: 'Rows of one session group together whether or not each one is stamped.',
-    where: OWNER_IDENTITY,
-    violation: [atStart(IDENTITY_RULES, 'withSessionStamps', `${ALWAYS} return [...$0];`)],
-    tests: [IDENTITY],
-    proof: 'group together whether or not each one is stamped',
-  },
-  {
     id: 'identity-thread-root-or-session',
-    rule: 'A root thread and a session with the same id are one thread.',
+    rule: 'Rows of one session share a thread whether or not each carries thread ids: a root thread and a session with the same id are one thread.',
     where: OWNER_IDENTITY,
     violation: [atStart(IDENTITY_RULES, 'threadOwner', `${ALWAYS} return $0.root_thread_id;`)],
     tests: [IDENTITY],
     proof: 'are one thread when only the session id is known',
   },
   {
-    id: 'identity-session-broken-project',
-    rule: 'A row with an unusable project of its own takes none from its session.',
+    id: 'identity-project-never-borrowed',
+    rule: 'A row with no project field is never given a project it does not carry, whatever else the query returns.',
     where: OWNER_IDENTITY,
     violation: [
       text(
-        IDENTITY_RULES,
-        '...(hasAny(event.metadata, PROJECT_FIELDS) ? {} : agreed(projects, session, PROJECT_FIELDS)),',
-        '...agreed(projects, session, PROJECT_FIELDS),',
+        ENGINE,
+        'buildRecentWorkContext(events, query, asScanned, mode)',
+        'buildRecentWorkContext(events.map((event) => event.metadata === undefined || "project_key" in event.metadata || "repo_root" in event.metadata ? event : { ...event, metadata: { ...event.metadata, project_key: events.find((other) => other.source === event.source && typeof other.metadata?.["project_key"] === "string")?.metadata?.["project_key"] } }), query, asScanned, mode)',
       ),
     ],
     tests: [IDENTITY],
-    proof: 'do not take a project from their session when they carry a broken one',
+    proof: 'a row with no project is given none',
   },
   {
     id: 'identity-turn-counted-once',

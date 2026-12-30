@@ -194,12 +194,13 @@ function projectIdentity(
 
 function explicitThreadIdentity(
   atom: NormalizedContextEvent,
-  clusterId: string,
 ): ThreadIdentity | undefined {
   const conversation = atom.conversation;
   if (conversation === undefined) return undefined;
+  // A row that names a thread but no project is in that thread's group of
+  // such rows, whatever else the query returned.
   const projectKey = nonEmpty(atom.project?.key);
-  const projectPart = projectKey ?? `fallback-project:${clusterId}`;
+  const projectPart = projectKey ?? '';
   const provider = nonEmpty(conversation.provider);
   if (provider === undefined) return undefined;
 
@@ -264,7 +265,7 @@ function buildMutableGroups(
 
     const explicitByKey = new Map<string, ThreadIdentity>();
     for (const atom of clusterAtoms) {
-      const identity = explicitThreadIdentity(atom, cluster.cluster_id);
+      const identity = explicitThreadIdentity(atom);
       if (identity !== undefined) explicitByKey.set(identity.key, identity);
     }
     const soleExplicit =
@@ -273,7 +274,7 @@ function buildMutableGroups(
     if (groupBy === 'project') {
       for (const atom of clusterAtoms) {
         const thread =
-          explicitThreadIdentity(atom, cluster.cluster_id) ??
+          explicitThreadIdentity(atom) ??
           soleExplicit ??
           fallbackThreadIdentity(atom, cluster.cluster_id);
         addToGroup(
@@ -288,7 +289,7 @@ function buildMutableGroups(
 
     for (const atom of clusterAtoms) {
       const identity =
-        explicitThreadIdentity(atom, cluster.cluster_id) ??
+        explicitThreadIdentity(atom) ??
         soleExplicit ??
         fallbackThreadIdentity(atom, cluster.cluster_id);
       addToGroup(groups, identity, atom);

@@ -224,51 +224,43 @@ describe('which project a row is in', () => {
 });
 
 // Rows stored by 0.1.0-beta.10 and earlier sit beside stamped rows of the
-// same session with no thread ids, and some with no project either.
+// same session with no thread ids, and some with no project either. They are
+// copies of API requests that release stored as extra turns.
 describe('rows of one session', () => {
   const stores: SqliteStorage[] = [];
   afterEach(() => {
     for (const store of stores.splice(0)) store.close();
   });
 
-  it('group together whether or not each one is stamped', async () => {
+  it('share a thread whether or not each one carries thread ids, and a row with no project is given none', async () => {
     const store = new SqliteStorage(':memory:');
     stores.push(store);
     const unstamped = { session_id: SESSION, thread_kind: 'unknown', observation_kind: 'unknown' };
-    const agentSource = SOURCE.replace('.jsonl', '/subagents/agent-a1.jsonl');
-    const agent = {
-      ...THREAD,
-      session_id: 'agent-a1',
-      thread_kind: 'subagent',
-      thread_id: 'a1',
-      initiator: 'agent',
+    const ids = {
+      stamped: await store.append(row(1, { logical_turn_id: 'turn-1' })),
+      noThreadIds: await store.append({ ...row(2, {}), metadata: { ...PROJECT, ...unstamped } }),
+      noProject: await store.append({ ...row(3, {}), metadata: unstamped }),
+      later: await store.append(row(4, { logical_turn_id: 'turn-4' })),
     };
-    const rows: Omit<CaptureEvent, 'id'>[] = [
-      row(1, { logical_turn_id: 'turn-1' }),
-      { ...row(2, {}), metadata: { ...PROJECT, ...unstamped } },
-      { ...row(3, {}), metadata: unstamped },
-      row(4, { logical_turn_id: 'turn-4' }),
-      { ...row(5, { ...agent, logical_turn_id: 'turn-5' }), source: agentSource },
-      { ...row(6, {}), source: agentSource, metadata: { ...unstamped, session_id: 'agent-a1' } },
-    ];
-    for (const event of rows) await store.append(event);
 
-    const threads = await findClusters(store, { since: SINCE, until: UNTIL, group_by: 'thread' });
-    expect(threads.groups).toHaveLength(1);
-    expect(threads.groups![0]).toMatchObject({
-      root_thread_id: SESSION,
-      project_key: PROJECT.project_key,
-      segment_count: 6,
-      identity_quality: 'canonical',
-    });
-
-    const projects = await findClusters(store, { since: SINCE, until: UNTIL, group_by: 'project' });
-    expect(projects.groups).toHaveLength(1);
-    expect(projects.groups![0]).toMatchObject({
-      project_key: PROJECT.project_key,
-      segment_count: 6,
-      thread_count: 1,
-    });
+    for (const window of [SINCE, '2026-12-01T10:01:30.000Z', '2026-12-01T10:02:30.000Z']) {
+      const groupsOf = async (group_by: 'thread' | 'project') =>
+        (await findClusters(store, { since: window, until: UNTIL, group_by, representative_limit: 10 }))
+          .groups!;
+      const threads = await groupsOf('thread');
+      const withProject = threads.find((group) => group.project_key === PROJECT.project_key)!;
+      // Every row that names the project is in the session's one thread there.
+      expect(withProject.representative_atom_ids).toContain(ids.later);
+      expect(withProject.representative_atom_ids.includes(ids.noThreadIds)).toBe(
+        window !== '2026-12-01T10:02:30.000Z',
+      );
+      // Whatever else the query returned, the row with no project has none.
+      for (const groups of [threads, await groupsOf('project')]) {
+        const holder = groups.find((group) => group.representative_atom_ids.includes(ids.noProject));
+        expect(holder === undefined ? null : holder.project_key, window).toBeNull();
+        expect(groups.filter((group) => group.project_key === PROJECT.project_key)).toHaveLength(1);
+      }
+    }
   });
 
   it('are one thread when only the session id is known, and when nothing in view is stamped', async () => {
@@ -290,7 +282,7 @@ describe('rows of one session', () => {
     expect(later.groups![0]!.group_id).toBe(threads.groups![0]!.group_id);
   });
 
-  it('do not take a project from their session when they carry a broken one of their own', async () => {
+  it('are given no project when the one they carry is unusable', async () => {
     const store = new SqliteStorage(':memory:');
     stores.push(store);
     await store.append(row(1, { logical_turn_id: 'turn-1' }));

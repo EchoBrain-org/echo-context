@@ -1,7 +1,7 @@
 // Cluster-discovery engine behind `find_clusters` and the service API's `/v1/clusters`.
 
 import { normalizeEvent } from '../../context-adapters/normalization.js';
-import { isInheritedCopy, segmentKey, withSessionStamps } from '../../normalize/identity.js';
+import { isInheritedCopy, segmentKey } from '../../normalize/identity.js';
 import type { NormalizedContextEvent } from '../../normalize/types.js';
 import {
   eventStoredBytes,
@@ -444,14 +444,13 @@ async function runRecentWorkContextPass(
     query.repo_path = repoPath.normalized_path;
   }
 
-  // A row is read once, during the scan. Only a row its session gave a stamp
-  // to is a different row now, and is read again.
+  // A row is read once, during the scan.
   const asScanned = (event: CaptureEvent): NormalizedContextEvent | null => {
     const read = storagePage.normalized.get(event) ?? normalizeStored(event);
     if ('error' in read) throw read.error;
     return read.atom;
   };
-  const response = buildRecentWorkContext(withSessionStamps(events), query, asScanned, mode);
+  const response = buildRecentWorkContext(events, query, asScanned, mode);
 
   if (storagePage.logicalCandidateCount >= storageCap) {
     response.truncation.truncated = true;
