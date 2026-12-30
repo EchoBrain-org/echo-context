@@ -821,9 +821,17 @@ export class SqliteStorage implements Storage {
       page += 1
     ) {
       const pageClauses = [...clauses];
+      // Every row is admitted unless a predicate runs after this page, so
+      // without one there is no reason to size more rows than are wanted.
+      const descriptorLimit = hasPostDescriptorPredicate
+        ? STORAGE_DESCRIPTOR_PAGE_ROWS
+        : Math.min(
+            STORAGE_DESCRIPTOR_PAGE_ROWS,
+            rowLimit - descriptors.length,
+          );
       const pageParams: Record<string, unknown> = {
         ...params,
-        __descriptor_limit: STORAGE_DESCRIPTOR_PAGE_ROWS,
+        __descriptor_limit: descriptorLimit,
       };
       if (scanCursor !== undefined) {
         pageClauses.push(
@@ -902,7 +910,7 @@ export class SqliteStorage implements Storage {
         if (descriptors.length >= rowLimit) break;
       }
       if (descriptors.length >= rowLimit) break;
-      if (pageRows.length < STORAGE_DESCRIPTOR_PAGE_ROWS) break;
+      if (pageRows.length < descriptorLimit) break;
       const last = pageRows[pageRows.length - 1]!;
       assertDescriptorFieldsFit(last, "query");
       scanCursor = { timestamp: last.timestamp, id: last.id };

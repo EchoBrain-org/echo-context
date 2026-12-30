@@ -276,6 +276,8 @@ async function storedTurnsOf(
       const last = page.at(-1);
       if (last === undefined || page.length < STORED_TURN_PAGE_ROWS) break;
       after = { timestamp: last.timestamp, id: last.id };
+      // Storage reads block the process: let other files and requests run.
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
   } catch (err) {
     // An event too large to read back cannot be compared. The file's turns

@@ -216,6 +216,33 @@ describe("a re-read asks whether a turn is already stored", () => {
     expect(await rows()).toBe(1);
   });
 
+  it("lets other work run between the pages of a file's stored events", async () => {
+    let previous: string | undefined;
+    for (let n = 0; n < 40; n += 1) {
+      previous = await firstRead(
+        {
+          content: `USER: Q${n}\n\nASSISTANT: A${n}`,
+          timestamp: later(n * 1_000),
+          metadata: { ...WHOLE, byte_offset: n, logical_turn_id: `turn-${n}` },
+        },
+        previous,
+      );
+    }
+    let turns = 0;
+    let watching = true;
+    const watch = (): void => {
+      if (!watching) return;
+      turns += 1;
+      setImmediate(watch);
+    };
+    setImmediate(watch);
+    await reread();
+    watching = false;
+    // Forty events are read eight at a time.
+    expect(turns).toBeGreaterThanOrEqual(4);
+    expect(await rows()).toBe(41);
+  });
+
   describe("both the turn and the stored event carry a turn id", () => {
     it("stores a turn with its own id that repeats another turn's words within a second", async () => {
       const previous = await firstRead();

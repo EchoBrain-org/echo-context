@@ -96,6 +96,30 @@ describe('SqliteStorage hard read budgets', () => {
     storage.close();
   });
 
+  it('sizes no more rows than a small page asks for when nothing filters them afterwards', async () => {
+    const observations: StorageSelectPageObservation[] = [];
+    const storage = new SqliteStorage(dbPath, {
+      onSelectPage: (observation) => observations.push(observation),
+    });
+    const first = await storage.query({ order: 'asc', limit: 8 });
+    const last = first.at(-1)!;
+    const second = await storage.query({
+      order: 'asc',
+      limit: 8,
+      after: { timestamp: last.timestamp, id: last.id },
+    });
+    expect([...first, ...second].map((event) => event.id)).toEqual(
+      (await storage.query({ order: 'asc', limit: 16 })).map((event) => event.id),
+    );
+    expect(
+      observations
+        .slice(0, 4)
+        .filter((item) => item.phase === 'descriptor')
+        .map((item) => item.rows),
+    ).toEqual([8, 8]);
+    storage.close();
+  });
+
   it('uses the normalized exact-source index to reach a sparse old path directly', async () => {
     const observations: StorageSelectPageObservation[] = [];
     const storage = new SqliteStorage(dbPath, {
