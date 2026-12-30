@@ -1,3 +1,4 @@
+import { threadOwner } from '../normalize/identity.js';
 import type { ArtifactRef, NormalizedContextEvent } from '../normalize/types.js';
 import { compareTimestampInstants } from '../util/timestamp.js';
 import { membershipOf, roleOf, type ArtifactMembership } from './role.js';
@@ -24,13 +25,8 @@ function projectKey(atom: NormalizedContextEvent): string {
 function lineageOwner(atom: NormalizedContextEvent): string | undefined {
   const conversation = atom.conversation;
   if (conversation === undefined) return undefined;
-  const owner = [
-    conversation.root_thread_id,
-    conversation.thread_id,
-    conversation.session_id,
-  ].find((candidate): candidate is string => candidate !== undefined && candidate.length > 0);
-  if (owner === undefined) return undefined;
-  return `${conversation.provider}\u0000${owner}`;
+  const owner = threadOwner(conversation);
+  return owner === undefined ? undefined : `${conversation.provider}\u0000${owner}`;
 }
 
 function compareAtoms(

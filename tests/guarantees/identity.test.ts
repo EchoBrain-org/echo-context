@@ -175,3 +175,82 @@ describe('which project a row is in', () => {
     expect(unscoped['repo_root_only_subdirectory']).not.toMatch(/^local:workspace:/);
   });
 });
+
+// Rows stored by 0.1.0-beta.10 and earlier sit beside stamped rows of the
+// same session with no thread ids, and some with no project either.
+describe('rows of one session', () => {
+  const stores: SqliteStorage[] = [];
+  afterEach(() => {
+    for (const store of stores.splice(0)) store.close();
+  });
+
+  it('group together whether or not each one is stamped', async () => {
+    const store = new SqliteStorage(':memory:');
+    stores.push(store);
+    const unstamped = { session_id: SESSION, thread_kind: 'unknown', observation_kind: 'unknown' };
+    const agentSource = SOURCE.replace('.jsonl', '/subagents/agent-a1.jsonl');
+    const agent = {
+      ...THREAD,
+      session_id: 'agent-a1',
+      thread_kind: 'subagent',
+      thread_id: 'a1',
+      initiator: 'agent',
+    };
+    const rows: Omit<CaptureEvent, 'id'>[] = [
+      row(1, { logical_turn_id: 'turn-1' }),
+      { ...row(2, {}), metadata: { ...PROJECT, ...unstamped } },
+      { ...row(3, {}), metadata: unstamped },
+      row(4, { logical_turn_id: 'turn-4' }),
+      { ...row(5, { ...agent, logical_turn_id: 'turn-5' }), source: agentSource },
+      { ...row(6, {}), source: agentSource, metadata: { ...unstamped, session_id: 'agent-a1' } },
+    ];
+    for (const event of rows) await store.append(event);
+
+    const threads = await findClusters(store, { since: SINCE, until: UNTIL, group_by: 'thread' });
+    expect(threads.groups).toHaveLength(1);
+    expect(threads.groups![0]).toMatchObject({
+      root_thread_id: SESSION,
+      project_key: PROJECT.project_key,
+      segment_count: 6,
+      identity_quality: 'canonical',
+    });
+
+    const projects = await findClusters(store, { since: SINCE, until: UNTIL, group_by: 'project' });
+    expect(projects.groups).toHaveLength(1);
+    expect(projects.groups![0]).toMatchObject({
+      project_key: PROJECT.project_key,
+      segment_count: 6,
+      thread_count: 1,
+    });
+  });
+
+  it('are one thread when only the session id is known, and when nothing in view is stamped', async () => {
+    const store = new SqliteStorage(':memory:');
+    stores.push(store);
+    const sessionOnly = { session_id: SESSION, thread_kind: 'unknown', observation_kind: 'unknown' };
+    await store.append(row(1, { logical_turn_id: 'turn-1' }));
+    await store.append({ ...row(2, {}), metadata: { ...PROJECT, ...sessionOnly } });
+
+    const threads = await findClusters(store, { since: SINCE, until: UNTIL, group_by: 'thread' });
+    expect(threads.groups).toHaveLength(1);
+
+    const later = await findClusters(store, {
+      since: '2026-12-01T10:01:30.000Z',
+      until: UNTIL,
+      group_by: 'thread',
+    });
+    expect(later.groups).toHaveLength(1);
+    expect(later.groups![0]!.group_id).toBe(threads.groups![0]!.group_id);
+  });
+
+  it('do not take a project from their session when they carry a broken one of their own', async () => {
+    const store = new SqliteStorage(':memory:');
+    stores.push(store);
+    await store.append(row(1, { logical_turn_id: 'turn-1' }));
+    const broken = await store.append(row(2, { logical_turn_id: 'turn-2', project_key: null }));
+
+    const projects = await findClusters(store, { since: SINCE, until: UNTIL, group_by: 'project' });
+    const group = projects.groups!.find((candidate) => candidate.representative_atom_ids.includes(broken));
+    expect(group!.project_key).toBeNull();
+  });
+});

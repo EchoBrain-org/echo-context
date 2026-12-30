@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
-import { turnKey } from '../../normalize/turn-identity.js';
+import { threadOwner, turnKey } from '../../normalize/identity.js';
 import type { NormalizedContextEvent } from '../../normalize/types.js';
 import { isObservedProjectKey, projectKeyForCanonicalRoot } from '../../project-identity.js';
 import type { RecentWorkContextResponse } from '../../trace/types.js';
@@ -203,25 +203,18 @@ function explicitThreadIdentity(
   const provider = nonEmpty(conversation.provider);
   if (provider === undefined) return undefined;
 
+  const owner = threadOwner(conversation);
+  if (owner === undefined) return undefined;
   const rootThreadId = nonEmpty(conversation.root_thread_id);
-  if (rootThreadId !== undefined) {
-    return {
-      key: `thread\u0000${projectPart}\u0000${provider}\u0000root\u0000${rootThreadId}`,
-      quality:
-        projectKey === undefined || isObservedProjectKey(projectKey) ? 'fallback' : 'canonical',
-      projectKey: projectKey ?? null,
-      provider,
-      rootThreadId,
-    };
-  }
-
-  const sessionId = nonEmpty(conversation.session_id);
-  if (sessionId === undefined) return undefined;
   return {
-    key: `thread\u0000${projectPart}\u0000${provider}\u0000session\u0000${sessionId}`,
-    quality: 'fallback',
+    key: `thread\u0000${projectPart}\u0000${provider}\u0000root\u0000${owner}`,
+    quality:
+      rootThreadId === undefined || projectKey === undefined || isObservedProjectKey(projectKey)
+        ? 'fallback'
+        : 'canonical',
     projectKey: projectKey ?? null,
     provider,
+    ...(rootThreadId !== undefined ? { rootThreadId } : {}),
   };
 }
 

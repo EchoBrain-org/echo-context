@@ -4,7 +4,7 @@
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { isInheritedCopy } from '../../normalize/turn-identity.js';
+import { isInheritedCopy } from '../../normalize/identity.js';
 import {
   StorageBudgetExceededError,
   StorageScanBudgetExceededError,

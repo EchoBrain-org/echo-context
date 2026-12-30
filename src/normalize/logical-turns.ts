@@ -1,6 +1,6 @@
 import type { NormalizedContextEvent } from './types.js';
 import { compareTimestampInstants } from '../util/timestamp.js';
-import { segmentKey, turnKey } from './turn-identity.js';
+import { segmentKey, turnKey } from './identity.js';
 
 export interface LogicalTurnProjection {
   atoms: NormalizedContextEvent[];

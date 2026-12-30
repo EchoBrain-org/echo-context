@@ -1,7 +1,7 @@
 // Cluster-discovery engine behind `find_clusters` and the service API's `/v1/clusters`.
 
 import { normalizeEvent } from '../../context-adapters/normalization.js';
-import { isInheritedCopy, segmentKey } from '../../normalize/turn-identity.js';
+import { isInheritedCopy, segmentKey, withSessionStamps } from '../../normalize/identity.js';
 import type { NormalizedContextEvent } from '../../normalize/types.js';
 import {
   eventStoredBytes,
@@ -428,7 +428,7 @@ async function runRecentWorkContextPass(
     query.repo_path = repoPath.normalized_path;
   }
 
-  const response = buildRecentWorkContext(events, query, normalizeEvent, mode);
+  const response = buildRecentWorkContext(withSessionStamps(events), query, normalizeEvent, mode);
 
   if (storagePage.logicalCandidateCount >= storageCap) {
     response.truncation.truncated = true;
