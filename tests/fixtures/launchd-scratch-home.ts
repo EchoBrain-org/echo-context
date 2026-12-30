@@ -151,6 +151,8 @@ export interface ScratchHome {
     backupDir?: string;
     sameArtifact?: boolean;
     deadlineMs?: number;
+    /** Name no label to adopt, whatever `label` is. */
+    plain?: boolean;
   }) => ReturnType<typeof upgradeLaunchdAgent>;
   /** Go back from the upgrade of `label`. */
   restore: (label?: string) => ReturnType<typeof restoreLaunchdAgent>;
@@ -232,7 +234,9 @@ export function useScratchHome(deadlineMs: number): ScratchHome {
         ...(options.sameArtifact === true ? ARTIFACT : NEXT_ARTIFACT),
         cliPath,
         label: options.label ?? OLD,
-        ...(options.label !== undefined && options.label !== OLD ? { fromLabel: OLD } : {}),
+        ...(options.label !== undefined && options.label !== OLD && options.plain !== true
+          ? { fromLabel: OLD }
+          : {}),
         ...(options.backupDir !== undefined ? { backupDir: options.backupDir } : {}),
         healthTimeoutMs: options.deadlineMs ?? deadlineMs,
       }),

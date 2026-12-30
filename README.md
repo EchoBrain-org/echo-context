@@ -632,7 +632,8 @@ exits 1. It exits 0 only when the new version has started.
 
 If the command is killed, run it again. It reads the record and continues from
 the last finished step; the backup is never retaken once the database may have
-been written. A second run after success changes nothing. While an upgrade is
+been written. A second run after success changes nothing, unless another
+release has been installed over it since. While an upgrade is
 part-way, `upgrade` with another artifact and `install` are refused, and
 `restore` returns to the previous version instead.
 
@@ -759,6 +760,18 @@ everything above; the old label is stopped and disabled at step 3 and its
 plist removed when the new one is written, and `restore` puts it back. The
 database stays where it is. Any other old agent on the same port must be
 booted out and disabled first, as `install` requires; the command names it.
+
+Without `--from-label` on such a machine, `upgrade` finds no agent under the
+one label, changes nothing, and names the agents it does find and the option.
+Do not run `install` there: it would make a second, empty installation beside
+the one that holds the history.
+
+The adopted agent keeps its port, and `status` asks the default port, 38478,
+unless told otherwise. For an agent adopted on 39478:
+
+```sh
+"$EXACT_CLI" status --port 39478
+```
 
 ### Uninstall
 

@@ -261,8 +261,38 @@ export function replacementEnvironment(
   return env;
 }
 
+/** The receipt digest the installed plist of `label` starts its daemon
+ * with: which release is installed now, whatever a record says. */
+function installedReceipt(label: string): string | undefined {
+  const path = plistPathForLabel(label);
+  if (!existsSync(path)) return undefined;
+  return /<key>ECHO_CONTEXT_PROMOTION_RECEIPT_DIGEST<\/key>\s*<string>([^<]+)<\/string>/.exec(
+    readFileSync(path, 'utf8'),
+  )?.[1];
+}
+
 function previousNonce(plist: string): string | undefined {
   return /<key>ECHO_CONTEXT_INSTANCE_NONCE<\/key>\s*<string>([^<]+)<\/string>/.exec(plist)?.[1];
+}
+
+/** The labels of this package's agents in the LaunchAgents folder. */
+function installedAgents(): string[] {
+  const folder = dirname(plistPathForLabel(DEFAULT_LAUNCHD_LABEL));
+  if (!existsSync(folder)) return [];
+  return readdirSync(folder)
+    .filter((name) => name.endsWith('.plist'))
+    .flatMap((name) => {
+      try {
+        const plist = readFileSync(join(folder, name), 'utf8');
+        const label = /<key>Label<\/key>\s*<string>([^<]+)<\/string>/.exec(plist)?.[1];
+        return label !== undefined && plist.includes('<key>ECHO_CONTEXT_DB_PATH</key>')
+          ? [unxml(label)]
+          : [];
+      } catch {
+        return [];
+      }
+    })
+    .sort();
 }
 
 /** Why the version a plist runs could not be started again, or null: its
@@ -393,9 +423,13 @@ async function recordUpgrade(
   const previousLabel = options.fromLabel ?? label;
   const previousPlistPath = plistPathForLabel(previousLabel);
   if (!existsSync(previousPlistPath)) {
+    const found = installedAgents();
     throw new Error(
       `no launch agent ${previousLabel} is installed (${previousPlistPath}); ` +
-        `a first installation is made with install`,
+        (found.length === 0
+          ? `a first installation is made with install`
+          : `found ${found.join(', ')}: adopt one into ${label}, on its own database and ` +
+            `port, with upgrade --from-label ${found.length === 1 ? found[0] : 'ITS_LABEL'}`),
     );
   }
   if (previousLabel !== label && existsSync(plistPathForLabel(label))) {
@@ -768,7 +802,7 @@ export async function upgradeLaunchdAgent(options: UpgradeOptions): Promise<Upgr
       }
       did.push(`found the upgrade interrupted after "${record.step}" and went on from there`);
     } else {
-      if (record?.step === 'done' && sameArtifact && existsSync(plistPathForLabel(label))) {
+      if (record?.step === 'done' && sameArtifact && installedReceipt(label) === artifact.verifiedPromotionReceiptDigest) {
         return result(record, 'unchanged', [
           `nothing: ${label} was upgraded to this artifact at ${record.updatedAt}`,
         ]);

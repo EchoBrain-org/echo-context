@@ -83,25 +83,30 @@ function sync(path: string): void {
 export async function backupDatabase(dbPath: string, backupPath: string): Promise<DatabaseState> {
   const partial = `${backupPath}.partial`;
   rmSync(partial, { force: true });
-  // Opened for writing so that SQLite merges a log a killed daemon left.
-  const source = new Database(dbPath, { fileMustExist: true });
   try {
-    await source.backup(partial);
-  } finally {
-    source.close();
+    // Opened for writing so that SQLite merges a log a killed daemon left.
+    const source = new Database(dbPath, { fileMustExist: true });
+    try {
+      await source.backup(partial);
+    } finally {
+      source.close();
+    }
+    chmodSync(partial, 0o600);
+    const copied = readDatabaseState(partial, { check: true });
+    if (!sameState(copied, readDatabaseState(dbPath, { check: false }))) {
+      throw new Error(`the backup of ${dbPath} does not hold what the database holds`);
+    }
+    // Reading the copy left an empty log beside it.
+    for (const suffix of ['-wal', '-shm']) rmSync(`${partial}${suffix}`, { force: true });
+    sync(partial);
+    renameSync(partial, backupPath);
+    sync(dirname(backupPath));
+    return copied;
+  } catch (err) {
+    // A refused copy is as large as the database; it is not left behind.
+    for (const suffix of ['', '-wal', '-shm']) rmSync(`${partial}${suffix}`, { force: true });
+    throw err;
   }
-  chmodSync(partial, 0o600);
-  const copied = readDatabaseState(partial, { check: true });
-  if (!sameState(copied, readDatabaseState(dbPath, { check: false }))) {
-    rmSync(partial, { force: true });
-    throw new Error(`the backup of ${dbPath} does not hold what the database holds`);
-  }
-  // Reading the copy left an empty log beside it.
-  for (const suffix of ['-wal', '-shm']) rmSync(`${partial}${suffix}`, { force: true });
-  sync(partial);
-  renameSync(partial, backupPath);
-  sync(dirname(backupPath));
-  return copied;
 }
 
 /** Put a backup's content into the database file that is there. The file

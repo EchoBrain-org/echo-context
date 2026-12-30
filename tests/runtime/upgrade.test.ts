@@ -503,6 +503,37 @@ describe('upgrade and restore against a scratch home', () => {
     });
   });
 
+  it('names the agents it finds and --from-label when the label has no agent, never install', async () => {
+    await oldVersionInstalled();
+
+    const refused = scratch.upgrade({ label: NEW, plain: true });
+
+    await expect(refused).rejects.toThrow(
+      new RegExp(`no launch agent ${NEW} is installed.*found ${OLD}.*upgrade --from-label ${OLD}`),
+    );
+    await expect(refused).rejects.not.toThrow(/\binstall\b/);
+    expect(fakeLaunchd.running()).toEqual([OLD]);
+  });
+
+  it('sends a machine with no agent of this package to install', async () => {
+    await expect(scratch.upgrade()).rejects.toThrow(
+      /no launch agent .* is installed.*a first installation is made with install/,
+    );
+  });
+
+  it('upgrades again when another release was installed over the one it recorded', async () => {
+    await oldVersionInstalled();
+    await scratch.upgrade();
+    // install --replace with the old release, over the upgraded agent.
+    await scratch.reinstallOld();
+    expect(scratch.plistOf(OLD)).not.toContain('f'.repeat(64));
+
+    expect(await scratch.upgrade()).toMatchObject({ outcome: 'upgraded' });
+
+    expect(scratch.plistOf(OLD)).toContain('f'.repeat(64));
+    await expectOneHealthyAgent(OLD);
+  });
+
   it('adopts an agent under a versioned label into the one label, and goes back to it', async () => {
     const before = await oldVersionInstalled();
 

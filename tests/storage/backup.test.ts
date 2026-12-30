@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -100,6 +101,20 @@ describe('backing a database up and restoring it', () => {
       after.prepare("SELECT count(*) AS n FROM events WHERE id = 'written-after-the-backup'").get(),
     ).toEqual({ n: 0 });
     after.close();
+  });
+
+  it('refuses a damaged database, keeps the earlier backup and leaves no partial copy', async () => {
+    const { db, backup } = await database(40);
+    await backupDatabase(db, backup);
+    const earlier = sha(backup);
+    const fd = openSync(db, 'r+');
+    writeSync(fd, Buffer.alloc(8_192, 7), 0, 8_192, Math.floor(statSync(db).size / 2 / 4_096) * 4_096);
+    closeSync(fd);
+
+    await expect(backupDatabase(db, backup)).rejects.toThrow(/quick_check|malformed/);
+
+    expect(sha(backup)).toBe(earlier);
+    expect(readdirSync(join(backup, '..')).filter((name) => name.includes('.partial'))).toEqual([]);
   });
 
   it('will not restore a backup that fails SQLite\'s check, and leaves the database as it was', async () => {
