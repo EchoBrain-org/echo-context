@@ -1,0 +1,125 @@
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { acquirePidLock } from '../../src/runtime/pid-lock.js';
+
+const MODULE = fileURLToPath(new URL('../../src/runtime/pid-lock.ts', import.meta.url));
+// No process has this pid: it is above the largest macOS and Linux allow.
+const DEAD_PID = 4_999_999;
+
+/** A process that takes the lock when told to, holds it for a moment and
+ * reports when it had it. */
+const CONTENDER = `
+const { acquirePidLock } = await import(${JSON.stringify(MODULE)});
+process.stdin.once('data', async () => {
+  try {
+    const lock = acquirePidLock(process.argv[1]);
+    const from = Date.now();
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    process.stdout.write('HELD ' + from + ' ' + Date.now() + '\\n');
+    lock.release();
+  } catch (err) {
+    process.stdout.write('REFUSED ' + err.message + '\\n');
+  }
+  process.exit(0);
+});
+process.stdout.write('READY\\n');
+`;
+
+async function contend(path: string, processes: number): Promise<Array<[number, number]>> {
+  const children = Array.from({ length: processes }, () => {
+    const child = spawn(
+      process.execPath,
+      ['--import', 'tsx', '--input-type=module', '-e', CONTENDER, path],
+      { stdio: ['pipe', 'pipe', 'inherit'] },
+    );
+    let output = '';
+    const ready = new Promise<void>((resolve) => {
+      child.stdout.on('data', (chunk: Buffer) => {
+        output += chunk.toString();
+        if (output.includes('READY')) resolve();
+      });
+    });
+    const done = new Promise<string>((resolve) => child.on('exit', () => resolve(output)));
+    return { child, ready, done };
+  });
+  await Promise.all(children.map(({ ready }) => ready));
+  for (const { child } of children) child.stdin.write('go\n');
+  const outputs = await Promise.all(children.map(({ done }) => done));
+  return outputs.flatMap((output) => {
+    const held = /HELD (\d+) (\d+)/.exec(output);
+    return held === null ? [] : [[Number(held[1]), Number(held[2])] as [number, number]];
+  });
+}
+
+describe('the pid lock', () => {
+  let dir: string;
+  let path: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'echo-pid-lock-'));
+    path = join(dir, 'daemon.pid');
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('holds this process id until it is released, and leaves nothing behind', () => {
+    const lock = acquirePidLock(path);
+    expect(readFileSync(path, 'utf8')).toBe(`${process.pid}\n`);
+    expect(() => acquirePidLock(path)).toThrow(`already running (pid ${process.pid})`);
+    lock.release();
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it('takes over a lock left by a process that has died', () => {
+    writeFileSync(path, `${DEAD_PID}\n`);
+    const lock = acquirePidLock(path);
+    expect(readFileSync(path, 'utf8')).toBe(`${process.pid}\n`);
+    lock.release();
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it('takes over a lock file that holds no process id', () => {
+    writeFileSync(path, '');
+    const lock = acquirePidLock(path);
+    expect(readFileSync(path, 'utf8')).toBe(`${process.pid}\n`);
+    lock.release();
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('takes over a dead lock even when the process that was replacing it died too', () => {
+    writeFileSync(path, `${DEAD_PID}\n`);
+    writeFileSync(`${path}.${DEAD_PID}`, `${DEAD_PID - 1}\n`);
+    const lock = acquirePidLock(path);
+    expect(readFileSync(path, 'utf8')).toBe(`${process.pid}\n`);
+    lock.release();
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it.each([
+    ['no lock file', false],
+    ['a lock file left by a dead process', true],
+  ])(
+    'is held by one process at a time when six take it at once with %s',
+    async (_, stale) => {
+      for (let round = 0; round < 10; round += 1) {
+        rmSync(path, { force: true });
+        if (stale) writeFileSync(path, `${DEAD_PID}\n`);
+        const held = await contend(path, 6);
+        expect(held.length).toBeGreaterThanOrEqual(1);
+        const together = held.some(([from, to], index) =>
+          held.some(
+            ([otherFrom, otherTo], other) => index < other && from < otherTo && otherFrom < to,
+          ),
+        );
+        expect(together).toBe(false);
+      }
+    },
+    120_000,
+  );
+});
