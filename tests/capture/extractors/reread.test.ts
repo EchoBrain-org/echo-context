@@ -591,6 +591,107 @@ describe.each([claudeCode, codex])(
       ).toEqual(before.map((event) => event.id));
     }, 20_000);
 
+    // Builds before this one stored a tool output as its first 4,000
+    // characters. The whole output is more complete evidence of the turn.
+    it("stores a turn once more, whole, when an older build stored its tool output cut short", async () => {
+      const output = "o".repeat(6_000);
+      const withTool = THREE.map((exchange, index) =>
+        index === 1 ? { ...exchange, tool: { command: "ls", output } } : exchange,
+      );
+      writeJsonl(path, records(withTool));
+      await pass();
+      const first = await storage.query({ order: "asc" });
+      expect(first.map((event) => event.content)).toEqual(THREE.map(text));
+      const metadata = first[1]!.metadata!;
+      const [call] = metadata["tool_calls"] as Array<Record<string, unknown>>;
+      expect(call!["output"]).toBe(output);
+      const raw = new Database(join(dir, "context.db"));
+      raw.prepare("UPDATE events SET metadata = ? WHERE id = ?").run(
+        JSON.stringify({
+          ...metadata,
+          tool_calls: [
+            {
+              ...call,
+              output: `${output.slice(0, 4_000)}\n[…truncated; 2000 chars dropped]`,
+              output_truncated: true,
+            },
+          ],
+        }),
+        first[1]!.id,
+      );
+      raw.close();
+      const since = first.at(-1)!.timestamp;
+
+      const later = new Date(Date.now() + 60_000);
+      utimesSync(path, later, later);
+      await pass();
+      expect(await stored()).toHaveLength(3);
+
+      for (let copies = 0; copies < 2; copies += 1) {
+        const copy = `${path}.copy`;
+        copyFileSync(path, copy);
+        renameSync(copy, path);
+        await pass();
+        const events = await storage.query({ order: "asc" });
+        expect(events.map((event) => event.content).sort()).toEqual(
+          [...THREE, THREE[1]!].map(text).sort(),
+        );
+        expect(
+          events
+            .filter((event) => event.content === text(THREE[1]!))
+            .map(
+              (event) =>
+                (event.metadata!["tool_calls"] as Array<{ output: string }>)[0]!
+                  .output.length,
+            )
+            .sort(),
+        ).toEqual([4_000 + "\n[…truncated; 2000 chars dropped]".length, 6_000].sort());
+      }
+      expect(await handedToWaiter(since)).toEqual([]);
+    });
+
+    // A quote takes two bytes in the session file and four in a stored
+    // event, so these records fit the read window and their event does not
+    // fit storage. How much is cut depends on the event's other metadata,
+    // which differs between the first read and a re-read. Codex stores tool
+    // arguments as its file holds them, so only Claude Code's grow.
+    it.runIf(provider === claudeCode)("stores a turn shortened to fit storage once, however often the file is read again", async () => {
+      const heavy = {
+        ...THREE[1]!,
+        tool: { command: '"'.repeat(1_500_000), output: "o".repeat(700_000) },
+      };
+      writeJsonl(path, records([THREE[0]!, heavy, THREE[2]!]));
+      await pass();
+      const before = await storage.query({ order: "asc" });
+      expect(before.map((event) => event.content)).toEqual(THREE.map(text));
+      const shortened = before[1]!.metadata!;
+      const [call] = shortened["tool_calls"] as Array<{
+        args: string;
+        output: string;
+      }>;
+      expect(call!.args).toMatch(/\n\[…truncated; \d+ chars dropped\]$/);
+      expect(call!.output).toBe(heavy.tool.output);
+      expect(shortened["unshortened_digest"]).toEqual(expect.any(String));
+      expect(before[0]!.metadata).not.toHaveProperty("unshortened_digest");
+      const since = before.at(-1)!.timestamp;
+
+      const later = new Date(Date.now() + 60_000);
+      utimesSync(path, later, later);
+      await pass();
+      for (let copies = 0; copies < 2; copies += 1) {
+        const copy = `${path}.copy`;
+        copyFileSync(path, copy);
+        renameSync(copy, path);
+        await pass();
+      }
+
+      expect(captured.writes.join("")).toContain("jsonl_source_reset");
+      expect(
+        (await storage.query({ order: "asc" })).map((event) => event.id),
+      ).toEqual(before.map((event) => event.id));
+      expect(await handedToWaiter(since)).toEqual([]);
+    }, 30_000);
+
     it("stores every turn of an equal-size replacement with different content, and wakes no waiter", async () => {
       const since = await firstRead();
       const others: Exchange[] = [
