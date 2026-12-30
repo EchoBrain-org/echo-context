@@ -1754,7 +1754,14 @@ export interface LaunchdRecoverResult {
   legacyLabel: string;
   nextLabel: string;
   authorityReceiptPath: string;
+  /** Why an interrupted rollback could not be finished, when recover went
+   * back to the next service the operator was leaving. */
+  rollbackNotFinished?: string;
 }
+
+/** recover exits with this when it settled on the service an interrupted
+ * rollback was leaving, so a script does not go on as if it had rolled back. */
+export const RECOVER_RETURNED_TO_NEXT_EXIT_CODE = 2;
 
 async function recoverLaunchdAuthorityUnlocked(
   options: LaunchdRecoverOptions,
@@ -1820,6 +1827,7 @@ async function recoverLaunchdAuthorityUnlocked(
   }
 
   if (receipt.status === 'rollback_ambiguous') {
+    let rollbackNotFinished: string | undefined;
     try {
       await rollbackLaunchdCutoverUnlocked({
         legacyLabel: receipt.legacyLabel,
@@ -1837,6 +1845,7 @@ async function recoverLaunchdAuthorityUnlocked(
         err.acceptedAuthority === 'next' &&
         err.failedPhase !== 'persist_failure_state';
       if (!settledOnNext) throw err;
+      rollbackNotFinished = errorMessage(err);
     }
     const settled = readAuthorityReceipt(options.config.home);
     return {
@@ -1845,6 +1854,7 @@ async function recoverLaunchdAuthorityUnlocked(
       legacyLabel: receipt.legacyLabel,
       nextLabel: receipt.nextLabel,
       authorityReceiptPath: receiptPath,
+      ...(rollbackNotFinished !== undefined ? { rollbackNotFinished } : {}),
     };
   }
 
