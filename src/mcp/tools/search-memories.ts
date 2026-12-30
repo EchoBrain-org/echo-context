@@ -190,10 +190,13 @@ async function loadBoundedManifestWindow(
     { source: GRANOLA_SIGNAL_INDEX_SOURCE, limit: SEARCH_MANIFEST_PAGE_ROWS },
     signal,
   );
+  // Bounded in pages, not rows: a page is bounded in bytes, a row count is not.
+  let pagesRead = 0;
   for await (const page of pages) {
     events.push(...page.events);
-    if (events.length >= SEARCH_MANIFEST_PAGE_ROWS * SEARCH_MANIFEST_MAX_PAGES) {
-      return { events, truncated: true };
+    pagesRead += 1;
+    if (pagesRead === SEARCH_MANIFEST_MAX_PAGES) {
+      return { events, truncated: page.next !== null };
     }
   }
   return { events, truncated: false };

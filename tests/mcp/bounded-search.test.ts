@@ -3,9 +3,14 @@ import { homedir, tmpdir } from 'node:os';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import {
+  SEARCH_MANIFEST_MAX_PAGES,
   SEARCH_SCAN_PAGE_ROWS,
   searchMemories,
 } from '../../src/mcp/tools/search-memories.js';
+import {
+  GRANOLA_SIGNAL_INDEX_SOURCE,
+  GRANOLA_SIGNAL_SOURCE,
+} from '../../src/mcp/util/granola-signal-runs.js';
 import { TestStorage } from '../fixtures/storage.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 import {
@@ -178,6 +183,27 @@ describe('search_memories bounded storage scan', () => {
     expect(result.warnings).toEqual([]);
     expect(query).toHaveBeenCalledTimes(2);
     expect(query.mock.calls[1]![0]?.cursor).toEqual(resume);
+  });
+
+  it('reads a bounded number of manifest pages, however many manifests are stored', async () => {
+    const storage = new TestStorage();
+    const queryImpl = storage.query.bind(storage);
+    let manifestReads = 0;
+    // Every manifest page is cut short by its bytes and has more behind it.
+    vi.spyOn(storage, 'query').mockImplementation(async (filter) => {
+      if (filter?.source !== GRANOLA_SIGNAL_INDEX_SOURCE) return queryImpl(filter);
+      manifestReads += 1;
+      const timestamp = timestampForRank(manifestReads);
+      return {
+        events: [{ id: `manifest-${manifestReads}`, source: GRANOLA_SIGNAL_INDEX_SOURCE, timestamp, content: '{}' }],
+        next: { timestamp, id: `manifest-${manifestReads}` },
+      };
+    });
+
+    const result = await searchMemories(storage, { source: GRANOLA_SIGNAL_SOURCE });
+
+    expect(manifestReads).toBe(SEARCH_MANIFEST_MAX_PAGES);
+    expect(result.warnings.join('\n')).toMatch(/SEARCH_MANIFEST_CAP/);
   });
 
   it('stops between pages when the request is cancelled', async () => {

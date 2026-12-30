@@ -615,6 +615,16 @@ export const GUARANTEES = [
     proof: 'keeps one result of matches, however large the limit',
   },
   {
+    id: 'scan-search-manifest-pages',
+    rule: 'A search of Granola signals reads a bounded number of manifest pages, however many manifests are stored.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text(SEARCH, 'if (pagesRead === SEARCH_MANIFEST_MAX_PAGES) {', 'if (pagesRead === Number.MAX_SAFE_INTEGER) {'),
+    ],
+    tests: [SEARCH_SCAN],
+    proof: 'reads a bounded number of manifest pages',
+  },
+  {
     id: 'scan-clusters-rows',
     rule: 'Cluster discovery keeps a bounded number of rows, however long its range.',
     where: AGENTS_MEMORY,
