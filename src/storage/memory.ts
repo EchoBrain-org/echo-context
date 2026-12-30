@@ -2,14 +2,12 @@ import { randomUUID } from 'node:crypto';
 import {
   METADATA_MATCH_KEY_WHITELIST,
   type AppendOptions,
-  type AtomIterationRecord,
   type CaptureCheckpoint,
   type CaptureCheckpointInput,
   type CaptureCheckpointKey,
   type CaptureCheckpointListOptions,
   type CaptureCheckpointPage,
   type CaptureEvent,
-  type CoordAtomIterationRecord,
   type EventId,
   type QueryFilter,
   type Storage,
@@ -45,12 +43,7 @@ import {
   preserveUndefinedProjectIdentityForJson,
 } from './project-filter.js';
 
-// Insertion counter, the counterpart of SQLite's rowid.
-interface InternalEvent extends CaptureEvent {
-  _seq: number;
-}
-
-function stripSeq(e: InternalEvent): CaptureEvent {
+function copyEvent(e: CaptureEvent): CaptureEvent {
   const out: CaptureEvent = {
     id: e.id,
     source: e.source,
@@ -63,9 +56,8 @@ function stripSeq(e: InternalEvent): CaptureEvent {
 }
 
 export class MemoryStorage implements Storage {
-  private readonly events: InternalEvent[] = [];
+  private readonly events: CaptureEvent[] = [];
   private readonly captureCheckpoints = new Map<string, CaptureCheckpoint>();
-  private seqCounter = 0;
 
   async append(event: Omit<CaptureEvent, 'id'>, options?: AppendOptions): Promise<EventId> {
     const dedupe = options?.dedupeKey !== undefined;
@@ -100,13 +92,11 @@ export class MemoryStorage implements Storage {
         budget_bytes: STORAGE_PAYLOAD_PAGE_BYTES,
       });
     }
-    this.seqCounter += 1;
     this.events.push({
       ...event,
       metadata: durableMetadata,
       timestamp,
       id,
-      _seq: this.seqCounter,
     });
     return id;
   }
@@ -196,7 +186,7 @@ export class MemoryStorage implements Storage {
 
     // Sort before truncating so a limit keeps the newest N. Ties break on `id`,
     // matching the SQLite adapter's ordering.
-    const filtered: InternalEvent[] = [];
+    const filtered: CaptureEvent[] = [];
     for (const event of this.events) {
       if (source !== undefined && !sourceEquals(event.source, source)) continue;
       if (sourceFamily !== undefined && !sourceBelongsToFamily(event.source, sourceFamily))
@@ -258,7 +248,7 @@ export class MemoryStorage implements Storage {
       return 0;
     });
     const truncated = filtered.length > limit ? filtered.slice(0, limit) : filtered;
-    return truncated.map(stripSeq);
+    return truncated.map(copyEvent);
   }
 
   async count(): Promise<number> {
@@ -272,14 +262,14 @@ export class MemoryStorage implements Storage {
     }
     for (const id of ids) assertStorageDescriptorField('getByIds', 'id', id);
     const wanted = new Set(ids);
-    const byId = new Map<EventId, InternalEvent>();
+    const byId = new Map<EventId, CaptureEvent>();
     for (const e of this.events) {
       if (wanted.has(e.id)) byId.set(e.id, e);
     }
     const out: CaptureEvent[] = [];
     for (const id of ids) {
       const ev = byId.get(id);
-      if (ev !== undefined) out.push(stripSeq(ev));
+      if (ev !== undefined) out.push(copyEvent(ev));
     }
     return out;
   }
@@ -330,59 +320,5 @@ export class MemoryStorage implements Storage {
       next_cursor:
         hasMore && kept.length > 0 ? captureCheckpointCursor(kept[kept.length - 1]!) : null,
     };
-  }
-
-  // Undefined or empty `prefixes` matches all sources.
-  private matchesPrefixes(source: string, prefixes: readonly string[] | undefined): boolean {
-    if (prefixes === undefined || prefixes.length === 0) return true;
-    return prefixes.some((prefix) => source.startsWith(prefix));
-  }
-
-  async iterateAtomsByAppendOrder(opts?: {
-    sinceSeq?: number;
-    sourcePrefixes?: readonly string[];
-    limit?: number;
-  }): Promise<AtomIterationRecord[]> {
-    const sinceSeq = opts?.sinceSeq ?? 1;
-    const limit = cappedStorageRowLimit(opts?.limit);
-    if (limit === 0) return [];
-    const prefixes = opts?.sourcePrefixes;
-    for (const prefix of prefixes ?? []) {
-      assertStorageDescriptorField('iterateAtomsByAppendOrder', 'source', prefix);
-    }
-    const out: AtomIterationRecord[] = [];
-    for (const e of this.events) {
-      if (!this.matchesPrefixes(e.source, prefixes)) continue;
-      if (e._seq < sinceSeq) continue;
-      const publicEvent = stripSeq(e);
-      out.push({ ...publicEvent, sequence_id: e._seq });
-      if (out.length >= limit) break;
-    }
-    return out;
-  }
-
-  async getCurrentSequence(opts?: { sourcePrefixes?: readonly string[] }): Promise<number> {
-    const prefixes = opts?.sourcePrefixes;
-    let max = 0;
-    for (const e of this.events) {
-      if (!this.matchesPrefixes(e.source, prefixes)) continue;
-      if (e._seq > max) max = e._seq;
-    }
-    return max;
-  }
-
-  async iterateCoordAtomsByAppendOrder(opts?: {
-    sinceSeq?: number;
-    limit?: number;
-  }): Promise<CoordAtomIterationRecord[]> {
-    return this.iterateAtomsByAppendOrder({
-      sinceSeq: opts?.sinceSeq,
-      sourcePrefixes: ['coord:'],
-      limit: opts?.limit,
-    });
-  }
-
-  async getCurrentCoordSequence(): Promise<number> {
-    return this.getCurrentSequence({ sourcePrefixes: ['coord:'] });
   }
 }

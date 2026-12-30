@@ -1,4 +1,4 @@
-/** Default and hard result-row ceilings for event queries and append-order scans. */
+/** Default and hard result-row ceilings for event queries. */
 export const STORAGE_DEFAULT_ROW_LIMIT = 1_000;
 export const STORAGE_MAX_ROW_LIMIT = 5_000;
 
@@ -24,8 +24,7 @@ export const STORAGE_GET_BY_IDS_MAX_IDS = 100;
 export type StoragePayloadOperation =
   | 'append'
   | 'query'
-  | 'getByIds'
-  | 'iterateAtomsByAppendOrder';
+  | 'getByIds';
 
 export interface StorageSelectPageObservation {
   operation: StoragePayloadOperation;
@@ -145,28 +144,6 @@ export class StorageScanBudgetExceededError extends Error {
     this.scanned_rows = args.scanned_rows;
     this.matched_ids = [...args.matched_ids];
     this.resume_cursor = args.resume_cursor;
-  }
-}
-
-export class StorageAppendScanBudgetExceededError extends Error {
-  readonly code = 'scan_budget_exceeded';
-  readonly operation = 'iterateAtomsByAppendOrder';
-  readonly scanned_rows: number;
-  readonly matched: readonly { id: string; sequence_id: number }[];
-  readonly resume_since_seq: number;
-
-  constructor(args: {
-    scanned_rows: number;
-    matched: readonly { id: string; sequence_id: number }[];
-    resume_since_seq: number;
-  }) {
-    super(
-      `iterateAtomsByAppendOrder: scan_budget_exceeded after ${args.scanned_rows} rows; resume with sinceSeq=${args.resume_since_seq}`,
-    );
-    this.name = 'StorageAppendScanBudgetExceededError';
-    this.scanned_rows = args.scanned_rows;
-    this.matched = [...args.matched];
-    this.resume_since_seq = args.resume_since_seq;
   }
 }
 

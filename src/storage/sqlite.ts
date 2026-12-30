@@ -6,14 +6,12 @@ import Database from "better-sqlite3";
 import {
   METADATA_MATCH_KEY_WHITELIST,
   type AppendOptions,
-  type AtomIterationRecord,
   type CaptureCheckpoint,
   type CaptureCheckpointInput,
   type CaptureCheckpointKey,
   type CaptureCheckpointListOptions,
   type CaptureCheckpointPage,
   type CaptureEvent,
-  type CoordAtomIterationRecord,
   type EventId,
   type QueryFilter,
   type Storage,
@@ -49,7 +47,6 @@ import {
   STORAGE_QUERY_STORED_BYTES,
   StorageBudgetExceededError,
   StorageDescriptorFieldExceededError,
-  StorageAppendScanBudgetExceededError,
   StorageScanBudgetExceededError,
   type SqliteStorageOptions,
   type StoragePayloadOperation,
@@ -109,14 +106,6 @@ interface EventDescriptor extends RawEventDescriptor {
   id: string;
   source: string;
   timestamp: string;
-}
-
-interface RawAppendOrderEventDescriptor extends RawEventDescriptor {
-  sequence_id: number;
-}
-
-interface AppendOrderEventDescriptor extends EventDescriptor {
-  sequence_id: number;
 }
 
 interface RawCaptureCheckpointRow {
@@ -1013,176 +1002,6 @@ export class SqliteStorage implements Storage {
           ? captureCheckpointCursor(checkpoints[checkpoints.length - 1]!)
           : null,
     };
-  }
-
-  private buildPrefixClause(
-    prefixes: readonly string[] | undefined,
-    params: Record<string, unknown>,
-  ): string | null {
-    if (prefixes === undefined || prefixes.length === 0) return null;
-    const ors: string[] = [];
-    prefixes.forEach((prefix, i) => {
-      const key = `__prefix_${i}`;
-      ors.push(`source LIKE @${key} ESCAPE '\\'`);
-      params[key] = `${prefix.replace(/[\\%_]/g, "\\$&")}%`;
-    });
-    return `(${ors.join(" OR ")})`;
-  }
-
-  async iterateAtomsByAppendOrder(opts?: {
-    sinceSeq?: number;
-    sourcePrefixes?: readonly string[];
-    limit?: number;
-  }): Promise<AtomIterationRecord[]> {
-    const sinceSeq = opts?.sinceSeq ?? 1;
-    if (!Number.isSafeInteger(sinceSeq) || sinceSeq < 1) {
-      throw new RangeError(
-        "iterateAtomsByAppendOrder sinceSeq must be a positive safe integer",
-      );
-    }
-    const rowLimit = cappedStorageRowLimit(opts?.limit);
-    if (rowLimit === 0) return [];
-
-    for (const prefix of opts?.sourcePrefixes ?? []) {
-      assertStorageDescriptorField(
-        "iterateAtomsByAppendOrder",
-        "source",
-        prefix,
-      );
-    }
-
-    const baseParams: Record<string, unknown> = { sinceSeq };
-    const clauses = ["rowid >= @sinceSeq"];
-    const prefixes = opts?.sourcePrefixes;
-    const hasPrefixFilter = prefixes !== undefined && prefixes.length > 0;
-    const descriptors: AppendOrderEventDescriptor[] = [];
-    let admittedBytes = 0;
-    let lastSequence: number | undefined;
-    let scannedRows = 0;
-
-    for (
-      let page = 1;
-      page <= STORAGE_MAX_DESCRIPTOR_PAGES && descriptors.length < rowLimit;
-      page += 1
-    ) {
-      const pageClauses = [...clauses];
-      const pageParams: Record<string, unknown> = {
-        ...baseParams,
-        __descriptor_limit: STORAGE_DESCRIPTOR_PAGE_ROWS,
-      };
-      if (lastSequence !== undefined) {
-        pageClauses.push("rowid > @__last_sequence");
-        pageParams["__last_sequence"] = lastSequence;
-      }
-      const sql = `SELECT rowid AS sequence_id, ${EVENT_DESCRIPTOR_COLUMNS_SQL},
-                          ${EVENT_STORED_BYTES_SQL} AS stored_bytes
-                   FROM events
-                   WHERE ${pageClauses.join(" AND ")}
-                   ORDER BY rowid ASC
-                   LIMIT @__descriptor_limit`;
-      const pageRows = this.cachedStatement(sql).all(
-        pageParams,
-      ) as RawAppendOrderEventDescriptor[];
-      scannedRows += pageRows.length;
-      this.observeSelectPage({
-        operation: "iterateAtomsByAppendOrder",
-        phase: "descriptor",
-        rows: pageRows.length,
-        stored_bytes: pageRows.reduce(
-          (total, row) => total + row.stored_bytes,
-          0,
-        ),
-        page,
-      });
-      if (pageRows.length === 0) break;
-
-      for (const descriptor of pageRows) {
-        assertDescriptorFieldsFit(descriptor, "iterateAtomsByAppendOrder");
-        if (
-          hasPrefixFilter &&
-          !prefixes!.some((prefix) => descriptor.source.startsWith(prefix))
-        ) {
-          continue;
-        }
-        this.assertPayloadRowFits(descriptor, "iterateAtomsByAppendOrder");
-        if (
-          admittedBytes + descriptor.stored_bytes >
-          STORAGE_QUERY_STORED_BYTES
-        ) {
-          throw new StorageBudgetExceededError({
-            code: "request_too_large",
-            operation: "iterateAtomsByAppendOrder",
-            stored_bytes: admittedBytes + descriptor.stored_bytes,
-            budget_bytes: STORAGE_QUERY_STORED_BYTES,
-          });
-        }
-        descriptors.push(descriptor);
-        admittedBytes += descriptor.stored_bytes;
-        if (descriptors.length >= rowLimit) break;
-      }
-      if (descriptors.length >= rowLimit) break;
-      if (pageRows.length < STORAGE_DESCRIPTOR_PAGE_ROWS) break;
-      lastSequence = pageRows[pageRows.length - 1]!.sequence_id;
-    }
-
-    if (
-      hasPrefixFilter &&
-      descriptors.length < rowLimit &&
-      scannedRows >=
-        STORAGE_DESCRIPTOR_PAGE_ROWS * STORAGE_MAX_DESCRIPTOR_PAGES &&
-      lastSequence !== undefined
-    ) {
-      throw new StorageAppendScanBudgetExceededError({
-        scanned_rows: scannedRows,
-        matched: descriptors.map((descriptor) => ({
-          id: descriptor.id,
-          sequence_id: descriptor.sequence_id,
-        })),
-        resume_since_seq: lastSequence + 1,
-      });
-    }
-
-    const payloadById = this.fetchPayloadRows(
-      descriptors,
-      "iterateAtomsByAppendOrder",
-    );
-    const records: AtomIterationRecord[] = [];
-    for (const descriptor of descriptors) {
-      const row = payloadById.get(descriptor.id);
-      if (row === undefined) continue;
-      records.push({ ...rowToEvent(row), sequence_id: descriptor.sequence_id });
-    }
-    return records;
-  }
-
-  async getCurrentSequence(opts?: {
-    sourcePrefixes?: readonly string[];
-  }): Promise<number> {
-    const params: Record<string, unknown> = {};
-    const prefixClause = this.buildPrefixClause(opts?.sourcePrefixes, params);
-    const where = prefixClause !== null ? `WHERE ${prefixClause}` : "";
-    const stmt = this.db.prepare(
-      `SELECT COALESCE(MAX(rowid), 0) AS seq FROM events ${where}`,
-    );
-    const row = (prefixClause !== null ? stmt.get(params) : stmt.get()) as {
-      seq: number;
-    };
-    return row.seq;
-  }
-
-  async iterateCoordAtomsByAppendOrder(opts?: {
-    sinceSeq?: number;
-    limit?: number;
-  }): Promise<CoordAtomIterationRecord[]> {
-    return this.iterateAtomsByAppendOrder({
-      sinceSeq: opts?.sinceSeq,
-      sourcePrefixes: ["coord:"],
-      limit: opts?.limit,
-    });
-  }
-
-  async getCurrentCoordSequence(): Promise<number> {
-    return this.getCurrentSequence({ sourcePrefixes: ["coord:"] });
   }
 
   close(): void {

@@ -89,10 +89,6 @@ describe('SqliteStorage hard read budgets', () => {
     expect(await storage.query({ limit: Number.MAX_SAFE_INTEGER })).toHaveLength(
       STORAGE_MAX_ROW_LIMIT,
     );
-    expect(await storage.iterateAtomsByAppendOrder()).toHaveLength(1_000);
-    expect(
-      await storage.iterateAtomsByAppendOrder({ limit: Number.MAX_SAFE_INTEGER }),
-    ).toHaveLength(STORAGE_MAX_ROW_LIMIT);
     storage.close();
   });
 
@@ -257,44 +253,6 @@ describe('SqliteStorage hard read budgets', () => {
       limit: 1,
     });
     expect(resumed.map((row) => row.id)).toEqual(['wanted']);
-    storage.close();
-  });
-
-  it('bounds sparse append-order prefix work and exposes sequence continuation', async () => {
-    const observations: StorageSelectPageObservation[] = [];
-    const storage = new SqliteStorage(dbPath, {
-      onSelectPage: (observation) => observations.push(observation),
-    });
-    let failure: unknown;
-    try {
-      await storage.iterateAtomsByAppendOrder({
-        sourcePrefixes: ['fs:/wanted'],
-        limit: 2,
-      });
-    } catch (error) {
-      failure = error;
-    }
-    expect(failure).toMatchObject({
-      code: 'scan_budget_exceeded',
-      operation: 'iterateAtomsByAppendOrder',
-      scanned_rows: STORAGE_MAX_SCANNED_ROWS,
-      matched: [{ id: 'wanted', sequence_id: 1 }],
-      resume_since_seq: STORAGE_MAX_SCANNED_ROWS + 1,
-    });
-    expect(
-      observations.filter(
-        (item) => item.operation === 'iterateAtomsByAppendOrder' && item.phase === 'descriptor',
-      ),
-    ).toHaveLength(STORAGE_MAX_DESCRIPTOR_PAGES);
-    expect(observations.filter((item) => item.phase === 'payload')).toHaveLength(0);
-    expect(await storage.getByIds(['wanted'])).toHaveLength(1);
-    expect(
-      await storage.iterateAtomsByAppendOrder({
-        sourcePrefixes: ['fs:/wanted'],
-        sinceSeq: STORAGE_MAX_SCANNED_ROWS + 1,
-        limit: 2,
-      }),
-    ).toEqual([]);
     storage.close();
   });
 
@@ -516,7 +474,7 @@ describe('SqliteStorage hard read budgets', () => {
     storage.close();
   });
 
-  it('bounds every query/getByIds/append-order payload page by rows and stored bytes', async () => {
+  it('bounds every query/getByIds payload page by rows and stored bytes', async () => {
     const observations: StorageSelectPageObservation[] = [];
     const storage = new SqliteStorage(':memory:', {
       onSelectPage: (observation) => observations.push(observation),
@@ -533,11 +491,10 @@ describe('SqliteStorage hard read budgets', () => {
     }
     expect(await storage.query({ limit: 70 })).toHaveLength(70);
     expect(await storage.getByIds(ids)).toHaveLength(70);
-    expect(await storage.iterateAtomsByAppendOrder({ limit: 70 })).toHaveLength(70);
 
     const payloadPages = observations.filter((item) => item.phase === 'payload');
     expect(new Set(payloadPages.map((item) => item.operation))).toEqual(
-      new Set(['query', 'getByIds', 'iterateAtomsByAppendOrder']),
+      new Set(['query', 'getByIds']),
     );
     for (const page of payloadPages) {
       expect(page.rows).toBeLessThanOrEqual(STORAGE_PAYLOAD_PAGE_ROWS);

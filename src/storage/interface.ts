@@ -130,39 +130,4 @@ export interface Storage {
 
   /** Keyset-paginated checkpoint scan. `limit` is mandatory and hard-capped. */
   listCaptureCheckpoints(options: CaptureCheckpointListOptions): Promise<CaptureCheckpointPage>;
-
-  /** Iterate coord atoms (`source` starting with `coord:`) in append order.
-   * Half-open: yields `sequence_id >= sinceSeq`; omitted means from the start. */
-  iterateCoordAtomsByAppendOrder(opts?: {
-    sinceSeq?: number;
-    limit?: number;
-  }): Promise<CoordAtomIterationRecord[]>;
-
-  /** Highest `sequence_id` among coord atoms, or 0 if there are none. */
-  getCurrentCoordSequence(): Promise<number>;
-
-  /** Iterate atoms in append order, each with its `sequence_id`.
-   * `sourcePrefixes` restricts to sources starting with any given prefix;
-   * omitted or empty means all. Half-open: yields `sequence_id >= sinceSeq`;
-   * omitted means from the start. `limit` is hard-capped. */
-  iterateAtomsByAppendOrder(opts?: {
-    sinceSeq?: number;
-    sourcePrefixes?: readonly string[];
-    limit?: number;
-  }): Promise<AtomIterationRecord[]>;
-
-  /** Highest `sequence_id` among atoms matching `sourcePrefixes`, or 0 if none.
-   * A consumer that snapshots watermark W starts its next scan at W + 1. */
-  getCurrentSequence(opts?: { sourcePrefixes?: readonly string[] }): Promise<number>;
 }
-
-/** `sequence_id` is the append-order position (SQLite rowid; insertion
- * counter in MemoryStorage). It is monotonic and survives restart because
- * the events table is append-only, single-writer and never vacuumed. Treat
- * it as opaque beyond ordering and watermark equality. */
-export interface AtomIterationRecord extends CaptureEvent {
-  readonly sequence_id: number;
-}
-
-/** Same shape as `AtomIterationRecord`. */
-export type CoordAtomIterationRecord = AtomIterationRecord;

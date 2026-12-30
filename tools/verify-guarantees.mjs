@@ -505,7 +505,7 @@ export const GUARANTEES = [
       text(SQLITE, 'page.length >= STORAGE_PAYLOAD_PAGE_ROWS ||', 'page.length >= STORAGE_PAYLOAD_PAGE_ROWS * 1_000_000 ||'),
     ],
     tests: [BUDGETS],
-    proof: 'bounds every query/getByIds/append-order payload page',
+    proof: 'bounds every query/getByIds payload page',
   },
   {
     id: 'memory-query-bytes',
