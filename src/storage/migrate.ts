@@ -2,10 +2,6 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
 import { normalizePathLikeSource } from './source-match.js';
-import {
-  STORAGE_DESCRIPTOR_TIMESTAMP_BYTES,
-  StorageDescriptorFieldExceededError,
-} from './budgets.js';
 
 const FILENAME_PATTERN = /^(\d{4})_[A-Za-z0-9_-]+\.sql$/;
 
@@ -103,85 +99,4 @@ export function inspectSchemaCompatibility(
     latest_supported_version: latestSupportedVersion,
     compatible: currentVersion <= latestSupportedVersion,
   };
-}
-
-const TZ_MARKER_RE = /Z$|[+-]\d{2}(?::?\d{2})?$/;
-
-// Rewrite non-`Z` timestamps to canonical UTC `Z` form. Done in Node because
-// SQLite's `datetime()` truncates sub-second precision. Idempotent.
-export function canonicalizeTimestamps(db: Database.Database): { converted: number } {
-  const pageSize = 256;
-  const firstPage = db.prepare(
-    `SELECT
-       events.rowid AS event_rowid,
-       CASE
-         WHEN length(CAST(timestamp AS BLOB)) <= ${STORAGE_DESCRIPTOR_TIMESTAMP_BYTES}
-         THEN timestamp
-         ELSE NULL
-       END AS timestamp,
-       length(CAST(timestamp AS BLOB)) AS timestamp_bytes
-     FROM events
-     WHERE timestamp NOT LIKE '%Z'
-     ORDER BY events.rowid ASC
-     LIMIT ${pageSize}`,
-  );
-  const nextPage = db.prepare(
-    `SELECT
-       events.rowid AS event_rowid,
-       CASE
-         WHEN length(CAST(timestamp AS BLOB)) <= ${STORAGE_DESCRIPTOR_TIMESTAMP_BYTES}
-         THEN timestamp
-         ELSE NULL
-       END AS timestamp,
-       length(CAST(timestamp AS BLOB)) AS timestamp_bytes
-     FROM events
-     WHERE events.rowid > ?
-       AND timestamp NOT LIKE '%Z'
-     ORDER BY events.rowid ASC
-     LIMIT ${pageSize}`,
-  );
-  const update = db.prepare('UPDATE events SET timestamp = ? WHERE events.rowid = ?');
-  type TimestampPageRow = {
-    event_rowid: number | bigint;
-    timestamp: string | null;
-    timestamp_bytes: number;
-  };
-
-  const convert = db.transaction(() => {
-    let converted = 0;
-    let cursor: number | bigint | null = null;
-    for (;;) {
-      const rows = (cursor === null ? firstPage.all() : nextPage.all(cursor)) as TimestampPageRow[];
-      if (rows.length === 0) return converted;
-      for (const row of rows) {
-        if (row.timestamp === null) {
-          throw new StorageDescriptorFieldExceededError({
-            operation: 'query',
-            field: 'timestamp',
-            field_bytes: row.timestamp_bytes,
-            budget_bytes: STORAGE_DESCRIPTOR_TIMESTAMP_BYTES,
-          });
-        }
-        const withTz = TZ_MARKER_RE.test(row.timestamp)
-          ? row.timestamp
-          : `${row.timestamp}Z`;
-        update.run(new Date(withTz).toISOString(), row.event_rowid);
-        cursor = row.event_rowid;
-        converted += 1;
-      }
-      if (rows.length < pageSize) return converted;
-    }
-  });
-  const converted = convert();
-
-  const remaining = db
-    .prepare("SELECT COUNT(*) AS n FROM events WHERE timestamp NOT LIKE '%Z'")
-    .get() as { n: number };
-  if (remaining.n !== 0) {
-    throw new Error(
-      `canonicalizeTimestamps: ${remaining.n} non-Z rows remain after migration`,
-    );
-  }
-
-  return { converted };
 }
