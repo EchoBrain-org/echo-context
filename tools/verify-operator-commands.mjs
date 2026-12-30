@@ -36,9 +36,11 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -46,6 +48,7 @@ import {
   rmSync,
   statSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -586,6 +589,27 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
 
   const captured = (runtimeHome, marker) => () => ledger(database(runtimeHome)).holding(marker) > 0;
 
+  /** Kill a restore when the database is back and the record does not say so yet. */
+  const killedRestore = async (name) => {
+    const killed = await run(cliPath, ['restore', '--label', name], {
+      env: operatorEnvironment({ FAKE_LAUNCHD_FAULT: `kill-at-returned:${name}` }),
+    });
+    check(killed.signal === 'SIGKILL', `the restore was not killed: ${killed.stderr}`);
+    check(record(name).step === 'restoring', `the record says ${record(name).step}`);
+  };
+  /** The database file inside a copy a return kept. */
+  const keptDatabaseOf = (copy) => join(copy.path, 'context.db');
+  /** The README's command to look inside a copy, as the result prints it. */
+  const lookInside = async (copy) => {
+    check(
+      copy.lookInside === `sqlite3 -readonly '${keptDatabaseOf(copy)}' "SELECT count(*) FROM events"`,
+      `unexpected command: ${copy.lookInside}`,
+    );
+    const counted = await sqlite(['-readonly', keptDatabaseOf(copy), 'SELECT count(*) FROM events']);
+    check(counted.status === 0, `sqlite3 -readonly failed: ${counted.stderr}`);
+    return Number(counted.stdout.trim());
+  };
+
   /** Exactly one of this run's agents is loaded, it is the one serving, and
    * its database is sound and at the schema its binary writes. */
   const expectServing = async (name, runtimeHome, version, timeoutMs) => {
@@ -755,14 +779,6 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
   }
 
   if (!REAL_LAUNCHD) {
-    const killedRestore = async (name) => {
-      const killed = await run(cliPath, ['restore', '--label', name], {
-        env: operatorEnvironment({ FAKE_LAUNCHD_FAULT: `kill-at-returned:${name}` }),
-      });
-      check(killed.signal === 'SIGKILL', `the restore was not killed: ${killed.stderr}`);
-      check(record(name).step === 'restoring', `the record says ${record(name).step}`);
-    };
-
     await step('a return that missed its deadline is not repeated: a turn captured since, whose session file is gone, survives the next upgrade', async () => {
       // History for the returned release to catch up on.
       writeBacklog('return', 3_000);
@@ -819,6 +835,7 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       );
       const copy = ledger(keptDatabase);
       check(copy.sound && copy.holding('undo-only-here') > 0, 'the copy does not hold the turn only the new version captured');
+      check((await lookInside(kept)) === copy.events, 'the documented command did not count the copy\'s events');
       check(
         kept.bringBack ===
           `echo-context upgrade --label ${one} ${digests.join(' ')}; ` +
@@ -900,7 +917,7 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       check(daemonPid(one) === pid && (await servedBy(port, one)), 'upgrade disturbed the service');
     });
 
-    await step('restore is refused, with the service still answering, when the previous release folder is gone; after a killed restore, upgrade goes forward', async () => {
+    await step('restore is refused, with the service still answering, over one stray file in the previous release, and when that release is gone; after a killed restore, upgrade goes forward and names the copy', async () => {
       // A previous release that can be removed: this build in a second prefix,
       // with a receipt for its own place.
       const gone = join(scratch, 'removable-prefix');
@@ -940,8 +957,19 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       check(await serving(), 'the upgraded service is not answering');
       const rows = ledger(database(homeRemovable));
 
-      renameSync(gone, `${gone}.away`);
       const pid = daemonPid(removable);
+      // What Finder leaves in a folder that was opened.
+      writeFileSync(join(gone, '.DS_Store'), 'x');
+      const stray = await cli(['restore', '--label', removable], { expectFailure: true });
+      check(
+        /would refuse to start: installed tree does not match the promotion receipt; this command stopped and changed nothing/.test(stray.stderr),
+        `unexpected refusal: ${stray.stderr}`,
+      );
+      check(daemonPid(removable) === pid && alive(pid) && (await serving()), 'the refused restore stopped the service');
+      check(record(removable).step === 'done', `the record says ${record(removable).step}`);
+      rmSync(join(gone, '.DS_Store'));
+
+      renameSync(gone, `${gone}.away`);
       const refused = await cli(['restore', '--label', removable], { expectFailure: true });
       check(/is gone; this command stopped and changed nothing/.test(refused.stderr), `unexpected refusal: ${refused.stderr}`);
       check(daemonPid(removable) === pid && alive(pid) && (await serving()), 'the refused restore stopped the service');
@@ -955,6 +983,13 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       check(/is gone.*run upgrade to go forward/.test(stuck.stderr), `unexpected refusal: ${stuck.stderr}`);
       const forward = printed(await cli(upgrade(removable)));
       check(forward.outcome === 'upgraded' && /going forward instead/.test(forward.did[0]), `unexpected result: ${JSON.stringify(forward)}`);
+      check(
+        forward.putAside?.length === 1 &&
+          forward.putAside[0].of === database(homeRemovable) &&
+          record(removable).putAside[0].path === forward.putAside[0].path &&
+          ledger(join(forward.putAside[0].path, 'context.db')).digest === rows.digest,
+        `going forward does not name the copy the killed restore kept: ${JSON.stringify(forward.putAside)}`,
+      );
       await until('the new version to serve', serving);
       check((await health(otherPort)).version === newVersion, 'the service going forward is not the new version');
       const after = ledger(database(homeRemovable));
@@ -1052,6 +1087,179 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
     for (const name of [stale, versioned]) await cli(['uninstall', '--label', name]);
     check((await health(port)) === undefined, 'a service is still answering');
   });
+
+  if (!REAL_LAUNCHD) {
+    const homeKilled = join(scratch, 'homes', 'killed');
+    const adopt = upgrade(one, ['--from-label', versioned]);
+    const bringBackOf = (copy, runtimeHome) =>
+      `echo-context ${adopt.join(' ')}; ` +
+      `launchctl bootout ${domain}/${one}; ` +
+      `sqlite3 '${database(runtimeHome)}' ".restore '${keptDatabaseOf(copy)}'"; ` +
+      `echo-context install --replace --label ${one} ${digests.join(' ')}`;
+
+    await step('a killed restore: install under what its record names is refused; the previous release, started by hand, captures a turn; the next run keeps that turn in a new copy, and the documented commands bring it back', async () => {
+      await installPrevious(versioned, homeKilled);
+      writeSession('claude', 'killed-history');
+      await until('the previous release to store a turn', captured(homeKilled, 'killed-history'));
+      check(printed(await cli(adopt)).outcome === 'upgraded', 'the adoption failed');
+      await expectServing(one, homeKilled, newVersion);
+
+      await killedRestore(one);
+      check((await reported(port)) === undefined, 'something serves after the kill');
+      const [firstCopy] = record(one).putAside;
+      const firstBytes = sha256(keptDatabaseOf(firstCopy));
+
+      // A service under the previous label, or beside it on the same database.
+      for (const [name, what] of [
+        [versioned, `label ${versioned}`],
+        [stale, `database ${database(homeKilled)}`],
+      ]) {
+        const refused = await cli(
+          ['install', '--label', name, ...runtimeOptions(homeKilled, port), ...digests],
+          { expectFailure: true },
+        );
+        check(
+          refused.stderr.includes(`was interrupted at "restoring" and its record, ${recordPath(one)}, names ${what}`) &&
+            refused.stderr.includes(`echo-context restore --label ${one} `) &&
+            refused.stderr.includes(`echo-context upgrade --label ${one} --from-label ${versioned} `),
+          `unexpected refusal: ${refused.stderr}`,
+        );
+        check(!existsSync(plistPath(name)), `the refused install wrote ${name}.plist`);
+      }
+      check((await reported(port)) === undefined, 'a refused install started a service');
+
+      // The previous release brought back by hand, from the plist the record holds.
+      writeFileSync(plistPath(versioned), record(one).previous.plist);
+      await launchctl(['enable', `${domain}/${versioned}`]);
+      await launchctl(['bootstrap', domain, plistPath(versioned)]);
+      await until('the previous release to serve', () => servedBy(port, versioned), 60_000);
+      check((await health(port)).version === previous.version, 'the release started by hand is not the previous one');
+      const session = writeSession('claude', 'killed-weeks-later');
+      await until('the previous release to store a new turn', captured(homeKilled, 'killed-weeks-later'));
+      rmSync(session);
+
+      const finished = await cli(adopt, { expectFailure: true });
+      const result = printed(finished);
+      check(result.outcome === 'restored', `outcome ${result.outcome}`);
+      check(
+        result.did.some((line) => line.startsWith('kept the files of the database being replaced')) &&
+          result.did.some((line) => line.startsWith('restored the database from')),
+        `unexpected steps: ${result.did.join('; ')}`,
+      );
+      await expectServing(versioned, homeKilled, previous.version);
+      check(ledger(database(homeKilled)).holding('killed-weeks-later') === 0, 'the database is not the backup\'s');
+      check(result.putAside.length === 2 && result.putAside[0].path === firstCopy.path, `unexpected copies: ${JSON.stringify(result.putAside)}`);
+      check(sha256(keptDatabaseOf(firstCopy)) === firstBytes, 'the first copy was changed');
+      const [, kept] = result.putAside;
+      check(kept.of === database(homeKilled) && kept.notInBackup >= 1, `unexpected copy: ${JSON.stringify(kept)}`);
+      const copy = ledger(keptDatabaseOf(kept));
+      check(copy.holding('killed-weeks-later') > 0, 'the turn that was in no backup and no session file is in no copy');
+      check((await lookInside(kept)) === copy.events, 'the documented command did not count the copy\'s events');
+
+      // The four commands, as printed.
+      check(kept.bringBack === bringBackOf(kept, homeKilled), `unexpected commands: ${kept.bringBack}`);
+      check(printed(await cli(adopt)).outcome === 'upgraded', 'the upgrade failed');
+      await expectServing(one, homeKilled, newVersion);
+      await launchctl(['bootout', `${domain}/${one}`]);
+      await until('the service to stop', async () => (await reported(port)) === undefined);
+      check((await sqlite([database(homeKilled), `.restore '${keptDatabaseOf(kept)}'`])).status === 0, 'sqlite3 .restore failed');
+      await cli(['install', '--replace', '--label', one, ...digests]);
+      await expectServing(one, homeKilled, newVersion);
+      const back = ledger(database(homeKilled));
+      check(back.holding('killed-weeks-later') > 0 && back.holding('killed-history') > 0, 'the turn did not come back');
+
+      // Removed by hand, a copy is no longer named.
+      check((await run('/bin/rm', ['-r', firstCopy.path])).status === 0, 'rm -r failed');
+      const after = printed(await cli(adopt));
+      check(
+        after.putAside.length === 1 && after.putAside[0].path === kept.path && existsSync(kept.path),
+        `unexpected copies: ${JSON.stringify(after.putAside)}`,
+      );
+    });
+
+    for (const [what, bytes] of [
+      ['forty pages in its middle', (size) => ({ at: 4096 * Math.floor(size / 8192), length: 4096 * 40 })],
+      ['the start of the file, which SQLite then no longer takes for a database', () => ({ at: 0, length: 4096 })],
+    ]) {
+      await step(`a live database damaged in ${what} is copied aside as it is and returned to its backup`, async () => {
+        if (what.startsWith('forty')) {
+          // Enough rows for the middle of the file to be table pages.
+          writeBacklog('damage', 1_500);
+          await until('the new version to store the backlog', captured(homeKilled, 'answer damage 1499'), 120_000);
+        }
+        const upgraded = printed(await cli(adopt));
+        check(['upgraded', 'unchanged'].includes(upgraded.outcome), `outcome ${upgraded.outcome}: ${upgraded.error}`);
+        await until('the new version to be healthy', () => servedBy(port, one), 120_000);
+        const backup = ledger(backupOf(homeKilled));
+        check(backup.sound, 'the backup is not sound');
+        const copiesBefore = record(one).putAside.length;
+
+        // The daemon dies, as on a disk error, so that nothing it writes on
+        // the way down mends or changes the file.
+        const pid = daemonPid(one);
+        process.kill(pid, 'SIGKILL');
+        await until('the daemon to be gone', () => !alive(pid));
+        const live = new Database(database(homeKilled));
+        live.pragma('wal_checkpoint(TRUNCATE)');
+        live.close();
+        const { at, length } = bytes(statSync(database(homeKilled)).size);
+        const fd = openSync(database(homeKilled), 'r+');
+        writeSync(fd, Buffer.alloc(length, 0x5a), 0, length, at);
+        closeSync(fd);
+        const damaged = sha256(database(homeKilled));
+
+        const result = printed(await cli(['restore', '--label', one]));
+        check(result.outcome === 'restored' && result.label === versioned, `unexpected result: ${JSON.stringify(result)}`);
+        await expectServing(versioned, homeKilled, previous.version, 120_000);
+        const returned = ledger(database(homeKilled));
+        check(returned.schema === backup.schema && returned.events >= backup.events, 'the database is not its backup');
+        check(result.putAside.length === copiesBefore + 1, `unexpected copies: ${JSON.stringify(result.putAside)}`);
+        const kept = result.putAside.at(-1);
+        check(sha256(keptDatabaseOf(kept)) === damaged, 'the copy is not the damaged file, byte for byte');
+        if (at === 0) {
+          check(kept.notInBackup === null, `notInBackup ${kept.notInBackup}`);
+          check(result.did.some((line) => line.includes('could not be read')), `unexpected steps: ${result.did.join('; ')}`);
+        }
+      });
+    }
+
+    await step('upgrade whose new version is catching up while a provider reports unhealthy is undone', async () => {
+      // The upgrade is killed with the database migrated and backed up; from
+      // there the database refuses every new event, as for a version that
+      // cannot store what it captures.
+      const killed = await run(cliPath, adopt, {
+        env: operatorEnvironment({ FAKE_LAUNCHD_FAULT: `kill-at-migrated:${one}` }),
+      });
+      check(killed.signal === 'SIGKILL', `the upgrade was not killed: ${killed.stderr}`);
+      const failing = new Database(database(homeKilled));
+      failing.exec("CREATE TRIGGER no_more BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'capture cannot be stored'); END");
+      failing.close();
+      // Codex is read first and fails at once; Claude Code then has many files to go through.
+      writeSession('codex', 'unhealthy-codex');
+      for (let file = 0; file < 1_500; file += 1) writeSession('claude', `unhealthy-claude-${file}`);
+
+      const started = Date.now();
+      const failed = await cli(upgrade(one, ['--from-label', versioned, '--health-timeout', '20']), {
+        expectFailure: true,
+        timeoutMs: 300_000,
+      });
+      const result = printed(failed);
+      check(result.outcome === 'restored', `outcome ${result.outcome}`);
+      check(
+        /did not start as the expected artifact.*unhealthy=[a-z_,]*(codex|claude_code)/.test(result.error),
+        `the upgrade was not undone for an unhealthy provider: ${result.error}`,
+      );
+      check(Date.now() - started >= 20_000, 'the upgrade was undone before its deadline');
+      await expectServing(versioned, homeKilled, previous.version, 300_000);
+      const returned = new Database(database(homeKilled), { readonly: true });
+      const triggers = returned.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name = 'no_more'").get().n;
+      returned.close();
+      check(triggers === 0, 'the database is not its backup');
+      await until('the previous release to store what the new one could not', captured(homeKilled, 'unhealthy-codex'), 120_000);
+      await cli(['uninstall', '--label', versioned]);
+      check((await health(port)) === undefined, 'a service is still answering');
+    });
+  }
 }
 
 async function main() {
