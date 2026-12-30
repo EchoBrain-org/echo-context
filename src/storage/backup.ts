@@ -78,6 +78,8 @@ export async function backupDatabase(dbPath: string, backupPath: string): Promis
     rmSync(partial, { force: true });
     throw new Error(`the backup of ${dbPath} does not hold what the database holds`);
   }
+  // Reading the copy left an empty log beside it.
+  for (const suffix of ['-wal', '-shm']) rmSync(`${partial}${suffix}`, { force: true });
   sync(partial);
   renameSync(partial, backupPath);
   sync(dirname(backupPath));

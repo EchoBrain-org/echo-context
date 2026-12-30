@@ -755,9 +755,11 @@ async function prepareContextDatabase(config: ContextRuntimeConfig): Promise<voi
   if (schemaVersion === latest) return;
   const backupPath = join(config.home, 'backup', 'context.before-install.db');
   mkdirSync(dirname(backupPath), { recursive: true, mode: 0o700 });
+  // Refused while another process writes the database.
+  acquireDatabaseAuthority(config.dbPath)?.release();
+  await backupDatabase(config.dbPath, backupPath);
   const writer = acquireDatabaseAuthority(config.dbPath);
   try {
-    await backupDatabase(config.dbPath, backupPath);
     new SqliteStorage(config.dbPath).close();
   } finally {
     writer?.release();

@@ -82,6 +82,11 @@ describe('upgrade and restore against a scratch home', () => {
     expect(state().id).toMatch(/^[a-f0-9]{32}$/);
     expect(statSync(db()).ino).toBe(inode);
     expect(state(backup())).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events, id: null });
+    // The old version would refuse a restored database that named the
+    // upgrading process, still alive, as its writer.
+    const copy = new Database(backup(), { readonly: true });
+    expect(copy.prepare('SELECT count(*) AS writers FROM context_authority').get()).toEqual({ writers: 0 });
+    copy.close();
     expect(readUpgradeRecord(OLD)).toMatchObject({ step: 'done', previous: { plist: before.plist } });
     expect(scratch.plistOf(OLD)).toContain('e'.repeat(64));
     expect(scratch.plistOf(OLD)).toContain(`<string>${state().id}</string>`);

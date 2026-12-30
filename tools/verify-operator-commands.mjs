@@ -681,7 +681,7 @@ async function upgradeSteps({ tarball, digests, port, label }) {
     });
 
     await step('upgrade whose new version never becomes healthy returns to the previous release', async () => {
-      const failed = await cli(upgrade(one, ['--health-timeout', '15']), {
+      const failed = await cli(upgrade(one, ['--health-timeout', '20']), {
         env: { FAKE_LAUNCHD_FAULT: `never-answers:${one}` },
         expectFailure: true,
       });

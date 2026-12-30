@@ -4,6 +4,7 @@ import {
   fsyncSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statfsSync,
@@ -12,7 +13,7 @@ import {
 } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWrite } from '../echo-home/adapters/atomic-write.js';
 import {
   backupDatabase,
@@ -127,6 +128,12 @@ function writeRecord(record: UpgradeRecord, step: UpgradeStep): void {
   record.step = step;
   record.updatedAt = new Date().toISOString();
   const path = upgradeRecordPath(record.label);
+  // What a run killed between writing and renaming left; this run holds the lock.
+  for (const name of readdirSync(dirname(path))) {
+    if (name.startsWith(`${basename(path)}.`) && name.endsWith('.tmp')) {
+      rmSync(join(dirname(path), name), { force: true });
+    }
+  }
   atomicWrite({
     filePath: path,
     content: `${JSON.stringify(record, null, 2)}\n`,
@@ -323,18 +330,22 @@ async function goForward(
   }
 
   if (!reached(record, 'migrated')) {
+    if (!reached(record, 'backed_up')) {
+      assertWalFitsDatabase(record.databasePath);
+      // Refused while another process writes the database. The row is given
+      // up before the copy: a backup that named this process as its writer
+      // would be refused by the old version for as long as this command runs.
+      acquireDatabaseAuthority(record.databasePath)?.release();
+      record.backup.holds = await backupDatabase(record.databasePath, record.backup.path);
+      did.push(
+        `backed up the database to ${record.backup.path}: schema ` +
+          `${record.backup.holds.schemaVersion}, ${record.backup.holds.events} events, ` +
+          `quick_check ok`,
+      );
+      writeRecord(record, 'backed_up');
+    }
     const writer = acquireDatabaseAuthority(record.databasePath);
     try {
-      if (!reached(record, 'backed_up')) {
-        assertWalFitsDatabase(record.databasePath);
-        record.backup.holds = await backupDatabase(record.databasePath, record.backup.path);
-        did.push(
-          `backed up the database to ${record.backup.path}: schema ` +
-            `${record.backup.holds.schemaVersion}, ${record.backup.holds.events} events, ` +
-            `quick_check ok`,
-        );
-        writeRecord(record, 'backed_up');
-      }
       new SqliteStorage(record.databasePath).close();
       did.push(
         `migrated the database from schema ${record.backup.holds?.schemaVersion ?? '?'} to ` +
