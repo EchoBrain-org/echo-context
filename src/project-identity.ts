@@ -250,7 +250,12 @@ function firstCaseVariant(path: string): string | null {
 }
 
 async function findAnchorRoot(startPath: string): Promise<string | null> {
-  const start = normalize(isAbsolute(startPath) ? startPath : resolve(startPath));
+  // The directory as the filesystem spells it: the home directory is, and a
+  // caller's own spelling of a path under it would not be seen to be under it.
+  const { existing, missing } = await longestExistingPrefix(
+    normalize(isAbsolute(startPath) ? startPath : resolve(startPath)),
+  );
+  const start = normalize(join(existing, ...missing));
   const home = await resolvedHome();
   const homeCeilingApplies = home !== null && pathContainsOrEquals(start, home);
   let cur = start;

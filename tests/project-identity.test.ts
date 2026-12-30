@@ -1,5 +1,13 @@
 import { execFile } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, normalize } from 'node:path';
 import { promisify } from 'node:util';
@@ -101,6 +109,20 @@ describe('project identity resolution', () => {
     mkdirSync(start, { recursive: true });
 
     expect(await resolveCanonicalRoot(start)).toBe(await canonicalizePath(start));
+  });
+
+  it('does not return HOME for a directory under it spelled in another case', async () => {
+    const home = tempDir('Echo-Workspace-Home-');
+    process.env['HOME'] = home;
+    writeFileSync(join(home, 'package.json'), '{}\n');
+    const start = join(home, 'Unanchored', 'Child');
+    mkdirSync(start, { recursive: true });
+    const respelled = start.toLowerCase();
+    // Only a filesystem that ignores case reaches the directory by this spelling.
+    if (!existsSync(respelled)) return;
+
+    expect(await resolveCanonicalRoot(respelled)).toBe(await canonicalizePath(start));
+    expect(await resolveCanonicalRoot(respelled)).not.toBe(await canonicalizePath(home));
   });
 
   it('does not return ambient roots as discovered roots', async () => {
