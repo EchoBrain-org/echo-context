@@ -18,7 +18,11 @@ import { fakeLaunchd, type LaunchdState } from '../fixtures/fake-launchd.js';
 import { SHELL_SECRETS } from '../fixtures/secret-shell.js';
 import { leaveUnmergedLog } from '../fixtures/database-files.js';
 import { acquireDatabaseAuthority } from '../../src/runtime/database-authority.js';
-import { readUpgradeRecord, upgradeRecordPath } from '../../src/runtime/upgrade.js';
+import {
+  assertNoUnfinishedUpgrade,
+  readUpgradeRecord,
+  upgradeRecordPath,
+} from '../../src/runtime/upgrade.js';
 import { readDatabaseState } from '../../src/storage/backup.js';
 import { latestSchemaVersion } from '../../src/storage/sqlite.js';
 
@@ -860,6 +864,31 @@ describe('upgrade and restore against a scratch home', () => {
         }
       }
     }, 240_000);
+
+    it('install is refused under a label, in a home or on a database that an unfinished upgrade names', async () => {
+      await oldVersionInstalled();
+      const points = await pointsOf(NEW, () => scratch.upgrade({ label: NEW }));
+      await returnTo(points.find((point) => point.step === 'backed_up')!);
+      const elsewhere = { home: scratch.newConfig.home, dbPath: scratch.newConfig.dbPath };
+      const refusal = new RegExp(
+        `an upgrade of ${OLD} was interrupted at "backed_up".*${upgradeRecordPath(NEW)}.*` +
+          `echo-context restore --label ${NEW}.*echo-context upgrade --label ${NEW} --from-label ${OLD}`,
+      );
+
+      for (const [label, config] of [
+        [NEW, elsewhere],
+        [OLD, elsewhere],
+        ['test.echo.context.other', { ...elsewhere, home: scratch.oldConfig.home }],
+        ['test.echo.context.other', { ...elsewhere, dbPath: db() }],
+      ] as const) {
+        expect(() => assertNoUnfinishedUpgrade(label, config), `${label} ${config.home}`).toThrow(refusal);
+      }
+      expect(() => assertNoUnfinishedUpgrade('test.echo.context.other', elsewhere)).not.toThrow();
+
+      // Finished either way, it is in nobody's way.
+      await scratch.restore(NEW);
+      expect(() => assertNoUnfinishedUpgrade(OLD, scratch.oldConfig)).not.toThrow();
+    });
 
     it('refuses another artifact while an upgrade is part-way, and names both ways out', async () => {
       await oldVersionInstalled();

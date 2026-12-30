@@ -208,7 +208,7 @@ async function main(): Promise<void> {
           )
         : configEnvironment(installArgs),
     );
-    assertNoUnfinishedUpgrade(label);
+    assertNoUnfinishedUpgrade(label, config);
     const result = await installLaunchdAgent({
       cliPath: fileURLToPath(import.meta.url),
       ...digests('install', installArgs),

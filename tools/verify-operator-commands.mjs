@@ -869,7 +869,7 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       await killedRestore(one);
       check((await reported(port)) === undefined, 'something serves after the kill');
       const refused = await cli(['install', '--replace', '--label', one, ...digests], { expectFailure: true });
-      check(/was interrupted at "restoring"/.test(refused.stderr), `unexpected refusal: ${refused.stderr}`);
+      check(/was interrupted at "restoring" and its record, .*echo-context restore --label .*echo-context upgrade --label /.test(refused.stderr), `unexpected refusal: ${refused.stderr}`);
       renameSync(recordPath(one), `${recordPath(one)}.failed`);
       await cli(['install', '--replace', '--label', one, ...digests]);
       // It has the backlog to read again, from the backup's checkpoints.

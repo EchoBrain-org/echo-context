@@ -6,6 +6,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statfsSync,
   statSync,
@@ -882,13 +883,42 @@ export async function restoreLaunchdAgent(options: {
   }
 }
 
-/** For commands that must not run over an upgrade that is part-way. */
-export function assertNoUnfinishedUpgrade(label: string): void {
-  const record = readUpgradeRecord(label);
-  if (record !== undefined && unfinished(record)) {
+const samePath = (left: string, right: string): boolean => {
+  const real = (path: string): string => (existsSync(path) ? realpathSync(path) : resolve(path));
+  return real(left) === real(right);
+};
+
+/** Refuse an installation under a label, in a home or on a database that an
+ * unfinished upgrade names: it would start a service on a database that
+ * `restore` or `upgrade` is still to write. */
+export function assertNoUnfinishedUpgrade(
+  label: string,
+  config: Pick<ContextRuntimeConfig, 'home' | 'dbPath'>,
+): void {
+  const folder = dirname(upgradeRecordPath(label));
+  if (!existsSync(folder)) return;
+  for (const name of readdirSync(folder).sort()) {
+    if (!name.endsWith('.upgrade.json')) continue;
+    const record = readUpgradeRecord(name.slice(0, -'.upgrade.json'.length));
+    if (record === undefined || !unfinished(record)) continue;
+    const named =
+      label === record.label || label === record.previous.label
+        ? `label ${label}`
+        : samePath(config.dbPath, record.databasePath)
+          ? `database ${record.databasePath}`
+          : samePath(config.home, configFromPlist(record.previous.plist).home)
+            ? `home ${config.home}`
+            : null;
+    if (named === null) continue;
+    const of = record.label === DEFAULT_LAUNCHD_LABEL ? '' : ` --label ${record.label}`;
+    const from =
+      record.previous.label === record.label ? '' : ` --from-label ${record.previous.label}`;
     throw new Error(
-      `an upgrade of ${label} was interrupted at "${record.step}"; finish it with upgrade ` +
-        `or go back with restore first`,
+      `an upgrade of ${record.previous.label} was interrupted at "${record.step}" and its ` +
+        `record, ${upgradeRecordPath(record.label)}, names ${named}; finish it first: ` +
+        `echo-context restore${of} returns to ${record.previous.label}, and ` +
+        `echo-context upgrade${of}${from} with the two digests of ${record.next.version} ` +
+        `goes on to it`,
     );
   }
 }
