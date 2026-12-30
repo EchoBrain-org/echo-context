@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { CaptureEvent } from '../../storage/interface.js';
+import { saidKey } from '../../said.js';
 import { NormalizationError } from '../errors.js';
 import { isValidLogicalTurnId } from '../logical-turn-id.js';
 import type { ConversationRef, ProvenanceRef } from '../types.js';
@@ -16,18 +17,6 @@ export function sha256Hex(input: string): string {
   return createHash('sha256').update(input, 'utf8').digest('hex');
 }
 
-/** What a stored row says: its text, tool calls and thinking. A row cut short
- * to fit storage carries the digest of the whole turn instead, so two rows
- * cut short from one turn say the same. */
-function saidDigest(event: CaptureEvent): string {
-  const meta = event.metadata;
-  const whole = meta?.['unshortened_digest'];
-  if (typeof whole === 'string') return whole;
-  return sha256Hex(
-    JSON.stringify([event.content, meta?.['tool_calls'] ?? null, meta?.['thinking'] ?? null]),
-  );
-}
-
 /** A stored original is identified by where it ends in its source file and
  * what it says there, not by which read of the file stored it: capture stores
  * a second row at one place only when the turn there has changed. The
@@ -36,7 +25,7 @@ export function buildProvenance(event: CaptureEvent): ProvenanceRef {
   const meta = event.metadata;
   const position =
     meta?.['observation_kind'] === 'original' && typeof meta['byte_offset'] === 'number'
-      ? [event.source, meta['byte_offset'], meta['parts_after'] ?? 0, saidDigest(event)].join(
+      ? [event.source, meta['byte_offset'], meta['parts_after'] ?? 0, saidKey(event)].join(
           '\u0000',
         )
       : undefined;

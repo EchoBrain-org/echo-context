@@ -141,6 +141,21 @@ describe('claude-code adapter: segments of one turn', () => {
     expect(projected.collapsed_observation_count).toBe(1);
   });
 
+  it('tells two rows at one place apart by everything capture compares, and by nothing else', () => {
+    const files = (path: string) => ({ byte_offset: 100, files_referenced: [path] });
+    const projected = projectLogicalTurns([
+      segment('first', empty, files('/a')),
+      // Read again later, from elsewhere in a rewritten file's numbering.
+      segment('again', empty, { ...files('/a'), turn_index: 9, mtime: 5, source_generation: 2 }),
+      // Capture stored this one because the turn there had changed.
+      segment('changed', empty, files('/b')),
+    ]);
+    const listed = projected.atoms.map((atom) => atom.id);
+    expect(listed).toHaveLength(2);
+    expect(listed).toContain('changed');
+    expect(projected.collapsed_observation_count).toBe(1);
+  });
+
   it('folds two rows cut short from one turn, and keeps the turn stored whole beside them', () => {
     const cut = (text: string) => ({ byte_offset: 100, unshortened_digest: 'd'.repeat(64), thinking: text });
     const projected = projectLogicalTurns([
