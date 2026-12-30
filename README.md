@@ -80,11 +80,11 @@ a re-read by design:
 
 Known limits:
 
-- A new turn without a turn id is not stored when all of these hold: the
-  daemon restarted after the file's last re-read; the turn says the same as
-  a stored turn of the file that also has no id; and the turn's own time is
-  earlier than the turn before it, so that it would be stored within a second
-  of that stored turn.
+- A new turn, with a turn id or without, is not stored when all of these
+  hold: the daemon restarted after the file's last re-read; the turn says the
+  same as a stored turn of the file that has no id; and the turn's own time
+  is earlier than the turn before it, so that it would be stored within a
+  second of that stored turn.
 - Two segments of one turn that say exactly the same, with no tool call in
   either, are one stored event after a re-read.
 - If 0.1.0-beta.11 is killed part-way through a re-read and this version
