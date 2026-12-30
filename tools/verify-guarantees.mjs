@@ -1276,13 +1276,7 @@ export const GUARANTEES = [
     id: 'start-rehashes-package',
     rule: 'A managed start refuses package files that are not the artifact it was installed with.',
     where: 'Owner decision 6: "Preserve exact-artifact verification"',
-    violation: [
-      text(
-        'src/runtime/context-runtime.ts',
-        'if (running.digest !== artifactDigest || running.packageVersion !== ECHO_CONTEXT_VERSION) {',
-        'if ((running.digest !== artifactDigest || running.packageVersion !== ECHO_CONTEXT_VERSION) && Date.now() < 0) {',
-      ),
-    ],
+    violation: [text(RUNTIME, '  if (exactLaunch) {\n', '  if (exactLaunch && Date.now() < 0) {\n')],
     tests: ['tests/runtime/database-identity.test.ts'],
     proof: 'refuses to start when the package files are not the artifact it was installed with',
   },
