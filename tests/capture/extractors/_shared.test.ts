@@ -764,7 +764,6 @@ describe("segmentParts", () => {
       timestamp: "",
       content,
       metadataJson: JSON.stringify(metadata),
-      embeddingBytes: 0,
     });
     expect(stored).toBeLessThanOrEqual(STORAGE_PAYLOAD_PAGE_BYTES);
     expect(stored).toBeGreaterThan(STORAGE_PAYLOAD_PAGE_BYTES - 4 * 1024);

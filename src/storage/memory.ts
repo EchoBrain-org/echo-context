@@ -42,7 +42,6 @@ function copyEvent(e: CaptureEvent): CaptureEvent {
     content: e.content,
   };
   if (e.metadata !== undefined) out.metadata = e.metadata;
-  if (e.embedding !== undefined) out.embedding = e.embedding;
   return out;
 }
 
@@ -72,8 +71,7 @@ export class MemoryStorage implements Storage {
       source: event.source,
       timestamp,
       content: event.content,
-      metadataJson: metadataJson ?? null,
-      embeddingBytes: (event.embedding?.length ?? 0) * Float32Array.BYTES_PER_ELEMENT,
+      metadataJson,
     });
     if (storedBytes > STORAGE_PAYLOAD_PAGE_BYTES) {
       throw new StorageBudgetExceededError({

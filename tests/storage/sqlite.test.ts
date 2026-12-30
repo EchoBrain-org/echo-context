@@ -42,13 +42,12 @@ describe('SqliteStorage', () => {
   });
 
   describe('append + query roundtrip', () => {
-    it('preserves all fields including metadata and embedding', async () => {
+    it('preserves all fields including metadata', async () => {
       const input = eventInput({
         source: 'api:github',
         timestamp: '2026-04-30T10:00:00.000Z',
         content: '{"issue":234}',
         metadata: { repo: 'echo', kind: 'issue' },
-        embedding: [0.1, 0.2, 0.3],
       });
       const id = await store.append(input);
       const all = await store.query();
@@ -59,18 +58,49 @@ describe('SqliteStorage', () => {
       expect(got.timestamp).toBe(input.timestamp);
       expect(got.content).toBe(input.content);
       expect(got.metadata).toEqual(input.metadata);
-      expect(got.embedding).toHaveLength(3);
-      expect(got.embedding![0]).toBeCloseTo(0.1, 5);
-      expect(got.embedding![1]).toBeCloseTo(0.2, 5);
-      expect(got.embedding![2]).toBeCloseTo(0.3, 5);
     });
 
-    it('omits metadata/embedding when not supplied', async () => {
+    it('reads a row an older version stored with an embedding, without the embedding', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'echo-sqlite-embedding-'));
+      const dbPath = join(dir, 'echo.db');
+      try {
+        new SqliteStorage(dbPath).close();
+        const db = new Database(dbPath);
+        db.prepare(
+          `INSERT INTO events (id, source, source_key, timestamp, content, metadata, embedding)
+           VALUES ('old', 'git:repo', NULL, '2026-04-30T10:00:00.000Z', 'kept', '{"kind":"commit"}', ?)`,
+        ).run(Buffer.from(new Float32Array([0.5, -0.5]).buffer));
+        db.close();
+
+        const reopened = new SqliteStorage(dbPath);
+        const expected = {
+          id: 'old',
+          source: 'git:repo',
+          timestamp: '2026-04-30T10:00:00.000Z',
+          content: 'kept',
+          metadata: { kind: 'commit' },
+        };
+        expect(await reopened.query()).toEqual([expected]);
+        expect(await reopened.getByIds(['old'])).toEqual([expected]);
+        await reopened.append(eventInput({ content: 'beside it' }));
+        expect(await reopened.count()).toBe(2);
+        reopened.close();
+
+        const after = new Database(dbPath, { readonly: true });
+        expect(
+          after.prepare(`SELECT length(embedding) AS bytes FROM events WHERE id = 'old'`).get(),
+        ).toEqual({ bytes: 8 });
+        after.close();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('omits metadata when not supplied', async () => {
       const id = await store.append(eventInput());
       const [evt] = await store.query();
       expect(evt!.id).toBe(id);
       expect(evt!.metadata).toBeUndefined();
-      expect(evt!.embedding).toBeUndefined();
     });
 
     it('returns events in timestamp DESC order by default (021: keep-newest semantics)', async () => {
@@ -331,7 +361,6 @@ describe('SqliteStorage durability', () => {
         source: 'fs:cursor',
         content: 'two',
         timestamp: '2026-04-30T12:01:00.000Z',
-        embedding: [0.5, -0.5],
       }),
     );
     a.close();
@@ -343,9 +372,7 @@ describe('SqliteStorage durability', () => {
     expect(new Set(ids)).toEqual(new Set([id1, id2]));
     const byContent = new Map(all.map((e) => [e.content, e]));
     expect(byContent.get('one')!.metadata).toEqual({ x: 1 });
-    expect(byContent.get('two')!.embedding).toHaveLength(2);
-    expect(byContent.get('two')!.embedding![0]).toBeCloseTo(0.5, 5);
-    expect(byContent.get('two')!.embedding![1]).toBeCloseTo(-0.5, 5);
+    expect(byContent.get('two')!.source).toBe('fs:cursor');
     b.close();
   });
 });

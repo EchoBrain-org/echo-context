@@ -58,14 +58,13 @@ describe('getByIds', () => {
     expect(out.map((e) => e.content)).toEqual(['b', 'a']);
   });
 
-  it('preserves all fields (metadata, embedding) on returned events', async () => {
+  it('preserves all fields on returned events', async () => {
     const id = await store.append(
       eventInput({
         source: 'api:github',
         timestamp: '2026-04-30T10:00:00.000Z',
         content: '{"issue":234}',
         metadata: { repo: 'echo', kind: 'issue' },
-        embedding: [0.1, 0.2, 0.3],
       }),
     );
 
@@ -76,14 +75,6 @@ describe('getByIds', () => {
     expect(ev.timestamp).toBe('2026-04-30T10:00:00.000Z');
     expect(ev.content).toBe('{"issue":234}');
     expect(ev.metadata).toEqual({ repo: 'echo', kind: 'issue' });
-    // sqlite's Float32Array round-trip introduces tiny precision drift —
-    // assert by close-ish values rather than strict equality.
-    expect(ev.embedding).toBeDefined();
-    const emb = ev.embedding!;
-    expect(emb).toHaveLength(3);
-    expect(emb[0]).toBeCloseTo(0.1, 5);
-    expect(emb[1]).toBeCloseTo(0.2, 5);
-    expect(emb[2]).toBeCloseTo(0.3, 5);
   });
 
   it('handles duplicates in input by returning the event multiple times', async () => {

@@ -26,7 +26,7 @@ import {
   normalizeCaptureCheckpointInput,
   normalizeCaptureCheckpointKey,
 } from "./checkpoint.js";
-import { embeddingBytes, eventIdForDedupeKey } from "./dedupe.js";
+import { eventIdForDedupeKey } from "./dedupe.js";
 import {
   assertStorageDescriptorField,
   cappedStorageRowLimit,
@@ -82,7 +82,6 @@ interface EventRow {
   timestamp: string;
   content: string;
   metadata: string | null;
-  embedding: Buffer | null;
 }
 
 interface RawEventDescriptor {
@@ -168,16 +167,6 @@ function rowToEvent(row: EventRow): CaptureEvent {
   };
   if (row.metadata !== null) {
     event.metadata = JSON.parse(row.metadata) as Record<string, unknown>;
-  }
-  if (row.embedding !== null) {
-    const buf = row.embedding;
-    event.embedding = Array.from(
-      new Float32Array(
-        buf.buffer,
-        buf.byteOffset,
-        buf.byteLength / Float32Array.BYTES_PER_ELEMENT,
-      ),
-    );
   }
   return event;
 }
@@ -276,23 +265,22 @@ const CAPTURE_CHECKPOINT_COLUMNS = `
   END AS updated_at,
   length(CAST(updated_at AS BLOB)) AS updated_at_bytes`;
 
-const EVENT_PAYLOAD_COLUMNS =
-  "id, source, timestamp, content, metadata, embedding";
+// An embedding stored by an older version stays in its column; nothing reads
+// it, so it is neither loaded nor counted.
+const EVENT_PAYLOAD_COLUMNS = "id, source, timestamp, content, metadata";
 const EVENT_STORED_BYTES_SQL = `(
   length(CAST(id AS BLOB)) +
   length(CAST(source AS BLOB)) +
   length(CAST(timestamp AS BLOB)) +
   length(CAST(content AS BLOB)) +
-  COALESCE(length(CAST(metadata AS BLOB)), 0) +
-  COALESCE(length(embedding), 0)
+  COALESCE(length(CAST(metadata AS BLOB)), 0)
 )`;
 const QUALIFIED_EVENT_STORED_BYTES_SQL = `(
   length(CAST(e.id AS BLOB)) +
   length(CAST(e.source AS BLOB)) +
   length(CAST(e.timestamp AS BLOB)) +
   length(CAST(e.content AS BLOB)) +
-  COALESCE(length(CAST(e.metadata AS BLOB)), 0) +
-  COALESCE(length(e.embedding), 0)
+  COALESCE(length(CAST(e.metadata AS BLOB)), 0)
 )`;
 
 /** An oversized descriptor crosses into JS only as NULL plus its byte length. */
@@ -367,12 +355,12 @@ export class SqliteStorage implements Storage {
     this.onSelectPage = options.onSelectPage;
 
     this.insertStmt = this.db.prepare(
-      `INSERT INTO events (id, source, source_key, timestamp, content, metadata, embedding)
-       VALUES (@id, @source, @source_key, @timestamp, @content, @metadata, @embedding)`,
+      `INSERT INTO events (id, source, source_key, timestamp, content, metadata)
+       VALUES (@id, @source, @source_key, @timestamp, @content, @metadata)`,
     );
     this.dedupeInsertStmt = this.db.prepare(
-      `INSERT INTO events (id, source, source_key, timestamp, content, metadata, embedding)
-       VALUES (@id, @source, @source_key, @timestamp, @content, @metadata, @embedding)
+      `INSERT INTO events (id, source, source_key, timestamp, content, metadata)
+       VALUES (@id, @source, @source_key, @timestamp, @content, @metadata)
        ON CONFLICT(id) DO NOTHING`,
     );
     this.eventIdExistsStmt = this.db.prepare(
@@ -427,9 +415,7 @@ export class SqliteStorage implements Storage {
       source: event.source,
       timestamp,
       content: event.content,
-      metadataJson: metadata ?? null,
-      embeddingBytes:
-        (event.embedding?.length ?? 0) * Float32Array.BYTES_PER_ELEMENT,
+      metadataJson: metadata,
     });
     if (storedBytes > STORAGE_PAYLOAD_PAGE_BYTES) {
       throw new StorageBudgetExceededError({
@@ -439,7 +425,6 @@ export class SqliteStorage implements Storage {
         budget_bytes: STORAGE_PAYLOAD_PAGE_BYTES,
       });
     }
-    const embedding = embeddingBytes(event.embedding);
     const row: EventRow & { source_key: string | null } = {
       id,
       source: event.source,
@@ -447,7 +432,6 @@ export class SqliteStorage implements Storage {
       timestamp,
       content: event.content,
       metadata,
-      embedding,
     };
     (dedupe ? this.dedupeInsertStmt : this.insertStmt).run(row);
     // First write wins: never rewrite the durable atom on replay.

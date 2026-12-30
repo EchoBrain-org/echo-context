@@ -56,7 +56,6 @@ export function fitEventBudget(event: {
         timestamp: "",
         content: event.content,
         metadataJson: JSON.stringify(metadata),
-        embeddingBytes: 0,
       }) +
       STORAGE_DESCRIPTOR_ID_BYTES +
       STORAGE_DESCRIPTOR_TIMESTAMP_BYTES -

@@ -227,7 +227,6 @@ function captureEventStoredBytes(event: CaptureEvent): number {
     timestamp: event.timestamp,
     content: event.content,
     metadataJson: encodedMetadata,
-    embeddingBytes: (event.embedding?.length ?? 0) * Float32Array.BYTES_PER_ELEMENT,
   });
 }
 

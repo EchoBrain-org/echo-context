@@ -15,7 +15,3 @@ export function eventIdForDedupeKey(dedupeKey: string): EventId {
     .digest('hex');
   return `dedupe:v1:${digest}`;
 }
-
-export function embeddingBytes(embedding: readonly number[] | undefined): Buffer | null {
-  return embedding === undefined ? null : Buffer.from(new Float32Array(embedding).buffer);
-}

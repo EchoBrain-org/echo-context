@@ -194,9 +194,6 @@ function eventBytes(event: CaptureEvent): number {
   if (event.metadata !== undefined) {
     bytes += Buffer.byteLength(JSON.stringify(event.metadata), 'utf8');
   }
-  if (event.embedding !== undefined) {
-    bytes += event.embedding.length * Float32Array.BYTES_PER_ELEMENT;
-  }
   return bytes;
 }
 

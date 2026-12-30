@@ -161,14 +161,12 @@ export function eventStoredBytes(args: {
   timestamp: string;
   content: string;
   metadataJson: string | null;
-  embeddingBytes: number;
 }): number {
   return (
     Buffer.byteLength(args.id) +
     Buffer.byteLength(args.source) +
     Buffer.byteLength(args.timestamp) +
     Buffer.byteLength(args.content) +
-    (args.metadataJson === null ? 0 : Buffer.byteLength(args.metadataJson)) +
-    args.embeddingBytes
+    (args.metadataJson === null ? 0 : Buffer.byteLength(args.metadataJson))
   );
 }

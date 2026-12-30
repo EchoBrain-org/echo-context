@@ -11,7 +11,6 @@ const EVENT: Omit<CaptureEvent, 'id'> = {
   timestamp: '2026-07-20T12:00:00.000Z',
   content: 'USER: hello\n\nASSISTANT: hi',
   metadata: { byte_offset: 42, turn_index: 0 },
-  embedding: [0.25, -0.5],
 };
 
 async function assertReplayContract(storage: Storage): Promise<void> {

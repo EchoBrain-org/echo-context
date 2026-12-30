@@ -6,7 +6,6 @@ export interface CaptureEvent {
   timestamp: string;
   content: string;
   metadata?: Record<string, unknown>;
-  embedding?: number[];
 }
 
 export interface AppendOptions {
