@@ -3,7 +3,7 @@
 export { verifyRuntimeArtifact } from './runtime/artifact-identity.js';
 export {
   digestPromotionInstalledTree,
-  digestRegularFileBounded,
+  digestRegularFile,
   encodePromotionReceipt,
   promotionReceiptDigest,
   verifyPromotionReceipt,

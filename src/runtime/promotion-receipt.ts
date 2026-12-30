@@ -2,14 +2,13 @@ import { createHash, type Hash } from "node:crypto";
 import {
   closeSync,
   constants,
-  fstatSync,
   lstatSync,
   openSync,
   opendirSync,
+  readFileSync,
   readSync,
   readlinkSync,
   realpathSync,
-  type Stats,
 } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { verifyRuntimeArtifact } from "./artifact-identity.js";
@@ -21,14 +20,6 @@ const STREAM_BUFFER_BYTES = 64 * 1024;
 
 export const PROMOTION_RECEIPT_RELATIVE_PATH =
   "share/echo-context/promotion-receipt.json";
-export const PROMOTION_RECEIPT_MAX_BYTES = 64 * 1024;
-export const PROMOTION_ARTIFACT_MAX_BYTES = 512 * 1024 * 1024;
-export const PROMOTION_TREE_MAX_ENTRIES = 20_000;
-export const PROMOTION_TREE_MAX_FILE_BYTES = 64 * 1024 * 1024;
-export const PROMOTION_TREE_MAX_BYTES = 512 * 1024 * 1024;
-export const PROMOTION_TREE_MAX_DEPTH = 32;
-export const PROMOTION_TREE_MAX_PATH_BYTES = 4 * 1024;
-export const PROMOTION_TREE_MAX_TOTAL_PATH_BYTES = 16 * 1024 * 1024;
 
 const RECEIPT_KEYS = [
   "schemaVersion",
@@ -88,48 +79,21 @@ function sha256(value: Buffer | string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
-function assertBoundedAbsolutePath(
-  value: unknown,
-  field: string,
-): asserts value is string {
-  if (
-    typeof value !== "string" ||
-    !isAbsolute(value) ||
-    value.includes("\0") ||
-    Buffer.byteLength(value) > PROMOTION_TREE_MAX_PATH_BYTES
-  ) {
-    throw new Error(
-      `promotion receipt ${field} must be a bounded absolute path`,
-    );
+function assertAbsolutePath(value: unknown, field: string): asserts value is string {
+  if (typeof value !== "string" || !isAbsolute(value) || value.includes("\0")) {
+    throw new Error(`promotion receipt ${field} must be an absolute path`);
   }
 }
 
-function assertBoundedString(
-  value: unknown,
-  field: string,
-  maxBytes: number,
-): asserts value is string {
-  if (
-    typeof value !== "string" ||
-    value.length === 0 ||
-    value.includes("\0") ||
-    Buffer.byteLength(value) > maxBytes
-  ) {
+function assertText(value: unknown, field: string): asserts value is string {
+  if (typeof value !== "string" || value.length === 0 || value.includes("\0")) {
     throw new Error(`promotion receipt ${field} is invalid`);
   }
 }
 
-function assertBoundedCount(
-  value: unknown,
-  field: string,
-  maximum: number,
-): asserts value is number {
-  if (
-    !Number.isSafeInteger(value) ||
-    (value as number) < 0 ||
-    (value as number) > maximum
-  ) {
-    throw new Error(`promotion receipt ${field} is outside its budget`);
+function assertCount(value: unknown, field: string): asserts value is number {
+  if (!Number.isSafeInteger(value) || (value as number) < 0) {
+    throw new Error(`promotion receipt ${field} is not a count`);
   }
 }
 
@@ -151,13 +115,13 @@ function assertPromotionReceipt(
   if (record["schemaVersion"] !== 1 || record["smoke"] !== "passed") {
     throw new Error("promotion receipt schema or smoke result is invalid");
   }
-  assertBoundedAbsolutePath(record["artifact"], "artifact");
-  assertBoundedAbsolutePath(record["nodeExecutable"], "nodeExecutable");
-  assertBoundedAbsolutePath(record["installedPrefix"], "installedPrefix");
-  assertBoundedAbsolutePath(record["cliPath"], "cliPath");
-  assertBoundedAbsolutePath(record["packageRoot"], "packageRoot");
-  assertBoundedString(record["version"], "version", 128);
-  assertBoundedString(record["nodeVersion"], "nodeVersion", 128);
+  assertAbsolutePath(record["artifact"], "artifact");
+  assertAbsolutePath(record["nodeExecutable"], "nodeExecutable");
+  assertAbsolutePath(record["installedPrefix"], "installedPrefix");
+  assertAbsolutePath(record["cliPath"], "cliPath");
+  assertAbsolutePath(record["packageRoot"], "packageRoot");
+  assertText(record["version"], "version");
+  assertText(record["nodeVersion"], "nodeVersion");
   if (!NODE_VERSION_RE.test(record["nodeVersion"])) {
     throw new Error("promotion receipt nodeVersion is invalid");
   }
@@ -175,21 +139,9 @@ function assertPromotionReceipt(
       "promotion receipt contains an invalid digest or source commit",
     );
   }
-  assertBoundedCount(
-    record["installedTreeEntries"],
-    "installedTreeEntries",
-    PROMOTION_TREE_MAX_ENTRIES,
-  );
-  assertBoundedCount(
-    record["installedTreeFiles"],
-    "installedTreeFiles",
-    PROMOTION_TREE_MAX_ENTRIES,
-  );
-  assertBoundedCount(
-    record["installedTreeBytes"],
-    "installedTreeBytes",
-    PROMOTION_TREE_MAX_BYTES,
-  );
+  assertCount(record["installedTreeEntries"], "installedTreeEntries");
+  assertCount(record["installedTreeFiles"], "installedTreeFiles");
+  assertCount(record["installedTreeBytes"], "installedTreeBytes");
   if (record["installedTreeFiles"] > record["installedTreeEntries"]) {
     throw new Error("promotion receipt file count exceeds entry count");
   }
@@ -226,181 +178,32 @@ export function encodePromotionReceipt(receipt: PromotionReceipt): Buffer {
 }
 
 export function promotionReceiptDigest(receiptBytes: Buffer): string {
-  if (receiptBytes.byteLength > PROMOTION_RECEIPT_MAX_BYTES) {
-    throw new Error("promotion receipt exceeds its byte budget");
-  }
   return sha256(receiptBytes);
 }
 
-function sameOpenedFile(expected: Stats, observed: Stats): boolean {
-  return (
-    observed.isFile() &&
-    observed.dev === expected.dev &&
-    observed.ino === expected.ino &&
-    observed.size === expected.size
-  );
-}
-
-function sameEntryMetadata(before: Stats, after: Stats): boolean {
-  return (
-    before.dev === after.dev &&
-    before.ino === after.ino &&
-    before.mode === after.mode &&
-    before.size === after.size &&
-    before.mtimeMs === after.mtimeMs &&
-    before.ctimeMs === after.ctimeMs
-  );
-}
-
-function openRegularFile(
-  path: string,
-  maximumBytes: number,
-  expectedStat?: Stats,
-): {
-  fd: number;
-  stat: Stats;
-} {
-  const expected = lstatSync(path);
-  if (!expected.isFile()) throw new Error(`not a regular file: ${path}`);
-  if (
-    expectedStat !== undefined &&
-    !sameEntryMetadata(expectedStat, expected)
-  ) {
-    throw new Error(`file changed before hashing: ${path}`);
-  }
-  if (expected.size > maximumBytes) {
-    throw new Error(`file exceeds byte budget: ${path}`);
-  }
+/** Feed a regular file to `hash` a buffer at a time; symlinks are refused. */
+function hashRegularFile(path: string, hash: Hash, buffer: Buffer): number {
+  if (!lstatSync(path).isFile()) throw new Error(`not a regular file: ${path}`);
   const noFollow = process.platform === "win32" ? 0 : constants.O_NOFOLLOW;
   const fd = openSync(path, constants.O_RDONLY | noFollow);
-  const observed = fstatSync(fd);
-  if (!sameOpenedFile(expected, observed)) {
-    closeSync(fd);
-    throw new Error(`file changed while opening: ${path}`);
-  }
-  return { fd, stat: observed };
-}
-
-function assertUnchangedAfterRead(
-  path: string,
-  before: Stats,
-  after: Stats,
-  bytesRead: number,
-): void {
-  if (
-    !after.isFile() ||
-    before.dev !== after.dev ||
-    before.ino !== after.ino ||
-    before.size !== after.size ||
-    before.mtimeMs !== after.mtimeMs ||
-    before.ctimeMs !== after.ctimeMs ||
-    bytesRead !== before.size
-  ) {
-    throw new Error(`file changed while hashing: ${path}`);
-  }
-}
-
-function hashOpenedRegularFile(
-  path: string,
-  maximumBytes: number,
-  hash: Hash,
-  buffer: Buffer,
-  expectedStat?: Stats,
-): number {
-  const opened = openRegularFile(path, maximumBytes, expectedStat);
-  let bytesRead = 0;
+  let bytes = 0;
   try {
-    while (bytesRead < opened.stat.size) {
-      const count = readSync(
-        opened.fd,
-        buffer,
-        0,
-        Math.min(buffer.byteLength, opened.stat.size - bytesRead),
-        null,
-      );
-      if (count === 0) break;
-      bytesRead += count;
+    for (;;) {
+      const count = readSync(fd, buffer, 0, buffer.byteLength, null);
+      if (count === 0) return bytes;
+      bytes += count;
       hash.update(buffer.subarray(0, count));
     }
-    const extra = readSync(opened.fd, buffer, 0, 1, null);
-    if (extra !== 0) throw new Error(`file grew while hashing: ${path}`);
-    assertUnchangedAfterRead(
-      path,
-      opened.stat,
-      fstatSync(opened.fd),
-      bytesRead,
-    );
-    return bytesRead;
   } finally {
-    closeSync(opened.fd);
+    closeSync(fd);
   }
 }
 
-/** Hash one regular file without ever retaining its content in memory. */
-export function digestRegularFileBounded(
-  path: string,
-  maximumBytes = PROMOTION_ARTIFACT_MAX_BYTES,
-): { digest: string; bytes: number } {
-  if (!Number.isSafeInteger(maximumBytes) || maximumBytes < 0) {
-    throw new Error(
-      "file hash byte budget must be a non-negative safe integer",
-    );
-  }
+/** Hash one regular file without holding its content in memory. */
+export function digestRegularFile(path: string): { digest: string; bytes: number } {
   const hash = createHash("sha256");
-  const bytes = hashOpenedRegularFile(
-    path,
-    maximumBytes,
-    hash,
-    Buffer.allocUnsafe(STREAM_BUFFER_BYTES),
-  );
+  const bytes = hashRegularFile(path, hash, Buffer.allocUnsafe(STREAM_BUFFER_BYTES));
   return { digest: hash.digest("hex"), bytes };
-}
-
-function readRegularFileBounded(path: string, maximumBytes: number): Buffer {
-  const opened = openRegularFile(path, maximumBytes);
-  const bytes = Buffer.alloc(opened.stat.size);
-  let bytesRead = 0;
-  try {
-    while (bytesRead < opened.stat.size) {
-      const count = readSync(
-        opened.fd,
-        bytes,
-        bytesRead,
-        Math.min(STREAM_BUFFER_BYTES, opened.stat.size - bytesRead),
-        null,
-      );
-      if (count === 0) break;
-      bytesRead += count;
-    }
-    const extra = Buffer.allocUnsafe(1);
-    if (readSync(opened.fd, extra, 0, 1, null) !== 0) {
-      throw new Error(`file grew while reading: ${path}`);
-    }
-    assertUnchangedAfterRead(
-      path,
-      opened.stat,
-      fstatSync(opened.fd),
-      bytesRead,
-    );
-    return bytes;
-  } finally {
-    closeSync(opened.fd);
-  }
-}
-
-function assertRelativePathBudget(
-  relativePath: string,
-  pathBytes: number,
-): number {
-  const bytes = Buffer.byteLength(relativePath);
-  if (bytes === 0 || bytes > PROMOTION_TREE_MAX_PATH_BYTES) {
-    throw new Error(`installed-tree path exceeds budget: ${relativePath}`);
-  }
-  const next = pathBytes + bytes;
-  if (next > PROMOTION_TREE_MAX_TOTAL_PATH_BYTES) {
-    throw new Error("installed-tree cumulative path budget exceeded");
-  }
-  return next;
 }
 
 function canonicalRelative(root: string, path: string): string {
@@ -412,8 +215,8 @@ function canonicalRelative(root: string, path: string): string {
 }
 
 /**
- * Digest the installed global prefix with hard entry, path, depth, per-file,
- * and aggregate byte budgets. The receipt file is the sole exclusion, so its
+ * Digest every entry of the installed global prefix: names, sizes, link
+ * targets and file content. The receipt file is the sole exclusion, so its
  * own write cannot invalidate the tree it attests.
  */
 export function digestPromotionInstalledTree(
@@ -426,33 +229,19 @@ export function digestPromotionInstalledTree(
   const hash = createHash("sha256");
   hash.update("echo-context-installed-tree-v1\0");
   const buffer = Buffer.allocUnsafe(STREAM_BUFFER_BYTES);
-  const state = { entries: 0, files: 0, bytes: 0, pathBytes: 0 };
+  const state = { entries: 0, files: 0, bytes: 0 };
 
-  const visit = (directory: string, depth: number): void => {
-    if (depth > PROMOTION_TREE_MAX_DEPTH) {
-      throw new Error(`installed-tree depth exceeds budget: ${directory}`);
-    }
-    const directoryBefore = lstatSync(directory);
-    if (!directoryBefore.isDirectory()) {
-      throw new Error(`installed-tree directory changed type: ${directory}`);
-    }
-    const dir = opendirSync(directory);
+  const visit = (directory: string): void => {
     const names: string[] = [];
+    const dir = opendirSync(directory);
     try {
       for (;;) {
         const entry = dir.readSync();
         if (entry === null) break;
-        const path = join(directory, entry.name);
-        const relativePath = canonicalRelative(root, path);
-        if (relativePath === PROMOTION_RECEIPT_RELATIVE_PATH) continue;
-        state.entries += 1;
-        if (state.entries > PROMOTION_TREE_MAX_ENTRIES) {
-          throw new Error("installed-tree entry budget exceeded");
+        if (canonicalRelative(root, join(directory, entry.name)) === PROMOTION_RECEIPT_RELATIVE_PATH) {
+          continue;
         }
-        state.pathBytes = assertRelativePathBudget(
-          relativePath,
-          state.pathBytes,
-        );
+        state.entries += 1;
         names.push(entry.name);
       }
     } finally {
@@ -466,28 +255,12 @@ export function digestPromotionInstalledTree(
       const stat = lstatSync(path);
       if (stat.isDirectory()) {
         hash.update(`D\0${relativePath}\0`);
-        visit(path, depth + 1);
+        visit(path);
         continue;
       }
       if (stat.isSymbolicLink()) {
         const target = readlinkSync(path);
-        const symlinkAfter = lstatSync(path);
-        if (
-          !symlinkAfter.isSymbolicLink() ||
-          !sameEntryMetadata(stat, symlinkAfter)
-        ) {
-          throw new Error(
-            `installed-tree symlink changed while hashing: ${relativePath}`,
-          );
-        }
-        const targetBytes = Buffer.byteLength(target);
-        if (targetBytes > PROMOTION_TREE_MAX_PATH_BYTES) {
-          throw new Error(
-            `installed-tree symlink target exceeds budget: ${relativePath}`,
-          );
-        }
-        const resolvedTarget = realpathSync(path);
-        const relativeTarget = relative(root, resolvedTarget);
+        const relativeTarget = relative(root, realpathSync(path));
         if (
           relativeTarget === ".." ||
           relativeTarget.startsWith(`..${sep}`) ||
@@ -498,43 +271,19 @@ export function digestPromotionInstalledTree(
           );
         }
         state.files += 1;
-        hash.update(`L\0${relativePath}\0${targetBytes}\0${target}`);
+        hash.update(`L\0${relativePath}\0${Buffer.byteLength(target)}\0${target}`);
         continue;
       }
       if (!stat.isFile()) {
         throw new Error(`unsupported installed-tree entry: ${path}`);
       }
-      if (stat.size > PROMOTION_TREE_MAX_FILE_BYTES) {
-        throw new Error(
-          `installed-tree file exceeds byte budget: ${relativePath}`,
-        );
-      }
-      if (state.bytes + stat.size > PROMOTION_TREE_MAX_BYTES) {
-        throw new Error("installed-tree aggregate byte budget exceeded");
-      }
       state.files += 1;
       hash.update(`F\0${relativePath}\0${stat.size}\0`);
-      const observedBytes = hashOpenedRegularFile(
-        path,
-        PROMOTION_TREE_MAX_FILE_BYTES,
-        hash,
-        buffer,
-        stat,
-      );
-      state.bytes += observedBytes;
-    }
-    const directoryAfter = lstatSync(directory);
-    if (
-      !directoryAfter.isDirectory() ||
-      !sameEntryMetadata(directoryBefore, directoryAfter)
-    ) {
-      throw new Error(
-        `installed-tree directory changed while hashing: ${directory}`,
-      );
+      state.bytes += hashRegularFile(path, hash, buffer);
     }
   };
 
-  visit(root, 0);
+  visit(root);
   return {
     digest: hash.digest("hex"),
     entries: state.entries,
@@ -608,10 +357,10 @@ export function verifyPromotionReceipt(input: {
   const artifact = verifyRuntimeArtifact(input.startPath);
   const packageRoot = realpathSync(artifact.packageRoot);
   const located = promotionReceiptPathForPackageRoot(packageRoot);
-  const receiptBytes = readRegularFileBounded(
-    located.receiptPath,
-    PROMOTION_RECEIPT_MAX_BYTES,
-  );
+  if (!lstatSync(located.receiptPath).isFile()) {
+    throw new Error(`promotion receipt is not a regular file: ${located.receiptPath}`);
+  }
+  const receiptBytes = readFileSync(located.receiptPath);
   const receiptDigest = promotionReceiptDigest(receiptBytes);
   if (receiptDigest !== input.expectedPromotionReceiptDigest) {
     throw new Error(
@@ -654,10 +403,7 @@ export function verifyPromotionReceipt(input: {
   }
   const artifactPath = realpathSync(receipt.artifact);
   assertRealPath(receipt.artifact, artifactPath, "artifact");
-  const artifactFile = digestRegularFileBounded(
-    artifactPath,
-    PROMOTION_ARTIFACT_MAX_BYTES,
-  );
+  const artifactFile = digestRegularFile(artifactPath);
   if (artifactFile.digest !== receipt.artifactSha256) {
     throw new Error("promotion receipt package tarball digest mismatch");
   }

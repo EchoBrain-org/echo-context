@@ -333,7 +333,7 @@ try {
   await stopDaemon();
   const installedTree = imported.digestPromotionInstalledTree(prefix);
   const artifactPath = realpathSync(artifact);
-  const artifactSha256 = imported.digestRegularFileBounded(artifactPath).digest;
+  const artifactSha256 = imported.digestRegularFile(artifactPath).digest;
   const promotionReceipt = {
     schemaVersion: 1,
     artifact: artifactPath,

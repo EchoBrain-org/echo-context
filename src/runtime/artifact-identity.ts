@@ -2,10 +2,6 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
-const MAX_MANIFEST_FILES = 4096;
-const MAX_MANIFEST_FILE_BYTES = 32 * 1024 * 1024;
-const MAX_MANIFEST_TOTAL_BYTES = 256 * 1024 * 1024;
-export const ARTIFACT_MANIFEST_MAX_BYTES = 4 * 1024 * 1024;
 const SHA256_RE = /^[a-f0-9]{64}$/;
 
 interface ArtifactManifestEntry {
@@ -63,11 +59,6 @@ export function verifyRuntimeArtifact(startPath: string): {
       `runtime artifact manifest is not a regular file: ${manifestPath}`,
     );
   }
-  if (manifestStat.size > ARTIFACT_MANIFEST_MAX_BYTES) {
-    throw new Error(
-      `runtime artifact manifest exceeds byte budget: ${manifestStat.size} > ${ARTIFACT_MANIFEST_MAX_BYTES}`,
-    );
-  }
   const manifest = JSON.parse(
     readFileSync(manifestPath, "utf8"),
   ) as ArtifactManifest;
@@ -77,7 +68,6 @@ export function verifyRuntimeArtifact(startPath: string): {
     !/^[a-f0-9]{40}$/.test(manifest.sourceCommit) ||
     !Array.isArray(manifest.files) ||
     manifest.files.length === 0 ||
-    manifest.files.length > MAX_MANIFEST_FILES ||
     !SHA256_RE.test(manifest.digest)
   ) {
     throw new Error(`invalid runtime artifact manifest: ${manifestPath}`);
@@ -87,7 +77,6 @@ export function verifyRuntimeArtifact(startPath: string): {
     throw new Error("runtime artifact manifest digest mismatch");
   }
 
-  let totalBytes = 0;
   let previousPath = "";
   for (const entry of manifest.files) {
     if (
@@ -97,7 +86,6 @@ export function verifyRuntimeArtifact(startPath: string): {
       entry.path <= previousPath ||
       !Number.isSafeInteger(entry.bytes) ||
       entry.bytes < 0 ||
-      entry.bytes > MAX_MANIFEST_FILE_BYTES ||
       !SHA256_RE.test(entry.sha256)
     ) {
       throw new Error(`invalid runtime artifact entry: ${String(entry.path)}`);
@@ -112,12 +100,6 @@ export function verifyRuntimeArtifact(startPath: string): {
     const stat = statSync(filePath);
     if (!stat.isFile() || stat.size !== entry.bytes) {
       throw new Error(`runtime artifact size mismatch: ${entry.path}`);
-    }
-    totalBytes += stat.size;
-    if (totalBytes > MAX_MANIFEST_TOTAL_BYTES) {
-      throw new Error(
-        "runtime artifact exceeds total verification byte budget",
-      );
     }
     if (sha256(readFileSync(filePath)) !== entry.sha256) {
       throw new Error(`runtime artifact content mismatch: ${entry.path}`);
