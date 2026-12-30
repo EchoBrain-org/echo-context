@@ -13,6 +13,7 @@ import { createConnection } from 'node:net';
 import { dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { atomicWrite } from '../echo-home/adapters/atomic-write.js';
+import { CAPTURE_OPTIONS } from '../context-adapters/registry.js';
 import type { ContextRuntimeConfig } from './config.js';
 import { ECHO_CONTEXT_VERSION } from '../version.js';
 import { assertWalFitsDatabase } from '../storage/wal-fit.js';
@@ -493,10 +494,14 @@ function environmentEntries(config: ContextRuntimeConfig): Array<[string, string
     ['ECHO_CONTEXT_DB_PATH', config.dbPath],
     ['ECHO_CONTEXT_HOST', config.host],
     ['ECHO_CONTEXT_PORT', String(config.port)],
-    ['ECHO_CONTEXT_CAPTURE_CODEX', String(config.capture.codex)],
-    ['ECHO_CONTEXT_CAPTURE_CLAUDE', String(config.capture.claudeCode)],
-    ['ECHO_CONTEXT_CODEX_SESSIONS_DIR', config.capture.codexSessionsDir],
-    ['ECHO_CONTEXT_CLAUDE_PROJECTS_DIR', config.capture.claudeProjectsDir],
+    ...CAPTURE_OPTIONS.map((capture): [string, string] => [
+      capture.toggleEnv,
+      String(config.capture[capture.app]?.enabled ?? false),
+    ]),
+    ...CAPTURE_OPTIONS.map((capture): [string, string] => [
+      capture.directoryEnv,
+      config.capture[capture.app]?.directory ?? '',
+    ]),
   ];
   if (config.identity.instanceNonce !== null) {
     entries.push(['ECHO_CONTEXT_INSTANCE_NONCE', config.identity.instanceNonce]);

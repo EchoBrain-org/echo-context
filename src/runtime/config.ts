@@ -1,15 +1,15 @@
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { CAPTURE_OPTIONS } from '../context-adapters/registry.js';
 
 export const DEFAULT_CONTEXT_PORT = 38478;
 export const DEFAULT_CONTEXT_HOST = '127.0.0.1';
 
-export interface CaptureRuntimeConfig {
-  codex: boolean;
-  claudeCode: boolean;
-  codexSessionsDir: string;
-  claudeProjectsDir: string;
-}
+/** Per capturing provider, by its app name: whether it is captured, and
+ * from which folder. */
+export type CaptureRuntimeConfig = Readonly<
+  Record<string, { readonly enabled: boolean; readonly directory: string }>
+>;
 
 export interface ContextRuntimeConfig {
   home: string;
@@ -66,16 +66,17 @@ export function resolveContextRuntimeConfig(
     dbPath,
     host,
     port: readPort(env),
-    capture: {
-      codex: readBoolean(env, 'ECHO_CONTEXT_CAPTURE_CODEX', true),
-      claudeCode: readBoolean(env, 'ECHO_CONTEXT_CAPTURE_CLAUDE', true),
-      codexSessionsDir: resolve(
-        env['ECHO_CONTEXT_CODEX_SESSIONS_DIR'] ?? join(userHome, '.codex', 'sessions'),
-      ),
-      claudeProjectsDir: resolve(
-        env['ECHO_CONTEXT_CLAUDE_PROJECTS_DIR'] ?? join(userHome, '.claude', 'projects'),
-      ),
-    },
+    capture: Object.fromEntries(
+      CAPTURE_OPTIONS.map((option) => [
+        option.app,
+        {
+          enabled: readBoolean(env, option.toggleEnv, true),
+          directory: resolve(
+            env[option.directoryEnv] ?? join(userHome, ...option.defaultDirectory),
+          ),
+        },
+      ]),
+    ),
     identity: {
       instanceNonce: env['ECHO_CONTEXT_INSTANCE_NONCE'] ?? null,
       artifactDigest: env['ECHO_CONTEXT_ARTIFACT_DIGEST'] ?? null,

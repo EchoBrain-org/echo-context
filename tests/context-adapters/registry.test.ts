@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { CLAUDE_CODE_APP, CODEX_APP } from '../../src/capture/provider-apps.js';
 import {
+  CAPTURE_OPTIONS,
   captureAdapterStatus,
   createCaptureAdapterRegistrations,
   getNormalizationAdapterRegistry,
@@ -11,10 +12,8 @@ import {
 import type { CaptureRuntimeConfig } from '../../src/runtime/config.js';
 
 const CONFIG: CaptureRuntimeConfig = {
-  codex: true,
-  claudeCode: false,
-  codexSessionsDir: '/tmp/codex-sessions',
-  claudeProjectsDir: '/tmp/claude-projects',
+  codex: { enabled: true, directory: '/tmp/codex-sessions' },
+  claude_code: { enabled: false, directory: '/tmp/claude-projects' },
 };
 
 describe('the provider definitions', () => {
@@ -33,6 +32,33 @@ describe('the provider definitions', () => {
     expect(captureAdapterStatus(captures)).toEqual({ codex: true, claude_code: false });
     const priorities = PROVIDERS.flatMap((provider) => provider.capture?.startup_priority ?? []);
     expect(new Set(priorities).size).toBe(priorities.length);
+  });
+
+  it('spell each capturing provider\'s flags, environment names and default folder', () => {
+    expect(
+      CAPTURE_OPTIONS.map((option) => ({ ...option, start: undefined })),
+    ).toEqual([
+      {
+        app: 'codex',
+        start: undefined,
+        enableFlag: '--capture-codex',
+        disableFlag: '--no-capture-codex',
+        toggleEnv: 'ECHO_CONTEXT_CAPTURE_CODEX',
+        directoryFlag: '--codex-sessions-dir',
+        directoryEnv: 'ECHO_CONTEXT_CODEX_SESSIONS_DIR',
+        defaultDirectory: ['.codex', 'sessions'],
+      },
+      {
+        app: 'claude_code',
+        start: undefined,
+        enableFlag: '--capture-claude',
+        disableFlag: '--no-capture-claude',
+        toggleEnv: 'ECHO_CONTEXT_CAPTURE_CLAUDE',
+        directoryFlag: '--claude-projects-dir',
+        directoryEnv: 'ECHO_CONTEXT_CLAUDE_PROJECTS_DIR',
+        defaultDirectory: ['.claude', 'projects'],
+      },
+    ]);
   });
 
   it('give the tool descriptions their list of app names', () => {

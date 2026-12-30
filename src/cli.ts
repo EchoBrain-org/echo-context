@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { fileURLToPath } from 'node:url';
+import { CAPTURE_OPTIONS } from './context-adapters/registry.js';
 import { assertOptions } from './runtime/cli-options.js';
 import { resolveContextRuntimeConfig } from './runtime/config.js';
 import { runContextDaemon } from './runtime/context-runtime.js';
@@ -35,16 +36,11 @@ function has(args: readonly string[], name: string): boolean {
 }
 
 const RUNTIME_VALUE_OPTIONS = ['--home', '--db', '--host', '--port'] as const;
-const CAPTURE_VALUE_OPTIONS = [
-  '--codex-sessions-dir',
-  '--claude-projects-dir',
-] as const;
-const CAPTURE_FLAG_OPTIONS = [
-  '--capture-codex',
-  '--no-capture-codex',
-  '--capture-claude',
-  '--no-capture-claude',
-] as const;
+const CAPTURE_VALUE_OPTIONS = CAPTURE_OPTIONS.map((capture) => capture.directoryFlag);
+const CAPTURE_FLAG_OPTIONS = CAPTURE_OPTIONS.flatMap((capture) => [
+  capture.enableFlag,
+  capture.disableFlag,
+]);
 
 function applyToggle(
   args: readonly string[],
@@ -94,20 +90,15 @@ function configEnvironment(args: readonly string[]): NodeJS.ProcessEnv {
   const db = option(args, '--db');
   const host = option(args, '--host');
   const port = option(args, '--port');
-  const codexSessionsDir = option(args, '--codex-sessions-dir');
-  const claudeProjectsDir = option(args, '--claude-projects-dir');
   if (home !== undefined) env['ECHO_CONTEXT_HOME'] = home;
   if (db !== undefined) env['ECHO_CONTEXT_DB_PATH'] = db;
   if (host !== undefined) env['ECHO_CONTEXT_HOST'] = host;
   if (port !== undefined) env['ECHO_CONTEXT_PORT'] = port;
-  if (codexSessionsDir !== undefined) {
-    env['ECHO_CONTEXT_CODEX_SESSIONS_DIR'] = codexSessionsDir;
+  for (const capture of CAPTURE_OPTIONS) {
+    const directory = option(args, capture.directoryFlag);
+    if (directory !== undefined) env[capture.directoryEnv] = directory;
+    applyToggle(args, env, capture.enableFlag, capture.disableFlag, capture.toggleEnv);
   }
-  if (claudeProjectsDir !== undefined) {
-    env['ECHO_CONTEXT_CLAUDE_PROJECTS_DIR'] = claudeProjectsDir;
-  }
-  applyToggle(args, env, '--capture-codex', '--no-capture-codex', 'ECHO_CONTEXT_CAPTURE_CODEX');
-  applyToggle(args, env, '--capture-claude', '--no-capture-claude', 'ECHO_CONTEXT_CAPTURE_CLAUDE');
   return env;
 }
 
@@ -124,8 +115,8 @@ Usage:
   echo-context version
 
 Runtime options: --home PATH --db PATH --host LOOPBACK_HOST --port PORT
-Capture options: --[no-]capture-codex --[no-]capture-claude
-  --codex-sessions-dir PATH --claude-projects-dir PATH
+Capture options: ${CAPTURE_OPTIONS.map((capture) => capture.enableFlag.replace('--', '--[no-]')).join(' ')}
+  ${CAPTURE_OPTIONS.map((capture) => `${capture.directoryFlag} PATH`).join(' ')}
 `;
 }
 

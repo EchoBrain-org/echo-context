@@ -7,8 +7,11 @@ describe('context runtime configuration', () => {
     expect(config.host).toBe('127.0.0.1');
     expect(config.port).toBe(38478);
     expect(config.dbPath).toContain('.echo-context');
-    expect(config.capture.codex).toBe(true);
-    expect(config.capture.claudeCode).toBe(true);
+    expect(Object.keys(config.capture).sort()).toEqual(['claude_code', 'codex']);
+    expect(config.capture['codex']).toMatchObject({ enabled: true });
+    expect(config.capture['codex']?.directory).toMatch(/\.codex\/sessions$/);
+    expect(config.capture['claude_code']).toMatchObject({ enabled: true });
+    expect(config.capture['claude_code']?.directory).toMatch(/\.claude\/projects$/);
     expect(config.capture).not.toHaveProperty('cursor');
     expect(JSON.stringify(config)).not.toMatch(/slack|coord|backlog|enrich/i);
   });
