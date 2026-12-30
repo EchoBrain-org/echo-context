@@ -4,7 +4,6 @@ import { isNonEmptyString } from "../../guards.js";
 import { createLogger } from "../../logging/index.js";
 import type { Storage } from "../../storage/interface.js";
 import { probeGitState, scrubOriginUrlCredentials } from "../git-state.js";
-import { SOURCE_APP_FIELD } from "../../source-app.js";
 import {
   classifyCodexObservation,
   classifyContextInitiator,
@@ -1915,13 +1914,12 @@ async function parseCodexPage(
   };
 }
 
-/** A turn's metadata, in the key order it is stored in. */
+/** What is stored of a turn, in the key order it is stored in. */
 async function codexMetadata(
   turn: CodexTurn,
   turnIndex: number,
 ): Promise<Record<string, unknown>> {
   const metadata: Record<string, unknown> = {
-    [SOURCE_APP_FIELD]: CODEX_APP,
     session_id: turn.session_id,
     turn_index: turnIndex,
     mtime: turn.mtime,

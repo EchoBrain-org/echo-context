@@ -3,6 +3,7 @@ import {
   projectKeyForCanonicalRoot,
   resolveCanonicalRoot,
 } from "../../project-identity.js";
+import { SOURCE_APP_FIELD } from "../../source-app.js";
 import type { Storage } from "../../storage/interface.js";
 import { createExtractorFilesystemPolicy } from "../pipeline.js";
 import {
@@ -96,8 +97,45 @@ export interface JsonlProvider<
     path: string,
     start: JsonlPageStart<Open, Session>,
   ) => Promise<JsonlPage<Turn, Open, Session>>;
-  /** A turn's metadata, in the key order it is stored in. */
+  /** What the provider says of a turn, in the key order it is stored in. */
   metadata: (turn: Turn, turnIndex: number) => Promise<Record<string, unknown>>;
+}
+
+/** What is stored with a turn: its provider's app, what the provider says
+ * of the turn, the project of the directory it ran in, and which re-read
+ * and which part of a record it is. */
+async function turnMetadata(
+  app: string,
+  described: Record<string, unknown>,
+  projects: Map<string, RememberedProject>,
+  generation: number,
+  partsAfter: number | undefined,
+): Promise<Record<string, unknown>> {
+  const metadata: Record<string, unknown> = { [SOURCE_APP_FIELD]: app };
+  for (const [key, value] of Object.entries(described)) {
+    metadata[key] = value;
+    // The project follows the directory it was resolved from.
+    if (key === "repo_root" && typeof value === "string") {
+      Object.assign(metadata, await projectIdentityOf(projects, value));
+    }
+  }
+  if (generation > 0) metadata["source_generation"] = generation;
+  if (partsAfter !== undefined) metadata["parts_after"] = partsAfter;
+  return metadata;
+}
+
+/** Where a turn sits in its file. A first read keys the turn's event by
+ * it, so a page read again after a crash stores nothing twice. */
+function turnPosition(
+  path: string,
+  turn: JsonlTurn<unknown>,
+): (string | number)[] {
+  const position = [path, turn.session_id, turn.byte_offset];
+  // Parts of one record share its segment's end offset.
+  if (turn.parts_after !== undefined) {
+    position.push(`parts-after:${turn.parts_after}`);
+  }
+  return position;
 }
 
 /** A place in one file a read can resume from. */
@@ -530,27 +568,13 @@ export async function startJsonlExtractor<
             snapshot.first_offset,
             turn.byte_offset,
           );
-          const metadata: Record<string, unknown> = {};
-          for (const [key, value] of Object.entries(
+          const metadata = await turnMetadata(
+            app,
             await provider.metadata(turn, nextTurnIndex),
-          )) {
-            metadata[key] = value;
-            // The project follows the directory it was resolved from.
-            if (key === "repo_root" && typeof value === "string") {
-              Object.assign(metadata, await projectIdentityOf(projects, value));
-            }
-          }
-          const dedupeParts: (string | number)[] = [
-            path,
-            turn.session_id,
-            turn.byte_offset,
-          ];
-          if (generation > 0) metadata["source_generation"] = generation;
-          // Parts of one record share its segment's end offset.
-          if (turn.parts_after !== undefined) {
-            dedupeParts.push(`parts-after:${turn.parts_after}`);
-            metadata["parts_after"] = turn.parts_after;
-          }
+            projects,
+            generation,
+            turn.parts_after,
+          );
           log.info("candidate", {
             session_id: turn.session_id,
             turn_index: nextTurnIndex,
@@ -562,7 +586,7 @@ export async function startJsonlExtractor<
             () =>
               storeJsonlTurn({
                 extractor: provider.dedupePrefix,
-                position: dedupeParts,
+                position: turnPosition(path, turn),
                 generation,
                 candidate: {
                   source: `fs:${path}`,

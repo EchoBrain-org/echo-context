@@ -5,7 +5,6 @@ import { createLogger } from "../../logging/index.js";
 import { isValidLogicalTurnId } from "../../normalize/logical-turn-id.js";
 import type { Storage } from "../../storage/interface.js";
 import { probeGitState, readBranch } from "../git-state.js";
-import { SOURCE_APP_FIELD } from "../../source-app.js";
 import {
   classifyContextInitiator,
   type ContextInitiator,
@@ -798,13 +797,12 @@ function matchToolCalls(
   return calls;
 }
 
-/** A turn's metadata, in the key order it is stored in. */
+/** What is stored of a turn, in the key order it is stored in. */
 async function claudeCodeMetadata(
   turn: ClaudeCodeTurn,
   turnIndex: number,
 ): Promise<Record<string, unknown>> {
   const metadata: Record<string, unknown> = {
-    [SOURCE_APP_FIELD]: CLAUDE_CODE_APP,
     project: turn.project,
     session_id: turn.session_id,
     turn_index: turnIndex,
