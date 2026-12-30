@@ -121,6 +121,34 @@ interface Entry<Open, Session> extends Position<Open, Session> {
 
 type Changed = Extract<JsonlCheckpointProofResult, { status: "changed" }>;
 
+interface RememberedProject {
+  identity: { canonical_root: string; project_key: string };
+  until: number;
+}
+
+const PROJECT_IDENTITY_MS = 60_000;
+
+/** The project of a working directory. Resolving it runs `git`, so it is
+ * remembered for every session file that ran there, and only for a minute:
+ * a directory can become a repository after its first turn. */
+async function projectIdentityOf(
+  remembered: Map<string, RememberedProject>,
+  observedRoot: string,
+): Promise<RememberedProject["identity"]> {
+  const known = remembered.get(observedRoot);
+  if (known !== undefined && known.until > Date.now()) return known.identity;
+  const canonicalRoot = await resolveCanonicalRoot(observedRoot);
+  const identity = {
+    canonical_root: canonicalRoot,
+    project_key: projectKeyForCanonicalRoot(canonicalRoot),
+  };
+  remembered.set(observedRoot, {
+    identity,
+    until: Date.now() + PROJECT_IDENTITY_MS,
+  });
+  return identity;
+}
+
 /** Reads, stores and checkpoints one provider's session files.
  *
  * One pass over a file: prove the checkpoint still describes the file, and
@@ -142,6 +170,7 @@ export async function startJsonlExtractor<
   // A hot cache only. Durable progress is the checkpoint table, one file at
   // a time.
   const entries = createBoundedResourceCache<Entry<Open, Session>>();
+  const projects = createBoundedResourceCache<RememberedProject>();
 
   function positionOf(
     at: Position<Open, Session>,
@@ -412,21 +441,6 @@ export async function startJsonlExtractor<
   /** Resolves true when it replayed an interrupted page, which ends where
    * that page did and not where the file does. */
   async function pass(path: string): Promise<boolean> {
-    const projectIdentityCache = createBoundedResourceCache<{
-      canonical_root: string;
-      project_key: string;
-    }>();
-    const projectIdentityFor = async (observedRoot: string) => {
-      const cached = projectIdentityCache.get(observedRoot);
-      if (cached !== undefined) return cached;
-      const canonicalRoot = await resolveCanonicalRoot(observedRoot);
-      const resolved = {
-        canonical_root: canonicalRoot,
-        project_key: projectKeyForCanonicalRoot(canonicalRoot),
-      };
-      projectIdentityCache.set(observedRoot, resolved);
-      return resolved;
-    };
     let cur = await load(path);
     const resumeProof = await prove(path, cur);
     if (resumeProof.status === "unstable") {
@@ -526,7 +540,7 @@ export async function startJsonlExtractor<
             metadata[key] = value;
             // The project follows the directory it was resolved from.
             if (key === "repo_root" && typeof value === "string") {
-              Object.assign(metadata, await projectIdentityFor(value));
+              Object.assign(metadata, await projectIdentityOf(projects, value));
             }
           }
           const dedupeParts: (string | number)[] = [
