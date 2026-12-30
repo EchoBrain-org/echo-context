@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { assertBuildTreeIsPinned } from './pinned-dependencies.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const dist = join(root, 'dist');
@@ -40,6 +41,9 @@ const sourceCommit = git(['rev-parse', '--verify', 'HEAD']);
 if (!/^[a-f0-9]{40}$/.test(sourceCommit)) {
   throw new Error(`invalid source commit: ${sourceCommit}`);
 }
+
+// The dependencies are bundled from this tree, so it must be the pinned one.
+assertBuildTreeIsPinned(root);
 
 rmSync(dist, { recursive: true, force: true });
 

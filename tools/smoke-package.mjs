@@ -16,6 +16,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { differencesFromShrinkwrap, pinnedProductionPackages } from './pinned-dependencies.mjs';
 import { PACKAGE_SMOKE_MARKER, PACKAGE_SMOKE_SESSION } from './package-smoke-fixture.mjs';
 
 const artifactArg = process.argv[2];
@@ -137,10 +138,33 @@ try {
     throw new Error('artifact contains a dormant product capture surface');
   }
 
+  // npm resolves nothing for a dependency the tarball holds, and applies no
+  // shrinkwrap to one it does not, so every pinned package must be inside.
+  const bundled = new Set(listing.split('\n'));
+  const packedShrinkwrap = join(scratch, 'npm-shrinkwrap.json');
+  writeFileSync(
+    packedShrinkwrap,
+    run('/usr/bin/tar', ['-xzOf', artifact, 'package/npm-shrinkwrap.json'], {
+      maxBuffer: 64 * 1024 * 1024,
+    }),
+  );
+  const unbundled = [...pinnedProductionPackages(packedShrinkwrap)]
+    .filter(([path, entry]) => entry.optional !== true && !bundled.has(`package/${path}/package.json`))
+    .map(([path]) => path);
+  if (unbundled.length > 0) {
+    throw new Error(`artifact does not bundle its pinned dependencies: ${unbundled.join(', ')}`);
+  }
+
   run('npm', ['install', '--global', '--prefix', prefix, artifact]);
   run('npm', ['ls', '--global', '--prefix', prefix, '--omit=dev', '--all']);
 
   const packageRoot = join(prefix, 'lib', 'node_modules', 'echo-context');
+  // What runs is what was pinned and tested: compared against the shrinkwrap
+  // the installed package itself carries.
+  const unpinned = differencesFromShrinkwrap(packageRoot, join(packageRoot, 'npm-shrinkwrap.json'));
+  if (unpinned.length > 0) {
+    throw new Error(`installed dependencies differ from the shrinkwrap:\n  ${unpinned.join('\n  ')}`);
+  }
   const packageJson = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8'));
   const seal = JSON.parse(readFileSync(join(packageRoot, 'context-tools.v2.json'), 'utf8'));
   if (seal.schema !== 'context-tools.v2' || seal.count !== seal.tools.length) {
