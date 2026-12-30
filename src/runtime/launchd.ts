@@ -18,6 +18,7 @@ import { atomicWrite } from '../echo-home/adapters/atomic-write.js';
 import type { ContextRuntimeConfig } from './config.js';
 import { ECHO_CONTEXT_VERSION } from '../version.js';
 import { inspectSchemaCompatibility } from '../storage/migrate.js';
+import { assertWalFitsDatabase } from '../storage/wal-fit.js';
 import {
   authorityReceiptPath,
   createAuthorityReceipt,
@@ -677,6 +678,7 @@ function assertContextDatabase(path: string): void {
   if (!existsSync(path)) {
     throw new Error(`context database does not exist: ${path} (run echo-context migrate first)`);
   }
+  assertWalFitsDatabase(path);
   const db = new Database(path, { readonly: true, fileMustExist: true });
   try {
     const migrationsDir = join(

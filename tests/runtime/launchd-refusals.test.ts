@@ -111,4 +111,27 @@ describe('what install and cutover refuse before they change anything', () => {
     expect(fakeLaunchd.running()).toEqual([OLD]);
     expect(existsSync(authorityReceiptPath(scratch.newConfig.home))).toBe(false);
   }, 60_000);
+
+  it('says so when the database it is asked to install on has a log that is not its own', async () => {
+    await scratch.installOld();
+    await scratch.cutover();
+    fakeLaunchd.bootout(NEW);
+    // A log whose only commit counts pages the file does not have.
+    const pageSize = 4_096;
+    const log = Buffer.alloc(32 + 24 + pageSize);
+    log.writeUInt32BE(0x377f0682, 0);
+    log.writeUInt32BE(pageSize, 8);
+    log.writeUInt32BE(1_000_000, 32);
+    log.writeUInt32BE(1_000_000, 36);
+    writeFileSync(`${scratch.newConfig.dbPath}-wal`, log);
+
+    await expect(scratch.installNew()).rejects.toThrow(
+      /context\.db-wal does not belong to this database file/,
+    );
+    expect(fakeLaunchd.running()).toEqual([]);
+
+    rmSync(`${scratch.newConfig.dbPath}-wal`);
+    await scratch.installNew();
+    expect(fakeLaunchd.running()).toEqual([NEW]);
+  }, 60_000);
 });
