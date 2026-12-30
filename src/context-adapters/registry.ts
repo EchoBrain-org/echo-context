@@ -214,10 +214,6 @@ const CAPTURE_ADAPTERS: readonly LiveContextAdapterDefinition[] = Object.freeze(
   ),
 );
 
-export function getContextAdapterRegistry(): readonly BundledContextAdapterDefinition[] {
-  return CONTEXT_ADAPTERS;
-}
-
 export function getNormalizationAdapterRegistry(): readonly AdapterRegistration[] {
   return NORMALIZATION_ADAPTERS;
 }

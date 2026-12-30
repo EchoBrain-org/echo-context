@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { gate, type CandidateEvent } from '../../src/capture/gate.js';
+import { gate } from '../../src/capture/gate.js';
+import type { CandidateEvent } from '../../src/capture/pipeline-core.js';
 import { CAPTURED_SOURCES } from '../../src/capture/sources.js';
 import { resetAllowlist } from '../fixtures/allowlist.js';
 import { captureStdout } from '../fixtures/stdout.js';

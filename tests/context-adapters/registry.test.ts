@@ -7,7 +7,6 @@ import type { ContextAdapterDefinition } from '../../src/context-adapters/contra
 import {
   captureAdapterStatus,
   createCaptureAdapterRegistrations,
-  getContextAdapterRegistry,
   getNormalizationAdapterRegistry,
   validateContextAdapterDefinitions,
 } from '../../src/context-adapters/registry.js';
@@ -62,33 +61,14 @@ function definition(
 }
 
 describe('context adapter registry', () => {
-  it('keeps one stable identity order across definitions and normalization', () => {
-    const expected = ['claude-code', 'codex', 'cursor', 'git', 'granola'];
-
-    expect(
-      getContextAdapterRegistry().map((entry) => entry.identity.adapter_id),
-    ).toEqual(expected);
+  it('keeps one stable adapter order for normalization', () => {
     expect(
       getNormalizationAdapterRegistry().map((entry) => entry.name),
-    ).toEqual(expected);
+    ).toEqual(['claude-code', 'codex', 'cursor', 'git', 'granola']);
   });
 
   it('exposes live capture only for Codex and Claude Code', () => {
-    const registry = getContextAdapterRegistry();
-    const liveDefinitions = registry.filter(
-      (entry) => entry.capture !== undefined,
-    );
-    expect(liveDefinitions.map((entry) => entry.identity.adapter_id)).toEqual([
-      'claude-code',
-      'codex',
-    ]);
-
     const captures = createCaptureAdapterRegistrations(CONFIG);
-    expect(
-      captures.map((entry) => entry.identity.adapter_id).sort(),
-    ).toEqual(
-      liveDefinitions.map((entry) => entry.identity.adapter_id).sort(),
-    );
     expect(
       captures.map((entry) => ({
         adapter: entry.identity.adapter_id,
@@ -110,17 +90,6 @@ describe('context adapter registry', () => {
         enabled: false,
       },
     ]);
-    expect(captures).toHaveLength(liveDefinitions.length);
-    for (const registration of captures) {
-      const definition = liveDefinitions.find(
-        (entry) =>
-          entry.identity.adapter_id === registration.identity.adapter_id,
-      );
-      expect(definition?.capture).toMatchObject({
-        component_id: registration.component_id,
-        checkpoint_namespace: registration.checkpoint_namespace,
-      });
-    }
     expect(captureAdapterStatus(captures)).toEqual({
       codex: true,
       claude_code: false,

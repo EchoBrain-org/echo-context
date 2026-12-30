@@ -8,13 +8,6 @@ import {
   isAllowedRepo,
 } from './sources.js';
 
-export interface CandidateEvent {
-  source: string;
-  timestamp: string;
-  content: string;
-  metadata?: Record<string, unknown>;
-}
-
 export type RejectionReason =
   | 'unknown_app'
   | 'unknown_domain'

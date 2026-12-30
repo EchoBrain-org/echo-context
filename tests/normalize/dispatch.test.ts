@@ -1,10 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import {
-  findAdapter,
-  getRegistry,
-  normalizeEvent,
-  normalizeEvents,
-} from '../../src/context-adapters/normalization.js';
+import { normalizeEvent } from '../../src/context-adapters/normalization.js';
+import { getNormalizationAdapterRegistry } from '../../src/context-adapters/registry.js';
 import {
   createNormalizer,
   NormalizationError,
@@ -16,14 +12,23 @@ import { codexFixture } from './fixtures/codex.js';
 import { cursorFixture } from './fixtures/cursor.js';
 import { gitFixture } from './fixtures/git.js';
 
+/** The name of the bundled adapter that takes a source, as dispatch picks it. */
+function findAdapter(source: string): { name: string } | null {
+  return getNormalizationAdapterRegistry().find((entry) => entry.matches(source)) ?? null;
+}
+
 describe('normalize dispatch', () => {
   it('uses an immutable registration snapshot supplied by composition', () => {
+    const called: string[] = [];
     const supplied: AdapterRegistration[] = [
       {
         name: 'fixture',
         version: 'fixture@1',
         matches: (source) => source === 'fixture:event',
-        adapter: () => null,
+        adapter: () => {
+          called.push('fixture');
+          return null;
+        },
       },
     ];
     const isolated = createNormalizer(supplied);
@@ -31,25 +36,16 @@ describe('normalize dispatch', () => {
       name: 'late-mutation',
       version: 'late@1',
       matches: () => true,
-      adapter: () => null,
+      adapter: () => {
+        called.push('late-mutation');
+        return null;
+      },
     });
 
-    expect(isolated.getRegistry().map((entry) => entry.name)).toEqual([
-      'fixture',
-    ]);
-    expect(isolated.findAdapter('fixture:event')?.name).toBe('fixture');
-    expect(isolated.findAdapter('other:event')).toBeNull();
-  });
+    isolated.normalizeEvent({ ...claudeCodeFixture, source: 'fixture:event' });
+    isolated.normalizeEvent({ ...claudeCodeFixture, source: 'other:event' });
 
-  it('registers adapters in the documented order: claude-code, codex, cursor, git, granola', () => {
-    const reg = getRegistry();
-    expect(reg.map((r) => r.name)).toEqual([
-      'claude-code',
-      'codex',
-      'cursor',
-      'git',
-      'granola',
-    ]);
+    expect(called).toEqual(['fixture']);
   });
 
   it('matches each adapter by source pattern', () => {
@@ -91,7 +87,7 @@ describe('normalize dispatch', () => {
   it('first-match-wins: a source that satisfies more than one regex resolves to the earlier registration', () => {
     // The two adapter regexes are disjoint, so a source only the first adapter
     // matches confirms registration order.
-    const reg = getRegistry();
+    const reg = getNormalizationAdapterRegistry();
     const claudeCodeMatch = reg.findIndex((r) => r.matches(claudeCodeFixture.source));
     expect(claudeCodeMatch).toBe(0);
     const codexMatch = reg.findIndex((r) => r.matches(codexFixture.source));
@@ -126,19 +122,5 @@ describe('normalize dispatch', () => {
       metadata: { ...claudeCodeFixture.metadata, session_id: undefined },
     };
     expect(() => normalizeEvent(noSession)).toThrow(NormalizationError);
-  });
-
-  it('normalizeEvents drops null returns silently while preserving order', () => {
-    const skip: CaptureEvent = {
-      id: 'evt_unknown',
-      source: 'fs:/tmp/foo.txt',
-      timestamp: '2026-05-07T00:00:00.000Z',
-      content: '',
-    };
-    const all = [claudeCodeFixture, skip, codexFixture];
-    const out = normalizeEvents(all);
-    expect(out).toHaveLength(2);
-    expect(out[0]?.id).toBe(claudeCodeFixture.id);
-    expect(out[1]?.id).toBe(codexFixture.id);
   });
 });

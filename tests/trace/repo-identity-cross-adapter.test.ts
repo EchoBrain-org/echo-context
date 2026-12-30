@@ -10,9 +10,13 @@ import {
   connectedComponents,
 } from '../../src/trace/cluster.js';
 import { normalizeRemoteUrl } from '../../src/normalize/artifacts.js';
-import { normalizeEvents } from '../../src/context-adapters/normalization.js';
+import { normalizeEvent } from '../../src/context-adapters/normalization.js';
 import type { ArtifactRef, NormalizedContextEvent } from '../../src/normalize/types.js';
 import type { CaptureEvent } from '../../src/storage/interface.js';
+
+function normalizeEvents(events: readonly CaptureEvent[]): NormalizedContextEvent[] {
+  return events.flatMap((event) => normalizeEvent(event) ?? []);
+}
 
 const SHARED_REMOTE = 'https://github.com/example/demo-repo.git';
 const POSIX_ROOT = '/Users/dev/Desktop/demo-repo';
