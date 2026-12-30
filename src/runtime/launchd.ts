@@ -614,7 +614,18 @@ function assertNoOtherAgentOnPort(port: number, managed: readonly string[]): voi
   if (!existsSync(folder)) return;
   for (const file of readdirSync(folder).sort()) {
     if (!file.endsWith('.plist')) continue;
-    const raw = readFileSync(join(folder, file), 'utf8');
+    let raw: string;
+    try {
+      raw = readFileSync(join(folder, file), 'utf8');
+    } catch (err) {
+      // A folder or a dangling link is not an agent.
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'EISDIR' || code === 'ENOENT') continue;
+      throw new Error(
+        `could not read ${join(folder, file)} to see whether that launch agent uses ` +
+          `port ${port}: ${errorMessage(err)}`,
+      );
+    }
     const label = /<key>Label<\/key>\s*<string>([^<]+)<\/string>/.exec(raw)?.[1];
     if (
       label === undefined ||

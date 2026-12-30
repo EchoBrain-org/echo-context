@@ -564,6 +564,8 @@ Any other agent that uses the same port could win it at the next login, so
 `cutover` and `install` first read `~/Library/LaunchAgents` and refuse, before
 changing anything, while another agent of this package names the same port
 and is enabled or loaded. The message names the agent and the commands. A
+plist there that cannot be read is refused too, by its path, since it may
+name the port; a folder or a dangling link with that ending is passed over. A
 machine upgraded from 0.1.0-beta.10 still has that version's agent,
 `com.echo.context.live`, enabled and not loaded. Either boot it out and
 disable it, with both commands in this order, since `disable` alone leaves a

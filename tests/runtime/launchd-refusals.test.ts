@@ -1,4 +1,12 @@
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { NEW, OLD, useScratchHome } from '../fixtures/launchd-scratch-home.js';
@@ -78,6 +86,38 @@ describe('what install and cutover refuse before they change anything', () => {
     fakeLaunchd.bootout(THIRD);
     await scratch.cutover();
     expect(readAuthorityReceipt(scratch.newConfig.home).status).toBe('active_next');
+    expect(fakeLaunchd.running()).toEqual([NEW]);
+  }, 60_000);
+
+  it('is not stopped by what is no plist of this package in the folder: a folder, a dangling link, a binary plist', async () => {
+    await scratch.installOld();
+    mkdirSync(scratch.plistPath('com.other.folder'));
+    symlinkSync('/nonexistent/other.plist', scratch.plistPath('com.other.link'));
+    writeFileSync(
+      scratch.plistPath('com.other.binary'),
+      Buffer.concat([Buffer.from('bplist00'), Buffer.from([0xd1, 0x01, 0x02, 0xff, 0xfe, 0x00])]),
+    );
+
+    await scratch.cutover();
+    expect(readAuthorityReceipt(scratch.newConfig.home).status).toBe('active_next');
+    expect(fakeLaunchd.running()).toEqual([NEW]);
+  }, 60_000);
+
+  it('names a plist it cannot read, since that agent may use the port, and changes nothing', async () => {
+    await scratch.installOld();
+    leaveThirdAgent();
+    fakeLaunchd.disabled.add(THIRD);
+    chmodSync(scratch.plistPath(THIRD), 0o000);
+
+    await expect(scratch.cutover()).rejects.toThrow(
+      `could not read ${scratch.plistPath(THIRD)} to see whether that launch agent uses port ` +
+        `${scratch.newConfig.port}: EACCES`,
+    );
+    expect(fakeLaunchd.running()).toEqual([OLD]);
+    expect(existsSync(authorityReceiptPath(scratch.newConfig.home))).toBe(false);
+
+    chmodSync(scratch.plistPath(THIRD), 0o600);
+    await scratch.cutover();
     expect(fakeLaunchd.running()).toEqual([NEW]);
   }, 60_000);
 
