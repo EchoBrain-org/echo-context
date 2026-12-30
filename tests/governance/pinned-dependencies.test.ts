@@ -1,4 +1,12 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -143,7 +151,10 @@ describe('the installed dependencies are the ones the shrinkwrap pins', () => {
       );
     });
 
-    it('pins the dependencies this tree would bundle', () => {
+    // Not in a copy that links node_modules: npm packs only part through a
+    // link, and the build refuses such a tree.
+    const buildTree = !lstatSync(join(ROOT, 'node_modules')).isSymbolicLink();
+    it.skipIf(!buildTree)('pins the dependencies this tree would bundle', () => {
       const bundled = bundledFiles(ROOT);
       expect(bundled.length).toBeGreaterThan(1_000);
       expect(bundled.some((entry) => entry.path.endsWith('.node'))).toBe(false);

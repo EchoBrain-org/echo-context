@@ -73,6 +73,10 @@ const APP_MIGRATION = 'src/storage/migrations/0007_source_app.sql';
 const DATABASE_ID = 'src/storage/database-id.ts';
 const UPGRADE = 'src/runtime/upgrade.ts';
 const BACKUP = 'src/storage/backup.ts';
+const RUNTIME = 'src/runtime/context-runtime.ts';
+const RECEIPT = 'src/runtime/promotion-receipt.ts';
+const OPERATION_LOCK = 'src/runtime/pid-lock.ts';
+const PINNED = 'tools/pinned-dependencies.mjs';
 
 const G = 'tests/guarantees/';
 const LOOPBACK = `${G}loopback-only.test.ts`;
@@ -105,6 +109,8 @@ const AGENTS_MEMORY = 'AGENTS.md: "Keep query/startup memory bounded regardless 
 const AGENTS_CHECKPOINT = 'AGENTS.md: "New capture adapters need durable checkpoints and capped/coalesced work"';
 const AGENTS_FAILBACK = 'AGENTS.md: "fail back automatically before claiming health"';
 const OWNER_REPLAY = 'Owner decision 4: "A bare file touch must never duplicate history … genuinely new or changed content stays discoverable"';
+const OWNER_ARTIFACT = 'Owner decision 6: "Preserve exact-artifact verification"';
+const RESTORE_RULE = 'README, "Restore: going back": the backup is written over the database once per upgrade, after what it replaces is put aside and what the return needs is checked';
 const OWNER_UPGRADE = 'Owner decision 6: "one installation, one active daemon, one database … verified backup and recovery"';
 const OWNER_HOST = 'Owner decision 1: "Fix Host validation"';
 const OWNER_SENSITIVE = 'Owner principle: "Protect credentials, payment card numbers, SSNs and similar"';
@@ -1413,8 +1419,234 @@ export const GUARANTEES = [
     rule: 'A restore uses only the backup the upgrade recorded.',
     where: OWNER_UPGRADE,
     violation: [atStart(BACKUP, 'sameState', `${ALWAYS} return true;`)],
+    tests: [BACKUPS],
+    proof: 'will not restore a backup that is not the one that was recorded',
+  },
+  {
+    id: 'backup-bound-by-digest',
+    rule: 'A return uses only the bytes the upgrade verified as its backup, and refuses others while the service runs.',
+    where: RESTORE_RULE,
+    violation: [
+      text(
+        UPGRADE,
+        '    if (digestRegularFile(path).digest !== sha256) {',
+        '    if (digestRegularFile(path).digest !== sha256 && Date.now() < 0) {',
+      ),
+    ],
     tests: [UPGRADES],
-    proof: 'will not restore from a backup that is not the one the upgrade took',
+    proof: 'a backup replaced by another is refused with the service still running',
+  },
+  {
+    id: 'restore-not-repeated',
+    rule: 'A database returned to its backup is never written from the backup again.',
+    where: RESTORE_RULE,
+    violation: [
+      text(
+        UPGRADE,
+        "  if (record.step === 'restoring') {\n    if (record.backup.holds !== null) {",
+        '  if (Date.now() > 0) {\n    if (record.backup.holds !== null) {',
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'does not restore the database again after a return that missed its deadline',
+  },
+  {
+    id: 'restore-not-repeated-after-kill',
+    rule: 'Whatever state a kill leaves a return in, a rerun writes the database at most once more, and never once it is back.',
+    where: RESTORE_RULE,
+    violation: [
+      text(
+        UPGRADE,
+        "  if (record.step === 'restoring') {\n    if (record.backup.holds !== null) {",
+        '  if (Date.now() > 0) {\n    if (record.backup.holds !== null) {',
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'a return to the old version is finished by running restore or upgrade again',
+  },
+  {
+    id: 'restore-puts-aside',
+    rule: 'A restore keeps a checked copy of the database it replaces and says what only that copy holds.',
+    where: RESTORE_RULE,
+    violation: [
+      text(
+        UPGRADE,
+        '      if (record.replaced === undefined) {',
+        '      if (record.replaced === undefined && Date.now() < 0) {',
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'keeps a checked copy of the database a restore replaces',
+  },
+  {
+    id: 'restore-needs-copy',
+    rule: 'A restore that cannot copy the database aside does not replace it.',
+    where: RESTORE_RULE,
+    violation: [
+      text(
+        UPGRADE,
+        '        const holds = await backupDatabase(record.databasePath, path);',
+        '        const holds = await backupDatabase(record.databasePath, path).catch(() =>\n          readDatabaseState(record.databasePath, { check: false }),\n        );',
+      ),
+      text(
+        UPGRADE,
+        'notInBackup: eventsMissingFrom(path, record.backup.path) };',
+        'notInBackup: 0 };',
+      ),
+      text(UPGRADE, '  eventsMissingFrom,\n', ''),
+    ],
+    tests: [UPGRADES],
+    proof: 'does not replace the database when its copy cannot be taken',
+  },
+  {
+    id: 'restore-copy-taken-once',
+    rule: 'The copy a restore keeps is taken once per upgrade: a rerun does not put a poorer one in its place.',
+    where: RESTORE_RULE,
+    violation: [
+      text(
+        UPGRADE,
+        '      if (record.replaced === undefined) {',
+        '      if (record.replaced === undefined || Date.now() > 0) {',
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'a return to the old version is finished by running restore or upgrade again',
+  },
+  {
+    id: 'restore-checks-before-stopping',
+    rule: 'A restore checks that the backup and the previous release are there before it stops anything.',
+    where: RESTORE_RULE,
+    violation: [atStart(UPGRADE, 'whyNotBack', `${ALWAYS} return null;`)],
+    tests: [UPGRADES],
+    proof: 'a previous release that is gone is refused with the service still running',
+  },
+  {
+    id: 'upgrade-checks-the-way-back',
+    rule: 'An upgrade is refused before it starts when the installed release could not be returned to.',
+    where: RESTORE_RULE,
+    violation: [atStart(UPGRADE, 'programObstacle', `${ALWAYS} return null;`)],
+    tests: [UPGRADES],
+    proof: 'an upgrade is refused, before it starts, when the installed release could not be returned to',
+  },
+  {
+    id: 'room-for-the-way-back',
+    rule: 'An upgrade is refused, with the service running, without room for the backup, the copy a return keeps and the write of the restore.',
+    where: RESTORE_RULE,
+    violation: [text(UPGRADE, '      { folder, bytes: 2 * size },', '      { folder, bytes: 0 },')],
+    tests: [UPGRADES],
+    proof: 'without room for the backup and for the way back',
+  },
+  {
+    id: 'upgrade-goes-forward',
+    rule: 'When a return cannot be finished, upgrade goes forward: one command always ends with a daemon running.',
+    where: RESTORE_RULE,
+    violation: [text(UPGRADE, '        noWayBack = errorMessage(err);', '        throw err;')],
+    tests: [UPGRADES],
+    proof: 'a return that cannot be finished is left by upgrade, which goes forward',
+  },
+  {
+    id: 'catching-up-is-started',
+    rule: 'A daemon with the exact identity that serves and is still catching up counts as started.',
+    where: OWNER_UPGRADE,
+    violation: [
+      text(
+        LAUNCHD,
+        "const serving = body.status === 'healthy' || body.status === 'catching_up';",
+        "const serving = body.status === 'healthy';",
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'accepts a new version that serves and is still catching up',
+  },
+  {
+    id: 'catching-up-is-started-on-return',
+    rule: 'The previous version catching up after a return counts as started, so the return is finished.',
+    where: OWNER_UPGRADE,
+    violation: [
+      text(
+        LAUNCHD,
+        "const serving = body.status === 'healthy' || body.status === 'catching_up';",
+        "const serving = body.status === 'healthy';",
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'accepts the previous version catching up on a return',
+  },
+  {
+    id: 'unhealthy-is-not-started',
+    rule: 'A daemon that reports itself unhealthy has not started, whatever its identity.',
+    where: AGENTS_FAILBACK,
+    violation: [
+      text(
+        LAUNCHD,
+        "const serving = body.status === 'healthy' || body.status === 'catching_up';",
+        "const serving = body.status !== 'starting';",
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'undoes an upgrade whose new version reports itself unhealthy',
+  },
+  {
+    id: 'replace-keeps-database',
+    rule: 'install --replace keeps the installed agent\'s port, home and database unless an option says otherwise.',
+    where: OWNER_UPGRADE,
+    violation: [atStart(UPGRADE, 'replacementEnvironment', `${ALWAYS} return { ...$1 };`)],
+    tests: [INSTALLS],
+    proof: 'keeps the installed agent\'s port, home, database and capture when given only digests',
+  },
+  {
+    id: 'replace-refuses-other-database',
+    rule: 'install --replace starts an agent on another database only when told to in so many words.',
+    where: OWNER_UPGRADE,
+    violation: [
+      text(UPGRADE, '  if (!switchDatabase && (after.home', '  if (!switchDatabase && Date.now() < 0 && (after.home'),
+    ],
+    tests: [INSTALLS],
+    proof: 'refuses another home unless told to switch databases',
+  },
+  {
+    id: 'upgrade-names-agents',
+    rule: 'An upgrade that finds no agent under its label names the agents there are, not install.',
+    where: OWNER_UPGRADE,
+    violation: [atStart(UPGRADE, 'installedAgents', `${ALWAYS} return [];`)],
+    tests: [UPGRADES],
+    proof: 'names the agents it finds and --from-label',
+  },
+  {
+    id: 'upgrade-sees-other-release',
+    rule: 'An upgrade does not answer "unchanged" when another release was installed over the one it recorded.',
+    where: OWNER_UPGRADE,
+    violation: [
+      text(
+        UPGRADE,
+        'sameArtifact && installedReceipt(label) === artifact.verifiedPromotionReceiptDigest',
+        'sameArtifact && installedReceipt(label) !== undefined',
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'upgrades again when another release was installed over the one it recorded',
+  },
+  {
+    id: 'refused-backup-leaves-nothing',
+    rule: 'A backup that is refused leaves no partial copy, and the earlier backup as it was.',
+    where: OWNER_UPGRADE,
+    violation: [
+      text(
+        BACKUP,
+        "    for (const suffix of ['', '-wal', '-shm']) rmSync(`${partial}${suffix}`, { force: true });\n    throw err;",
+        '    throw err;',
+      ),
+    ],
+    tests: [BACKUPS],
+    proof: 'refuses a damaged database, keeps the earlier backup and leaves no partial copy',
+  },
+  {
+    id: 'operation-lock-reused-pid',
+    rule: 'An unrelated process with a dead owner\'s process id does not hold the operation lock.',
+    where: OWNER_UPGRADE,
+    violation: [atStart(OPERATION_LOCK, 'sameLiveProcess', `${ALWAYS} return isProcessAlive($0);`)],
+    tests: ['tests/runtime/pid-lock.test.ts'],
+    proof: 'takes over a lock whose process id now belongs to another, later process',
   },
   {
     id: 'restore-keeps-file',
@@ -1471,8 +1703,8 @@ export const GUARANTEES = [
     violation: [
       text(
         UPGRADE,
-        "if (record?.step === 'done' && sameArtifact && existsSync(plistPathForLabel(label))) {",
-        "if (record?.step === 'done' && sameArtifact && existsSync(plistPathForLabel(label)) && Date.now() < 0) {",
+        "if (record?.step === 'done' && sameArtifact && installedReceipt(label) === artifact.verifiedPromotionReceiptDigest) {",
+        "if (record?.step === 'done' && sameArtifact && installedReceipt(label) === artifact.verifiedPromotionReceiptDigest && Date.now() < 0) {",
       ),
     ],
     tests: [UPGRADES],
@@ -1485,8 +1717,8 @@ export const GUARANTEES = [
     violation: [
       text(
         UPGRADE,
-        '      acquireDatabaseAuthority(record.databasePath)?.release();\n',
-        '      acquireDatabaseAuthority(record.databasePath);\n',
+        '      acquireDatabaseAuthority(record.databasePath)?.release();\n      record.backup.holds',
+        '      acquireDatabaseAuthority(record.databasePath);\n      record.backup.holds',
       ),
     ],
     tests: [UPGRADES],
@@ -1513,6 +1745,36 @@ export const GUARANTEES = [
     violation: [atStart('tools/pinned-dependencies.mjs', 'differencesFromShrinkwrap', `${ALWAYS} return [];`)],
     tests: ['tests/governance/pinned-dependencies.test.ts'],
     proof: 'names a package installed at another version than the one pinned',
+  },
+  {
+    id: 'bundle-content-pinned',
+    rule: 'A build refuses a bundled dependency whose files are not, byte for byte, the pinned ones.',
+    where: OWNER_ARTIFACT,
+    violation: [atStart(PINNED, 'assertBundleIsPinned', `${ALWAYS} return;`)],
+    tests: ['tests/governance/pinned-dependencies.test.ts'],
+    proof: 'refuses to build with a changed file in a dependency',
+  },
+  {
+    id: 'start-verifies-installed-tree',
+    rule: 'Every start verifies the installed tree, so a changed bundled file keeps the daemon from starting.',
+    where: OWNER_ARTIFACT,
+    violation: [text(RUNTIME, '  if (exactLaunch) {\n', '  if (exactLaunch && Date.now() < 0) {\n')],
+    tests: ['tests/runtime/database-identity.test.ts'],
+    proof: 'refuses to start when a file of the installed tree has changed',
+  },
+  {
+    id: 'changed-bundled-file-refused',
+    rule: 'The check a start makes refuses a changed file of a bundled dependency, and needs no tarball.',
+    where: OWNER_ARTIFACT,
+    violation: [
+      text(
+        RECEIPT,
+        '  const installedTree = digestPromotionInstalledTree(located.prefix);\n  if (',
+        '  const installedTree = digestPromotionInstalledTree(located.prefix);\n  if (input.tarball !== false) if (',
+      ),
+    ],
+    tests: ['tests/runtime/promotion-receipt.test.ts'],
+    proof: 'rejects a changed file of a bundled dependency',
   },
   {
     id: 'dependencies-bundled',
