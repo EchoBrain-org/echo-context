@@ -456,6 +456,20 @@ export const GUARANTEES = [
     proof: 'keeps at most the capped number of session files in memory',
   },
   {
+    id: 'memory-project-cache',
+    rule: 'The projects a capture adapter remembers are capped however many directories sessions ran in.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text(
+        LIFECYCLE,
+        'const projects = createBoundedResourceCache<RememberedProject>();',
+        'const projects = new Map<string, RememberedProject>();',
+      ),
+    ],
+    tests: [PROJECT_LOOKUPS],
+    proof: 'are capped however many directories sessions ran in',
+  },
+  {
     id: 'memory-every-file-kept',
     rule: 'A capture adapter keeps nothing else that grows by one entry for every session file.',
     where: AGENTS_MEMORY,

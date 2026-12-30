@@ -4,12 +4,15 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { startClaudeCodeExtractor } from "../../../src/capture/extractors/claude-code.js";
 import { startCodexExtractor } from "../../../src/capture/extractors/codex.js";
-import type { ExtractorHandle } from "../../../src/capture/extractors/_shared.js";
+import {
+  MAX_EXTRACTOR_RESOURCE_CACHE_ENTRIES,
+  type ExtractorHandle,
+} from "../../../src/capture/extractors/_shared.js";
 import {
   canonicalizePath,
   resolveRoot,
 } from "../../../src/project-identity.js";
-import { tmpDir } from "../../fixtures/jsonl.js";
+import { tmpDir, writeJsonl } from "../../fixtures/jsonl.js";
 import { seedClaudeSession, seedCodexSession } from "../../fixtures/sessions.js";
 import { captureStdout } from "../../fixtures/stdout.js";
 import { allEvents, TestStorage } from "../../fixtures/storage.js";
@@ -140,4 +143,79 @@ describe("a project that git was too slow to give", () => {
       inPackage,
     ]);
   }, 20_000);
+});
+
+describe("the projects remembered", () => {
+  let dir: string | null = null;
+  let handle: ExtractorHandle | null = null;
+  let captured: ReturnType<typeof captureStdout> | null = null;
+
+  afterEach(async () => {
+    await handle?.stop();
+    handle = null;
+    captured?.restore();
+    if (dir !== null) rmSync(dir, { recursive: true, force: true });
+    vi.mocked(resolveRoot).mockReset();
+  });
+
+  it("are capped however many directories sessions ran in", async () => {
+    dir = tmpDir("echo-project-cap-");
+    const first = "/Users/x/first";
+    // One session that moves through more directories than are remembered,
+    // and then returns to the first.
+    const directories = [
+      first,
+      ...Array.from(
+        { length: MAX_EXTRACTOR_RESOURCE_CACHE_ENTRIES },
+        (_, index) => `/Users/x/directory-${index}`,
+      ),
+      first,
+    ];
+    const stamp = (index: number): string =>
+      new Date(Date.UTC(2026, 7, 3, 20, 0, index)).toISOString();
+    mkdirSync(join(dir, "p"));
+    writeJsonl(
+      join(dir, "p", `${sessionId(0)}.jsonl`),
+      directories.flatMap((cwd, index) => [
+        {
+          type: "user",
+          sessionId: sessionId(0),
+          cwd,
+          message: { role: "user", content: `Q${index}` },
+          uuid: `u${index}`,
+          timestamp: stamp(2 * index),
+        },
+        {
+          type: "assistant",
+          sessionId: sessionId(0),
+          cwd,
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: `A${index}` }],
+            stop_reason: "end_turn",
+          },
+          uuid: `a${index}`,
+          timestamp: stamp(2 * index + 1),
+        },
+      ]),
+    );
+    // No git: only how often each directory is asked about is measured.
+    vi.mocked(resolveRoot).mockImplementation(async (path) => ({
+      canonical_root: path,
+      git_answered: true,
+    }));
+    captured = captureStdout();
+    const storage = new TestStorage();
+
+    handle = await startClaudeCodeExtractor(storage, {
+      projectsPrefix: `${dir}/`,
+    });
+    await handle.initialCatchUp;
+
+    expect(await allEvents(storage)).toHaveLength(directories.length);
+    // Only a cache that dropped the first directory asks about it again.
+    expect(
+      vi.mocked(resolveRoot).mock.calls.filter(([path]) => path === first),
+    ).toHaveLength(2);
+  }, 30_000);
 });
