@@ -173,6 +173,9 @@ function rememberTurn(
  *  that rewrites a file may give a turn another id. */
 const SAME_TURN_MS = 1_000;
 
+/** A read blocks the process for as long as its page takes, and requests
+ *  wait behind it: a few events a page keeps that to milliseconds. */
+const STORED_TURN_PAGE_ROWS = 8;
 /** Stored events remembered, over all files. Those of one file beyond it are
  *  not remembered, so their turns are stored again, never dropped. */
 const MAX_REMEMBERED_EVENTS = 100_000;
@@ -198,7 +201,12 @@ async function storedTurnsOf(
   }
   let turns: StoredTurns = { ids: new Set(), times: new Map(), events: 0 };
   try {
-    for await (const page of readPages(storage, { source, order: "asc" })) {
+    const pages = readPages(storage, {
+      source,
+      order: "asc",
+      limit: STORED_TURN_PAGE_ROWS,
+    });
+    for await (const page of pages) {
       for (const event of page.events) {
         if (
           turns.events < MAX_REMEMBERED_EVENTS &&

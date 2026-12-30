@@ -20,7 +20,6 @@ import {
   type ExtractorHandle,
 } from "../../../src/capture/extractors/_shared.js";
 import { waitForNewTurns } from "../../../src/mcp/tools/wait-for-new-turns.js";
-import { STORAGE_DEFAULT_ROW_LIMIT } from "../../../src/storage/budgets.js";
 import { SqliteStorage } from "../../../src/storage/sqlite.js";
 import {
   resetAllowlist,
@@ -843,7 +842,7 @@ describe("Codex: a fork is rewritten in place without its copied history", () =>
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("stores nothing for a fork with two thousand copied turns at one timestamp, reading what is stored a page at a time", async () => {
+  it("stores nothing for a fork with two thousand copied turns at one timestamp, reading what is stored a few events at a time", async () => {
     const copied = 2_000;
     writeJsonl(path, [
       header("legacy"),
@@ -864,7 +863,7 @@ describe("Codex: a fork is rewritten in place without its copied history", () =>
 
     expect(captured.writes.join("")).toContain("jsonl_source_reset");
     expect(largestPage).toBeGreaterThan(0);
-    expect(largestPage).toBeLessThanOrEqual(STORAGE_DEFAULT_ROW_LIMIT);
+    expect(largestPage).toBeLessThanOrEqual(8);
     expect(await ids()).toEqual(before);
     const woken = await waitForNewTurns(storage, {
       sources: [`fs:${path}`],
