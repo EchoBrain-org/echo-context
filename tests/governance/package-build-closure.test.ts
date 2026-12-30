@@ -49,8 +49,10 @@ function packageSourceClosure(): string[] {
 }
 
 describe('lean package TypeScript closure', () => {
-  it('contains every current TypeScript source file', () => {
-    expect(packageSourceClosure()).toEqual(sourceTreeTypeScript());
+  it('contains every TypeScript source file except the in-memory storage only tests and benchmarks use', () => {
+    expect(packageSourceClosure()).toEqual(
+      sourceTreeTypeScript().filter((path) => path !== 'src/storage/memory.ts'),
+    );
   });
 
   it('keeps retired incubation prototypes out of the current source tree', () => {
