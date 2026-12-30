@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { projectLogicalTurns } from '../../src/normalize/logical-turns.js';
-import { makeAtom } from '../trace/fixtures/atoms.js';
+import { makeAtom } from '../fixtures/atoms.js';
 
 function observation(input: {
   id: string;

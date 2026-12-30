@@ -1,73 +1,60 @@
-// `find_clusters`: body-less cross-source discovery. Returns cluster headers and atom ids;
-// bodies come from `get_atoms`.
+// `find_clusters`: the turns of a time window, grouped by the project or thread each
+// row stored. Returns group headers and atom ids; bodies come from `get_atoms`.
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { Storage } from '../../storage/interface.js';
-import type { Cluster } from '../../trace/types.js';
 import {
+  buildDiscoveryGroups,
+  cursorForGroupPage,
+  cursorForMemberPage,
+  decodeDiscoveryCursor,
   DiscoveryCursorError,
+  discoveryGroupSetDigest,
   FIND_CLUSTERS_CURSOR_MAX_CHARS,
+  FIND_CLUSTERS_REPRESENTATIVE_DEFAULT,
+  type DiscoveryCursor,
   type DiscoveryGroup,
   type DiscoveryGroupBy,
+  type DiscoveryGroupModel,
+  type DiscoveryQuery,
 } from '../internal/discovery-groups.js';
-import { findGroupedClusters } from '../internal/grouped-find-clusters.js';
+import {
+  DEFAULT_LOOKBACK_HOURS,
+  readDiscoveryWindow,
+  type DiscoveryWindow,
+} from '../internal/discovery-window.js';
+import { assertIsoWithOffset, isoStringWithOffset } from '../util/iso8601.js';
+import { assertAbsoluteRepoPath, resolveRepoPath } from '../util/repo-path.js';
+import { strictInputSchema } from '../util/strict-input.js';
 import { jsonByteLength, largestFitting } from '../wire-shape/bytes.js';
 import { RESULT_BYTE_CEILING } from '../wire-shape/caps.js';
-import { getRecentWorkContext } from '../internal/cluster-engine.js';
-import { isoStringWithOffset } from '../util/iso8601.js';
-import { strictInputSchema } from '../util/strict-input.js';
-
-const SCHEMA_VERSION = 1;
 
 export const FIND_CLUSTERS_DESCRIPTION =
-  'Discover recent work threads across captured sources without fetching atom bodies. Use `since`/`until` for the lookback; with neither, it is the last 4 hours. `window_hours` explicitly overrides the fixed 4-hour maximum gap used to join atoms; it is not the lookback.\n\n' +
-  'Omit `group_by` for ranked clusters, each with its full atom ID list. When the result is full, the lowest-ranked clusters are left out: `result_caps` and a coded warning say how many. Use `group_by="project"` for canonical project routes or `group_by="thread"` for provider-scoped root threads. Grouped mode counts turns, their stored segments and raw observations separately (a long turn is one turn in several segments, and each member ID is one segment), and returns directly hydratable representative IDs (3 per group unless `representative_limit` says otherwise), and opaque cursors; a page holds as many group headers or member IDs as fit one result. `cursor` is the only continuation input: to continue group headers, pass the top-level `next_cursor` value in the `cursor` parameter, by itself. For complete membership, hydrate the representatives first, then pass that group’s `membership_cursor` value in the `cursor` parameter, by itself; member pages continue by passing each new top-level `next_cursor` value in `cursor`, without repeating IDs. A grouped header or member ID is never silently dropped: a shortened page always carries a cursor.';
+  'List what happened in a time window, grouped by `group_by`: `"thread"` (default; a root thread with its sub-agents, per project and app) or `"project"`. `since`/`until` set the window; with neither it is the last 4 hours. `repo_path` keeps one project. Groups are newest first and every turn is in exactly one; nothing is ranked or left out.\n\n' +
+  'A group gives counts, apps, a time range and `representative_atom_ids` (its newest rows, `representative_limit` of them, default 3) to read with `get_atoms`. On a thread, `unanswered_question_atom_id` is its last turn started by a person when the assistant’s text there ends with a question mark. To continue, send only `cursor`: the top-level `next_cursor` for more groups, or a group’s `membership_cursor` for its remaining atom IDs.';
 
 const groupBySchema = z.enum(['project', 'thread']);
 
 export interface FindClustersParams {
   since?: string;
   until?: string;
-  window_hours?: number;
-  /** Absolute project root; scopes candidates across sources by canonical project identity. */
+  /** Absolute project root; keeps the rows of that project. */
   repo_path?: string;
-  /** Opt-in grouped projection. */
   group_by?: DiscoveryGroupBy;
-  /** Directly hydratable preview IDs per group. Grouped initial calls only. */
+  /** Directly hydratable preview IDs per group. */
   representative_limit?: number;
-  /** Opaque grouped continuation. Continuation calls are cursor-only. */
+  /** Opaque continuation. Continuation calls are cursor-only. */
   cursor?: string;
-}
-
-export interface FindClustersCluster {
-  cluster_id: string;
-  rank: number;
-  rank_reason: string[];
-  atom_ids: string[];
-  source_breakdown: Record<string, number>;
-  time_range: { from: string; to: string };
-  label?: string;
-  /** Body-less open-loop hints. */
-  open_loop_hints: { atom_id: string; resolved: boolean }[];
 }
 
 export interface FindClustersResult {
   schema_version: 1;
   tool: 'find_clusters';
-  query: {
-    since: string;
-    until: string;
-    window_hours: number;
-    format: 'skeleton';
-    /** Normalized echo of the input; null when not passed. */
-    repo_path: string | null;
-    group_by?: DiscoveryGroupBy;
-    representative_limit?: number;
-  };
-  clusters: FindClustersCluster[];
-  mode?: 'groups' | 'members';
-  groups?: DiscoveryGroup[];
+  /** The query as resolved: a continuation answers the same one. */
+  query: DiscoveryQuery;
+  mode: 'groups' | 'members';
+  groups: DiscoveryGroup[];
   membership_page?: {
     group_id: string;
     atom_ids: string[];
@@ -75,41 +62,63 @@ export interface FindClustersResult {
     atoms_total: number;
   };
   /** Group-page or member-page continuation. */
-  next_cursor?: string | null;
-  /** Response-level budget application. */
+  next_cursor: string | null;
+  /** Totals over the whole window, whatever this page holds. */
   result_caps: {
-    clusters_returned: number;
-    clusters_total: number;
-    atoms_returned: number;
-    atoms_total_in_window: number;
-    /** Source counts across the scanned window before rank/response caps. */
+    groups_returned: number;
+    groups_total: number;
+    unique_turns_total: number;
+    segments_total: number;
+    raw_observations_total: number;
     source_breakdown: Record<string, number>;
+    /** A read budget stopped the scan: the window may hold more. */
     truncated: boolean;
-    groups_returned?: number;
-    groups_total?: number;
-    unique_turns_total?: number;
-    segments_total?: number;
-    raw_observations_total?: number;
-    counts_complete?: boolean;
+    counts_complete: boolean;
   };
   warnings: string[];
 }
 
-function projectCluster(c: Cluster): FindClustersCluster {
-  const out: FindClustersCluster = {
-    cluster_id: c.cluster_id,
-    rank: c.rank,
-    rank_reason: c.rank_reason,
-    atom_ids: c.atom_ids,
-    source_breakdown: c.source_breakdown,
-    time_range: c.time_range,
-    open_loop_hints: c.open_loop_hints.map((h) => ({
-      atom_id: h.atom_id,
-      resolved: h.resolved,
-    })),
+function assertCursorOnly(params: FindClustersParams): void {
+  const conflicting = (
+    ['since', 'until', 'repo_path', 'group_by', 'representative_limit'] as const
+  ).filter((key) => params[key] !== undefined);
+  if (conflicting.length > 0) {
+    throw new Error(
+      `find_clusters: cursor continuation must be cursor-only; remove ${conflicting.join(', ')}`,
+    );
+  }
+}
+
+async function resolveQuery(params: FindClustersParams, now: Date): Promise<DiscoveryQuery> {
+  assertIsoWithOffset('find_clusters', 'since', params.since);
+  assertIsoWithOffset('find_clusters', 'until', params.until);
+  const representativeLimit = params.representative_limit ?? FIND_CLUSTERS_REPRESENTATIVE_DEFAULT;
+  if (!Number.isSafeInteger(representativeLimit) || representativeLimit < 1) {
+    throw new Error('find_clusters: representative_limit must be a positive integer');
+  }
+  if (params.repo_path !== undefined) assertAbsoluteRepoPath('find_clusters', params.repo_path);
+  const until = params.until ?? now.toISOString();
+  return {
+    since:
+      params.since ??
+      new Date(Date.parse(until) - DEFAULT_LOOKBACK_HOURS * 60 * 60 * 1000).toISOString(),
+    until,
+    repo_path:
+      params.repo_path === undefined
+        ? null
+        : (await resolveRepoPath(params.repo_path)).normalized_path,
+    group_by: params.group_by ?? 'thread',
+    representative_limit: representativeLimit,
   };
-  if (c.label !== undefined) out.label = c.label;
-  return out;
+}
+
+function assertFreshCursor(cursor: DiscoveryCursor, actualDigest: string, subject: string): void {
+  if (cursor.snapshot_digest !== actualDigest) {
+    throw new DiscoveryCursorError(
+      'STALE',
+      `${subject} changed inside the frozen window; restart grouped discovery`,
+    );
+  }
 }
 
 export async function findClusters(
@@ -117,111 +126,170 @@ export async function findClusters(
   params: FindClustersParams,
   now: Date = new Date(),
   signal?: AbortSignal,
+  responseByteCeiling: number = RESULT_BYTE_CEILING,
 ): Promise<FindClustersResult> {
-  if (params.group_by !== undefined || params.cursor !== undefined) {
-    return findGroupedClusters(
-      storage,
-      params,
-      now,
-      RESULT_BYTE_CEILING,
-      signal,
-    );
+  let cursor: DiscoveryCursor | undefined;
+  let query: DiscoveryQuery;
+  if (params.cursor !== undefined) {
+    assertCursorOnly(params);
+    cursor = decodeDiscoveryCursor(params.cursor);
+    query = {
+      since: cursor.since,
+      until: cursor.until,
+      repo_path: cursor.repo_path,
+      group_by: cursor.group_by,
+      representative_limit: cursor.representative_limit,
+    };
+  } else {
+    query = await resolveQuery(params, now);
   }
-  if (params.representative_limit !== undefined) {
-    throw new Error('find_clusters: representative_limit requires group_by');
-  }
-  const rwc = await getRecentWorkContext(
+
+  const window: DiscoveryWindow = await readDiscoveryWindow(
     storage,
-    {
-      ...(params.since !== undefined ? { since: params.since } : {}),
-      ...(params.until !== undefined ? { until: params.until } : {}),
-      ...(params.window_hours !== undefined ? { window_hours: params.window_hours } : {}),
-      ...(params.repo_path !== undefined ? { repo_path: params.repo_path } : {}),
-      format: 'skeleton',
-    },
-    now,
-    'ranked',
+    query.since,
+    query.until,
+    query.repo_path === null ? null : await resolveRepoPath(query.repo_path),
     signal,
   );
+  const models = buildDiscoveryGroups(window.atoms, query.group_by, query.representative_limit);
 
-  const projected = rwc.clusters.map(projectCluster);
-  const buildResult = (count: number): FindClustersResult => {
-    const cs = projected.slice(0, count);
-    const trimmed = count < projected.length;
-    return {
-      schema_version: SCHEMA_VERSION,
-      tool: 'find_clusters',
-      query: {
-        since: rwc.query.since,
-        until: rwc.query.until,
-        window_hours: rwc.query.window_hours,
-        format: 'skeleton',
-        repo_path: rwc.query.repo_path,
-      },
-      clusters: cs,
-      result_caps: {
-        clusters_returned: cs.length,
-        clusters_total: rwc.truncation.clusters_total,
-        atoms_returned: cs.reduce((s, c) => s + c.atom_ids.length, 0),
-        atoms_total_in_window: rwc.truncation.atoms_total_in_window,
-        source_breakdown: rwc.truncation.source_breakdown ?? {},
-        truncated: rwc.truncation.truncated || trimmed,
-      },
-      warnings: trimmed
-        ? [
-            ...rwc.warnings,
-            `[FIND_CLUSTERS_RESPONSE_CAP] response retained the ${count} highest-ranked of ${projected.length} clusters under the ${RESULT_BYTE_CEILING}-byte ceiling; narrow since/until, or use group_by for cursor-paged coverage`,
-          ]
-        : rwc.warnings,
+  const sourceBreakdown: Record<string, number> = {};
+  for (const atom of window.atoms) {
+    sourceBreakdown[atom.source.app] = (sourceBreakdown[atom.source.app] ?? 0) + 1;
+  }
+  const total = (count: (group: DiscoveryGroupModel['wire']) => number): number =>
+    models.reduce((sum, model) => sum + count(model.wire), 0);
+  const result = (
+    page: Pick<FindClustersResult, 'mode' | 'groups' | 'next_cursor' | 'membership_page'>,
+  ): FindClustersResult => ({
+    schema_version: 1,
+    tool: 'find_clusters',
+    query,
+    ...page,
+    result_caps: {
+      groups_returned: page.groups.length,
+      groups_total: models.length,
+      unique_turns_total: total((group) => group.unique_turn_count),
+      segments_total: total((group) => group.segment_count),
+      raw_observations_total: total((group) => group.raw_observation_count),
+      source_breakdown: sourceBreakdown,
+      truncated: window.truncated,
+      counts_complete: !window.truncated,
+    },
+    warnings: window.warnings,
+  });
+
+  if (cursor?.kind === 'members') {
+    const group = models.find((candidate) => candidate.wire.group_id === cursor.group_id);
+    if (group === undefined) {
+      throw new DiscoveryCursorError(
+        'STALE',
+        'selected group no longer exists inside the frozen window',
+      );
+    }
+    assertFreshCursor(cursor, group.snapshot_digest, 'selected group membership');
+    const offset = cursor.offset;
+    if (offset >= group.member_order.length) {
+      throw new DiscoveryCursorError('STALE', 'member offset is beyond the current group');
+    }
+    const memberPage = (count: number): FindClustersResult => {
+      const atomIds = group.member_order.slice(offset, offset + count);
+      return result({
+        mode: 'members',
+        groups: [{ ...group.wire, membership_cursor: null }],
+        next_cursor:
+          offset + count < group.member_order.length
+            ? cursorForMemberPage(query, group, offset + count)
+            : null,
+        membership_page: {
+          group_id: group.wire.group_id,
+          atom_ids: atomIds,
+          atoms_returned: atomIds.length,
+          atoms_total: group.member_order.length,
+        },
+      });
     };
-  };
+    const count = largestFitting(
+      group.member_order.length - offset,
+      (n) => jsonByteLength(memberPage(n)) <= responseByteCeiling,
+    );
+    if (count === 0) {
+      throw new Error(
+        `find_clusters: one member ID exceeds the ${responseByteCeiling}-byte response ceiling`,
+      );
+    }
+    return memberPage(count);
+  }
 
-  // Whole lowest-ranked clusters are left out until the envelope fits.
-  return buildResult(
-    largestFitting(
-      projected.length,
-      (count) => jsonByteLength(buildResult(count)) <= RESULT_BYTE_CEILING,
-    ),
+  const snapshotDigest = discoveryGroupSetDigest(models);
+  if (cursor !== undefined) assertFreshCursor(cursor, snapshotDigest, 'group result set');
+  const offset = cursor?.offset ?? 0;
+  if (offset > models.length) {
+    throw new DiscoveryCursorError('STALE', 'group offset is beyond the current result set');
+  }
+  const groupPage = (count: number): FindClustersResult =>
+    result({
+      mode: 'groups',
+      groups: models.slice(offset, offset + count).map((model) => {
+        const representatives = model.wire.representative_atom_ids.length;
+        return {
+          ...model.wire,
+          // Starts right after the representatives, so the two together are
+          // the whole membership once.
+          membership_cursor:
+            model.member_order.length > representatives
+              ? cursorForMemberPage(query, model, representatives)
+              : null,
+        };
+      }),
+      next_cursor:
+        offset + count < models.length
+          ? cursorForGroupPage(query, offset + count, snapshotDigest)
+          : null,
+    });
+  const count = largestFitting(
+    models.length - offset,
+    (n) => jsonByteLength(groupPage(n)) <= responseByteCeiling,
   );
+  if (count === 0 && models.length > offset) {
+    throw new Error(
+      `find_clusters: one group header exceeds the ${responseByteCeiling}-byte response ceiling; lower representative_limit`,
+    );
+  }
+  return groupPage(count);
 }
 
 const findClustersOutputSchema = {
   schema_version: z.literal(1),
   tool: z.literal('find_clusters'),
-  query: z
-    .object({
-      since: z.string(),
-      until: z.string(),
-      window_hours: z.number(),
-      format: z.literal('skeleton'),
+  query: z.object({
+    since: z.string(),
+    until: z.string(),
+    repo_path: z.string().nullable(),
+    group_by: groupBySchema,
+    representative_limit: z.number().int().positive(),
+  }),
+  mode: z.enum(['groups', 'members']),
+  groups: z.array(
+    z.object({
+      group_id: z.string(),
+      identity_quality: z.enum(['canonical', 'fallback']),
+      project_key: z.string().nullable(),
+      canonical_root: z.string().nullable(),
       repo_path: z.string().nullable(),
-      group_by: groupBySchema.optional(),
-      representative_limit: z.number().int().positive().optional(),
+      provider: z.string().optional(),
+      root_thread_id: z.string().optional(),
+      unique_turn_count: z.number().int().nonnegative(),
+      segment_count: z.number().int().nonnegative(),
+      raw_observation_count: z.number().int().nonnegative(),
+      representative_atom_ids: z.array(z.string()),
+      source_breakdown: z.record(z.string(), z.number().int().nonnegative()),
+      time_range: z.object({ from: z.string(), to: z.string() }),
+      thread_count: z.number().int().nonnegative().optional(),
+      unanswered_question_atom_id: z.string().optional(),
+      membership_cursor: z.string().nullable(),
     }),
-  clusters: z.array(z.record(z.string(), z.unknown())),
-  mode: z.enum(['groups', 'members']).optional(),
-  groups: z
-    .array(
-      z.object({
-        group_id: z.string(),
-        identity_quality: z.enum(['canonical', 'fallback']),
-        project_key: z.string().nullable(),
-        canonical_root: z.string().nullable(),
-        repo_path: z.string().nullable(),
-        provider: z.string().optional(),
-        root_thread_id: z.string().optional(),
-        unique_turn_count: z.number().int().nonnegative(),
-        segment_count: z.number().int().nonnegative(),
-        raw_observation_count: z.number().int().nonnegative(),
-        collapsed_observation_count: z.number().int().nonnegative(),
-        representative_atom_ids: z.array(z.string()),
-        source_breakdown: z.record(z.string(), z.number().int().nonnegative()),
-        time_range: z.object({ from: z.string(), to: z.string() }),
-        thread_count: z.number().int().nonnegative().optional(),
-        membership_cursor: z.string().nullable(),
-      }),
-    )
-    .optional(),
+  ),
   membership_page: z
     .object({
       group_id: z.string(),
@@ -230,22 +298,17 @@ const findClustersOutputSchema = {
       atoms_total: z.number().int().nonnegative(),
     })
     .optional(),
-  next_cursor: z.string().nullable().optional(),
-  result_caps: z
-    .object({
-      clusters_returned: z.number(),
-      clusters_total: z.number(),
-      atoms_returned: z.number(),
-      atoms_total_in_window: z.number(),
-      source_breakdown: z.record(z.string(), z.number().int().nonnegative()),
-      truncated: z.boolean(),
-      groups_returned: z.number().int().nonnegative().optional(),
-      groups_total: z.number().int().nonnegative().optional(),
-      unique_turns_total: z.number().int().nonnegative().optional(),
-      segments_total: z.number().int().nonnegative().optional(),
-      raw_observations_total: z.number().int().nonnegative().optional(),
-      counts_complete: z.boolean().optional(),
-    }),
+  next_cursor: z.string().nullable(),
+  result_caps: z.object({
+    groups_returned: z.number().int().nonnegative(),
+    groups_total: z.number().int().nonnegative(),
+    unique_turns_total: z.number().int().nonnegative(),
+    segments_total: z.number().int().nonnegative(),
+    raw_observations_total: z.number().int().nonnegative(),
+    source_breakdown: z.record(z.string(), z.number().int().nonnegative()),
+    truncated: z.boolean(),
+    counts_complete: z.boolean(),
+  }),
   warnings: z.array(z.string()),
 };
 
@@ -254,54 +317,45 @@ export function registerFindClusters(server: McpServer, storage: Storage): void 
     'find_clusters',
     {
       description: FIND_CLUSTERS_DESCRIPTION,
-      // Unknown input keys are rejected.
-      inputSchema: strictInputSchema('find_clusters', {
-        since: isoStringWithOffset.optional(),
-        until: isoStringWithOffset.optional(),
-        window_hours: z.number().min(0.1).max(168).optional(),
-        repo_path: z
-          .string()
-          .max(4096)
-          .optional()
-          .describe(
-            'Absolute project root. Filters candidate atoms by canonical project identity across nested adapter working directories.',
-          ),
-        group_by: groupBySchema
-          .optional()
-          .describe(
-            'Opt in to canonical project headers or provider-scoped root-thread headers. Omit for the ranked-cluster response.',
-          ),
-        representative_limit: z
-          .number()
-          .int()
-          .min(1)
-          .optional()
-          .describe(
-            'Grouped initial calls only: directly hydratable preview IDs per group (default 3).',
-          ),
-        cursor: z
-          .string()
-          .min(1)
-          .max(FIND_CLUSTERS_CURSOR_MAX_CHARS)
-          .optional()
-          .describe(
-            'The only continuation input: a returned top-level `next_cursor` or per-group `membership_cursor` value, passed by itself. It freezes the prior query and fails closed if the result set changed.',
-          ),
-      }, {
-        keyGuidance: {
-          membership_cursor:
-            'find_clusters: `membership_cursor` is a response field, not an input parameter — pass that group’s `membership_cursor` value in the `cursor` parameter, by itself',
-          next_cursor:
-            'find_clusters: `next_cursor` is a response field, not an input parameter — pass the returned `next_cursor` value in the `cursor` parameter, by itself',
+      inputSchema: strictInputSchema(
+        'find_clusters',
+        {
+          since: isoStringWithOffset.optional(),
+          until: isoStringWithOffset.optional(),
+          repo_path: z.string().max(4096).optional().describe('Absolute project root.'),
+          group_by: groupBySchema.optional(),
+          representative_limit: z.number().int().min(1).optional(),
+          cursor: z
+            .string()
+            .min(1)
+            .max(FIND_CLUSTERS_CURSOR_MAX_CHARS)
+            .optional()
+            .describe(
+              'A returned `next_cursor` or `membership_cursor`, sent by itself. It fails if the window’s rows changed since.',
+            ),
         },
-      }),
+        {
+          keyGuidance: {
+            membership_cursor:
+              'find_clusters: `membership_cursor` is a response field, not an input parameter — pass that group’s `membership_cursor` value in the `cursor` parameter, by itself',
+            next_cursor:
+              'find_clusters: `next_cursor` is a response field, not an input parameter — pass the returned `next_cursor` value in the `cursor` parameter, by itself',
+            window_hours:
+              'find_clusters: `window_hours` was removed — groups are formed by stored project and thread identity, not by time gaps; use `since`/`until` for the window',
+          },
+        },
+      ),
       outputSchema: findClustersOutputSchema,
       annotations: { readOnlyHint: true },
     },
     async (input, extra) => {
-      const params = input as FindClustersParams;
       try {
-        const result = await findClusters(storage, params, new Date(), extra.signal);
+        const result = await findClusters(
+          storage,
+          input as FindClustersParams,
+          new Date(),
+          extra.signal,
+        );
         return {
           content: [{ type: 'text', text: JSON.stringify(result) }],
           structuredContent: result as unknown as Record<string, unknown>,
@@ -309,9 +363,7 @@ export function registerFindClusters(server: McpServer, storage: Storage): void 
       } catch (err) {
         if (
           err instanceof Error &&
-          (err instanceof DiscoveryCursorError ||
-            err.message.startsWith('get_recent_work_context: ') ||
-            err.message.startsWith('find_clusters: '))
+          (err instanceof DiscoveryCursorError || err.message.startsWith('find_clusters: '))
         ) {
           return {
             isError: true,

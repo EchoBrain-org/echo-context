@@ -65,35 +65,40 @@ async function collectGroupPages(
     expect(Buffer.byteLength(JSON.stringify(page), 'utf8')).toBeLessThanOrEqual(
       RESULT_BYTE_CEILING,
     );
-    ids.push(...(page.groups ?? []).map((group) => group.group_id));
-    cursor = page.next_cursor ?? null;
+    ids.push(...page.groups.map((group) => group.group_id));
+    cursor = page.next_cursor;
   }
   return ids;
 }
 
 describe('find_clusters grouped routing contract', () => {
-  it('keeps the omitted-group_by legacy envelope free of grouped fields', async () => {
+  it('groups by thread when group_by is omitted, in one envelope for every call', async () => {
     const fixture = await buildForkStormFixture();
-    const result = await findClusters(fixture.store, {
+    const omitted = await findClusters(fixture.store, { since: SINCE, until: UNTIL });
+    const named = await findClusters(fixture.store, {
       since: SINCE,
       until: UNTIL,
+      group_by: 'thread',
     });
 
-    expect(Object.keys(result).sort()).toEqual([
-      'clusters',
+    expect(omitted).toEqual(named);
+    expect(Object.keys(omitted).sort()).toEqual([
+      'groups',
+      'mode',
+      'next_cursor',
       'query',
       'result_caps',
       'schema_version',
       'tool',
       'warnings',
     ]);
-    expect(Object.keys(result.query).sort()).toEqual([
-      'format',
-      'repo_path',
-      'since',
-      'until',
-      'window_hours',
-    ]);
+    expect(omitted.query).toEqual({
+      since: SINCE,
+      until: UNTIL,
+      repo_path: null,
+      group_by: 'thread',
+      representative_limit: 3,
+    });
   });
 
   it('groups the fork storm by canonical project with truthful raw/unique counts', async () => {
@@ -104,7 +109,6 @@ describe('find_clusters grouped routing contract', () => {
       group_by: 'project',
     });
 
-    expect(result.clusters).toEqual([]);
     expect(result.mode).toBe('groups');
     expect(result.next_cursor).toBeNull();
     expect(result.result_caps).toMatchObject({
@@ -117,27 +121,24 @@ describe('find_clusters grouped routing contract', () => {
     });
 
     const groups = new Map(
-      (result.groups ?? []).map((group) => [group.repo_path, group]),
+      result.groups.map((group) => [group.repo_path, group]),
     );
     expect(groups.get('/workspace/echo-brain')).toMatchObject({
       identity_quality: 'canonical',
       unique_turn_count: 72,
       raw_observation_count: 354,
-      collapsed_observation_count: 282,
       thread_count: 3,
       source_breakdown: { codex: 72 },
     });
     expect(groups.get('/workspace/echo-context')).toMatchObject({
       unique_turn_count: 38,
       raw_observation_count: 93,
-      collapsed_observation_count: 55,
       thread_count: 2,
       source_breakdown: { claude_code: 38 },
     });
     expect(groups.get('/workspace/hdc')).toMatchObject({
       unique_turn_count: 13,
       raw_observation_count: 13,
-      collapsed_observation_count: 0,
       thread_count: 2,
     });
 
@@ -209,7 +210,7 @@ describe('find_clusters grouped routing contract', () => {
       until: UNTIL,
       group_by: 'thread',
     });
-    const groups = result.groups ?? [];
+    const groups = result.groups;
 
     expect(groups).toHaveLength(4);
     expect(
@@ -360,7 +361,7 @@ describe('find_clusters grouped routing contract', () => {
       first.next_cursor ?? null,
     );
     const allIds = [
-      ...(first.groups ?? []).map((group) => group.group_id),
+      ...first.groups.map((group) => group.group_id),
       ...remaining,
     ];
     expect(allIds).toHaveLength(GROUPS);
@@ -429,7 +430,7 @@ describe('find_clusters grouped routing contract', () => {
       group_by: 'project',
       representative_limit: 3,
     });
-    const group = (result.groups ?? []).find(
+    const group = result.groups.find(
       (candidate) => candidate.repo_path === '/workspace/echo-brain',
     )!;
     expect(group.representative_atom_ids).toHaveLength(3);
@@ -442,7 +443,7 @@ describe('find_clusters grouped routing contract', () => {
       expect(page.mode).toBe('members');
       expect(page.membership_page?.group_id).toBe(group.group_id);
       ids.push(...(page.membership_page?.atom_ids ?? []));
-      cursor = page.next_cursor ?? null;
+      cursor = page.next_cursor;
     }
 
     expect(ids).toHaveLength(group.segment_count);
@@ -451,7 +452,7 @@ describe('find_clusters grouped routing contract', () => {
     expect(hydrated).toHaveLength(group.segment_count);
   });
 
-  it('pages every admitted group even when the ranked view drops turns', async () => {
+  it('pages every group of a window too large for one result', async () => {
     const store = new TestStorage();
     for (let index = 0; index < 510; index += 1) {
       await appendRoutingTurn(store, {
@@ -474,17 +475,15 @@ describe('find_clusters grouped routing contract', () => {
     expect(result.result_caps).toMatchObject({
       groups_total: 510,
       unique_turns_total: 510,
-      atoms_total_in_window: 510,
+      segments_total: 510,
       counts_complete: true,
       truncated: false,
     });
     expect(result.next_cursor).not.toBeNull();
-    const pages = await collectGroupPages(store, result.next_cursor ?? null);
-    const allIds = [...result.groups!.map((group) => group.group_id), ...pages];
+    const pages = await collectGroupPages(store, result.next_cursor);
+    const allIds = [...result.groups.map((group) => group.group_id), ...pages];
     expect(allIds).toHaveLength(510);
     expect(new Set(allIds).size).toBe(510);
-    const ranked = await findClusters(store, { since: SINCE, until: UNTIL });
-    expect(ranked.result_caps.truncated).toBe(true);
     expect(Buffer.byteLength(JSON.stringify(result), 'utf8')).toBeLessThanOrEqual(
       RESULT_BYTE_CEILING,
     );

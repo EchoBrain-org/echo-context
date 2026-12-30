@@ -61,7 +61,7 @@ const TURN_META = 'src/capture/extractors/_turn_meta.ts';
 const SEARCH = 'src/mcp/tools/search-memories.ts';
 const WAIT = 'src/mcp/tools/wait-for-new-turns.ts';
 const MRU = 'src/mcp/tools/echo-resolve-mru.ts';
-const ENGINE = 'src/mcp/internal/cluster-engine.ts';
+const WINDOW = 'src/mcp/internal/discovery-window.ts';
 const GROUPS = 'src/mcp/internal/discovery-groups.ts';
 const IDENTITY_RULES = 'src/normalize/identity.ts';
 const PROJECT = 'src/project-identity.ts';
@@ -79,6 +79,7 @@ const LEDGER = `${G}ledger-append-only.test.ts`;
 const BUDGETS = 'tests/storage/sqlite-budgets.test.ts';
 const REREAD = 'tests/capture/extractors/reread.test.ts';
 const IDENTITY = `${G}identity.test.ts`;
+const DISCOVERY = 'tests/mcp/discovery-groups.test.ts';
 const PROJECT_RULE = 'tests/storage/project-rule-conformance.test.ts';
 const SEARCH_SCAN = 'tests/mcp/bounded-search.test.ts';
 const SCANS = 'tests/mcp/sparse-storage-consumers.test.ts';
@@ -103,6 +104,7 @@ const OWNER_UPGRADE = 'Owner decision 6: "one installation, one active daemon, o
 const OWNER_HOST = 'Owner decision 1: "Fix Host validation"';
 const OWNER_SENSITIVE = 'Owner principle: "Protect credentials, payment card numbers, SSNs and similar"';
 const OWNER_EVIDENCE = 'Owner principle: "Preserve the original evidence and let the consuming agent decide its relevance"';
+const OWNER_QUESTIONS = 'Owner decision 3: "keep useful open-question information as structured evidence … without keeping a ranking system for it"';
 const README_LEDGER = 'README: "The event ledger remains append-only"';
 const OWNER_IDENTITY = 'Owner decision 5: "a turn is one logical conversational turn even when stored as several segments … Repository identity must be the same in scoped and unscoped retrieval"';
 const OWNER_ONE_OWNER = 'Owner principle: "One owner for each responsibility and piece of state … provider-agnostic core with provider-specific adapters"';
@@ -650,9 +652,9 @@ export const GUARANTEES = [
     where: AGENTS_MEMORY,
     violation: [
       text(
-        ENGINE,
-        'if (events.length >= CLUSTER_MAX_RAW_OBSERVATIONS) {',
-        'if (events.length >= Number.MAX_SAFE_INTEGER) {',
+        WINDOW,
+        "if (observations.length >= WINDOW_MAX_ROWS) return 'rows';",
+        "if (observations.length >= Number.MAX_SAFE_INTEGER) return 'rows';",
       ),
     ],
     tests: [SCANS],
@@ -660,13 +662,13 @@ export const GUARANTEES = [
   },
   {
     id: 'scan-clusters-bytes',
-    rule: 'Cluster discovery keeps a bounded number of stored bytes, however few rows hold them.',
+    rule: 'Discovery keeps a bounded number of stored bytes, however few rows hold them.',
     where: AGENTS_MEMORY,
     violation: [
       text(
-        ENGINE,
-        'if (retainedBytes + storedBytes > CLUSTER_MAX_RAW_STORED_BYTES) {',
-        'if (retainedBytes + storedBytes > Number.MAX_SAFE_INTEGER) {',
+        WINDOW,
+        "if (retainedBytes + storedBytes > WINDOW_MAX_STORED_BYTES) return 'bytes';",
+        "if (retainedBytes + storedBytes > Number.MAX_SAFE_INTEGER) return 'bytes';",
       ),
     ],
     tests: [SCANS],
@@ -676,7 +678,13 @@ export const GUARANTEES = [
     id: 'scan-clusters-delayed-lane',
     rule: 'Looking for late-captured rows reads a bounded number of pages after the window, not the rest of the ledger.',
     where: AGENTS_MEMORY,
-    violation: [text(ENGINE, 'scanLane(delayed, CLUSTER_DELAYED_LANE_MAX_PAGES)', 'scanLane(delayed)')],
+    violation: [
+      text(
+        WINDOW,
+        "await scanLane({ ...scope, since: until, order: 'asc' }, DELAYED_LANE_MAX_PAGES)",
+        "await scanLane({ ...scope, since: until, order: 'asc' })",
+      ),
+    ],
     tests: [SCANS],
     proof: 'does not let 4,001 newer observations starve a historical on-time target',
   },
@@ -736,7 +744,7 @@ export const GUARANTEES = [
   },
   {
     id: 'cancel-clusters',
-    rule: 'A cancelled cluster discovery stops its scan at the next page.',
+    rule: 'A cancelled discovery stops its scan at the next page.',
     where: AGENTS_MEMORY,
     violation: SCAN_IGNORES_CANCEL,
     tests: [SCANS],
@@ -995,9 +1003,9 @@ export const GUARANTEES = [
     where: OWNER_IDENTITY,
     violation: [
       text(
-        ENGINE,
-        'buildRecentWorkContext(events, query, asScanned, mode)',
-        'buildRecentWorkContext(events.map((event) => repoPath === null || event.metadata === undefined || "project_key" in event.metadata || "canonical_root" in event.metadata ? event : { ...event, metadata: { ...event.metadata, project_key: repoPath.project_key } }), query, asScanned, mode)',
+        WINDOW,
+        'atom = normalizeEvent(event);',
+        'atom = normalizeEvent(repoPath === null || event.metadata === undefined || "project_key" in event.metadata || "canonical_root" in event.metadata ? event : { ...event, metadata: { ...event.metadata, project_key: repoPath.project_key } });',
       ),
     ],
     tests: [IDENTITY],
@@ -1039,13 +1047,51 @@ export const GUARANTEES = [
     where: OWNER_IDENTITY,
     violation: [
       text(
-        ENGINE,
-        'buildRecentWorkContext(events, query, asScanned, mode)',
-        'buildRecentWorkContext(events.map((event) => event.metadata === undefined || "project_key" in event.metadata || "repo_root" in event.metadata ? event : { ...event, metadata: { ...event.metadata, project_key: events.find((other) => other.source === event.source && typeof other.metadata?.["project_key"] === "string")?.metadata?.["project_key"] } }), query, asScanned, mode)',
+        WINDOW,
+        'atom = normalizeEvent(event);',
+        'atom = normalizeEvent(event.metadata === undefined || "project_key" in event.metadata || "repo_root" in event.metadata ? event : { ...event, metadata: { ...event.metadata, project_key: rows.find((other) => other.source === event.source && typeof other.metadata?.["project_key"] === "string")?.metadata?.["project_key"] } });',
       ),
     ],
     tests: [IDENTITY],
     proof: 'a row with no project is given none',
+  },
+  {
+    id: 'discovery-every-row-once',
+    rule: 'Discovery lists every row of a window under exactly one group, in each view.',
+    where: OWNER_EVIDENCE,
+    violation: [
+      text(GROUPS, '    group.atoms.push(atom);', '    if (group.atoms.length < 2) group.atoms.push(atom);'),
+    ],
+    tests: [DISCOVERY],
+    proof: 'lists every row of a window under exactly one group',
+  },
+  {
+    id: 'discovery-order-not-content',
+    rule: 'Groups are ordered by their newest row, never by what the rows say.',
+    where: OWNER_QUESTIONS,
+    violation: [
+      text(
+        GROUPS,
+        '    const byTime = compareTimestampInstants(right.wire.time_range.to, left.wire.time_range.to);',
+        '    const byTime = Number(right.wire.unanswered_question_atom_id !== undefined) - Number(left.wire.unanswered_question_atom_id !== undefined) || compareTimestampInstants(right.wire.time_range.to, left.wire.time_range.to);',
+      ),
+    ],
+    tests: [DISCOVERY],
+    proof: 'orders groups by their newest row and never by what the rows say',
+  },
+  {
+    id: 'discovery-question-answered',
+    rule: 'A thread is said to end on an unanswered question only while its last turn by a person is the one that asked.',
+    where: OWNER_QUESTIONS,
+    violation: [
+      text(
+        GROUPS,
+        "    return (atom.action.output ?? '').trimEnd().endsWith('?') ? atom.id : undefined;",
+        "    if ((atom.action.output ?? '').trimEnd().endsWith('?')) return atom.id;",
+      ),
+    ],
+    tests: [DISCOVERY],
+    proof: 'is absent once the person has taken another turn',
   },
   {
     id: 'identity-turn-counted-once',
@@ -1054,8 +1100,8 @@ export const GUARANTEES = [
     violation: [
       text(
         GROUPS,
-        'unique_turn_count: new Set(atoms.map((atom) => turnKey(atom) ?? atom.id)).size,',
-        'unique_turn_count: new Set(atoms.map((atom) => atom.id ?? turnKey(atom))).size,',
+        'unique_turn_count: new Set(oldestFirst.map((atom) => turnKey(atom) ?? atom.id)).size,',
+        'unique_turn_count: new Set(oldestFirst.map((atom) => atom.id ?? turnKey(atom))).size,',
       ),
     ],
     tests: [IDENTITY],

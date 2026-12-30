@@ -3,7 +3,6 @@ import { isAbsolute } from 'node:path';
 import { threadOwner, turnKey } from '../../normalize/identity.js';
 import type { NormalizedContextEvent } from '../../normalize/types.js';
 import { projectKeyForCanonicalRoot } from '../../project-identity.js';
-import type { RecentWorkContextResponse } from '../../trace/types.js';
 import { compareTimestampInstants } from '../../util/timestamp.js';
 import { normaliseRepoPath } from '../util/repo-path.js';
 
@@ -29,12 +28,14 @@ export interface DiscoveryGroup {
   segment_count: number;
   /** Stored rows, including re-reads and inherited copies. */
   raw_observation_count: number;
-  /** Stored rows folded onto a segment already counted. */
-  collapsed_observation_count: number;
   representative_atom_ids: string[];
   source_breakdown: Record<string, number>;
   time_range: { from: string; to: string };
+  /** Project groups: the thread groups its rows form. */
   thread_count?: number;
+  /** Thread groups: the newest turn a person started, when the assistant's
+   * text in it ends with a question mark. Nothing in the window answers it. */
+  unanswered_question_atom_id?: string;
   /** Starts immediately after representative_atom_ids. Concatenating the
    * representatives with every member page yields complete membership once. */
   membership_cursor: string | null;
@@ -46,13 +47,20 @@ export interface DiscoveryGroupModel {
   snapshot_digest: string;
 }
 
+/** The query a cursor continues: the resolved window and scope. */
+export interface DiscoveryQuery {
+  since: string;
+  until: string;
+  repo_path: string | null;
+  group_by: DiscoveryGroupBy;
+  representative_limit: number;
+}
+
 export interface DiscoveryCursor {
-  version: 1;
   kind: 'groups' | 'members';
   group_by: DiscoveryGroupBy;
   since: string;
   until: string;
-  window_hours: number;
   repo_path: string | null;
   offset: number;
   representative_limit: number;
@@ -61,12 +69,11 @@ export interface DiscoveryCursor {
 }
 
 interface CompactDiscoveryCursorBody {
-  v: 1;
+  v: 2;
   k: 'g' | 'm';
   b: 'p' | 't';
   s: string;
   u: string;
-  w: number;
   r: string | null;
   o: number;
   l: number;
@@ -78,7 +85,7 @@ interface CompactDiscoveryCursor extends CompactDiscoveryCursorBody {
   c: string;
 }
 
-interface ThreadIdentity {
+interface GroupIdentity {
   key: string;
   quality: DiscoveryIdentityQuality;
   projectKey: string | null;
@@ -87,8 +94,8 @@ interface ThreadIdentity {
 }
 
 interface MutableGroup {
-  identity: ThreadIdentity;
-  atoms: Map<string, NormalizedContextEvent>;
+  identity: GroupIdentity;
+  atoms: NormalizedContextEvent[];
   threadKeys: Set<string>;
 }
 
@@ -172,43 +179,37 @@ function canonicalRouteFor(atoms: readonly NormalizedContextEvent[]): string | n
     : null;
 }
 
-function projectIdentity(
-  atom: NormalizedContextEvent,
-  clusterId: string,
-): ThreadIdentity {
+/** The project a row is in. Rows that store no project are listed together. */
+function projectIdentity(atom: NormalizedContextEvent): GroupIdentity {
   const projectKey = nonEmpty(atom.project?.key);
-  if (projectKey !== undefined) {
-    return {
-      key: `project\u0000${projectKey}`,
-      quality: atom.project?.fallback === true ? 'fallback' : 'canonical',
-      projectKey,
-    };
-  }
-  // Missing identity falls back to the current cluster, never a machine-wide bucket.
-  return {
-    key: `project-fallback\u0000${clusterId}`,
-    quality: 'fallback',
-    projectKey: null,
-  };
+  return projectKey !== undefined
+    ? {
+        key: `project\u0000${projectKey}`,
+        quality: atom.project?.fallback === true ? 'fallback' : 'canonical',
+        projectKey,
+      }
+    : { key: 'no-project', quality: 'fallback', projectKey: null };
 }
 
-function explicitThreadIdentity(
-  atom: NormalizedContextEvent,
-): ThreadIdentity | undefined {
-  const conversation = atom.conversation;
-  if (conversation === undefined) return undefined;
-  // A row that names a thread but no project is in that thread's group of
-  // such rows, whatever else the query returned.
+/** The thread a row is in, within its project and provider. A row that names
+ * a thread but no project is in that thread's group of such rows. A row that
+ * names no thread (a commit, a meeting note) is listed with the other such
+ * rows of its app in its project. */
+function threadIdentity(atom: NormalizedContextEvent): GroupIdentity {
   const projectKey = nonEmpty(atom.project?.key);
-  const projectPart = projectKey ?? '';
-  const provider = nonEmpty(conversation.provider);
-  if (provider === undefined) return undefined;
-
-  const owner = threadOwner(conversation);
-  if (owner === undefined) return undefined;
+  const conversation = atom.conversation;
+  const provider = nonEmpty(conversation?.provider);
+  const owner = conversation === undefined ? undefined : threadOwner(conversation);
+  if (conversation === undefined || provider === undefined || owner === undefined) {
+    return {
+      key: `unthreaded\u0000${projectKey ?? ''}\u0000${atom.source.app}`,
+      quality: 'fallback',
+      projectKey: projectKey ?? null,
+    };
+  }
   const rootThreadId = nonEmpty(conversation.root_thread_id);
   return {
-    key: `thread\u0000${projectPart}\u0000${provider}\u0000root\u0000${owner}`,
+    key: `thread\u0000${projectKey ?? ''}\u0000${provider}\u0000root\u0000${owner}`,
     quality:
       rootThreadId === undefined || projectKey === undefined || atom.project?.fallback === true
         ? 'fallback'
@@ -219,147 +220,95 @@ function explicitThreadIdentity(
   };
 }
 
-function fallbackThreadIdentity(
-  atom: NormalizedContextEvent,
-  clusterId: string,
-): ThreadIdentity {
-  const projectKey = nonEmpty(atom.project?.key);
-  const projectPart = projectKey ?? `fallback-project:${clusterId}`;
-  return {
-    key: `thread-fallback\u0000${projectPart}\u0000${clusterId}`,
-    quality: 'fallback',
-    projectKey: projectKey ?? null,
-  };
+function compareOldest(left: NormalizedContextEvent, right: NormalizedContextEvent): number {
+  return compareNewest(right, left);
 }
 
-function addToGroup(
-  groups: Map<string, MutableGroup>,
-  identity: ThreadIdentity,
-  atom: NormalizedContextEvent,
-  threadKey?: string,
-): void {
-  let group = groups.get(identity.key);
-  if (group === undefined) {
-    group = {
-      identity,
-      atoms: new Map<string, NormalizedContextEvent>(),
-      threadKeys: new Set<string>(),
-    };
-    groups.set(identity.key, group);
+/** A fact about the rows, not a judgement of them: the last turn a person
+ * started in this thread, if the assistant's text in it ends with a question
+ * mark. A later turn by that person would be the last one instead. */
+function unansweredQuestion(oldestFirst: readonly NormalizedContextEvent[]): string | undefined {
+  for (let i = oldestFirst.length - 1; i >= 0; i -= 1) {
+    const atom = oldestFirst[i]!;
+    const initiator = atom.conversation?.initiator;
+    if (initiator === 'agent' || initiator === 'system') continue;
+    return (atom.action.output ?? '').trimEnd().endsWith('?') ? atom.id : undefined;
   }
-  // One canonically identified member makes the group's identity canonical.
-  if (identity.quality === 'canonical') group.identity = identity;
-  group.atoms.set(atom.id, atom);
-  if (threadKey !== undefined) group.threadKeys.add(threadKey);
+  return undefined;
 }
 
-function buildMutableGroups(
-  response: RecentWorkContextResponse,
-  groupBy: DiscoveryGroupBy,
-): Map<string, MutableGroup> {
-  const groups = new Map<string, MutableGroup>();
-  for (const cluster of response.clusters) {
-    const clusterAtoms = cluster.atom_ids
-      .map((id) => response.atoms[id])
-      .filter((atom): atom is NormalizedContextEvent => atom !== undefined);
-
-    const explicitByKey = new Map<string, ThreadIdentity>();
-    for (const atom of clusterAtoms) {
-      const identity = explicitThreadIdentity(atom);
-      if (identity !== undefined) explicitByKey.set(identity.key, identity);
-    }
-    const soleExplicit =
-      explicitByKey.size === 1 ? [...explicitByKey.values()][0] : undefined;
-
-    if (groupBy === 'project') {
-      for (const atom of clusterAtoms) {
-        const thread =
-          explicitThreadIdentity(atom) ??
-          soleExplicit ??
-          fallbackThreadIdentity(atom, cluster.cluster_id);
-        addToGroup(
-          groups,
-          projectIdentity(atom, cluster.cluster_id),
-          atom,
-          thread.key,
-        );
-      }
-      continue;
-    }
-
-    for (const atom of clusterAtoms) {
-      const identity =
-        explicitThreadIdentity(atom) ??
-        soleExplicit ??
-        fallbackThreadIdentity(atom, cluster.cluster_id);
-      addToGroup(groups, identity, atom);
-    }
-  }
-  return groups;
-}
-
+/** Every atom is in exactly one group: the one its own stored identity names.
+ * Groups are ordered by their newest row, never by what the rows say. */
 export function buildDiscoveryGroups(
-  response: RecentWorkContextResponse,
+  atoms: readonly NormalizedContextEvent[],
   groupBy: DiscoveryGroupBy,
   representativeLimit: number,
 ): DiscoveryGroupModel[] {
-  const mutable = buildMutableGroups(response, groupBy);
-  const models: DiscoveryGroupModel[] = [];
+  const mutable = new Map<string, MutableGroup>();
+  for (const atom of atoms) {
+    const thread = threadIdentity(atom);
+    const identity = groupBy === 'project' ? projectIdentity(atom) : thread;
+    let group = mutable.get(identity.key);
+    if (group === undefined) {
+      group = { identity, atoms: [], threadKeys: new Set<string>() };
+      mutable.set(identity.key, group);
+    }
+    // One canonically identified member makes the group's identity canonical.
+    if (identity.quality === 'canonical') group.identity = identity;
+    group.atoms.push(atom);
+    group.threadKeys.add(thread.key);
+  }
 
+  const models: DiscoveryGroupModel[] = [];
   for (const group of mutable.values()) {
-    const atoms = [...group.atoms.values()];
-    const reps = representatives(atoms, representativeLimit);
-    const representativeIds = reps.map((atom) => atom.id);
+    const oldestFirst = [...group.atoms].sort(compareOldest);
+    const representativeIds = representatives(oldestFirst, representativeLimit).map(
+      (atom) => atom.id,
+    );
     const representativeSet = new Set(representativeIds);
-    const remaining = atoms
-      .filter((atom) => !representativeSet.has(atom.id))
-      .sort(compareNewest);
-    const memberOrder = [...representativeIds, ...remaining.map((atom) => atom.id)];
+    const memberOrder = [
+      ...representativeIds,
+      ...oldestFirst
+        .filter((atom) => !representativeSet.has(atom.id))
+        .reverse()
+        .map((atom) => atom.id),
+    ];
 
     const sourceBreakdown: Record<string, number> = {};
     let rawCount = 0;
-    for (const atom of atoms) {
+    for (const atom of oldestFirst) {
       sourceBreakdown[atom.source.app] = (sourceBreakdown[atom.source.app] ?? 0) + 1;
       rawCount += rawObservationCount(atom);
     }
-    const sorted = [...atoms].sort((left, right) => {
-      const byTime = compareTimestampInstants(
-        left.time.occurred_at,
-        right.time.occurred_at,
-      );
-      return byTime === 0 ? left.id.localeCompare(right.id) : byTime;
-    });
-    // A route is emitted only when every retained atom that carries a root agrees on it.
-    const canonicalRoot = canonicalRouteFor(atoms);
+    // A route is emitted only when every atom that carries a root agrees on it.
+    const canonicalRoot = canonicalRouteFor(oldestFirst);
     const wire: Omit<DiscoveryGroup, 'membership_cursor'> = {
       group_id: groupId(groupBy, group.identity.key),
       identity_quality: group.identity.quality,
       project_key: group.identity.projectKey,
       canonical_root: canonicalRoot,
       repo_path: canonicalRoot,
-      unique_turn_count: new Set(atoms.map((atom) => turnKey(atom) ?? atom.id)).size,
-      segment_count: atoms.length,
+      unique_turn_count: new Set(oldestFirst.map((atom) => turnKey(atom) ?? atom.id)).size,
+      segment_count: oldestFirst.length,
       raw_observation_count: rawCount,
-      collapsed_observation_count: rawCount - atoms.length,
       representative_atom_ids: representativeIds,
       source_breakdown: Object.fromEntries(
-        Object.entries(sourceBreakdown).sort(([left], [right]) =>
-          left.localeCompare(right),
-        ),
+        Object.entries(sourceBreakdown).sort(([left], [right]) => left.localeCompare(right)),
       ),
       time_range: {
-        from: sorted[0]?.time.occurred_at ?? '',
-        to: sorted[sorted.length - 1]?.time.occurred_at ?? '',
+        from: oldestFirst[0]!.time.occurred_at,
+        to: oldestFirst[oldestFirst.length - 1]!.time.occurred_at,
       },
     };
-    if (group.identity.provider !== undefined) {
-      wire.provider = group.identity.provider;
-    }
+    if (group.identity.provider !== undefined) wire.provider = group.identity.provider;
     if (group.identity.rootThreadId !== undefined) {
       wire.root_thread_id = group.identity.rootThreadId;
     }
     if (groupBy === 'project') {
       wire.thread_count = group.threadKeys.size;
+    } else if (group.identity.provider !== undefined) {
+      const unanswered = unansweredQuestion(oldestFirst);
+      if (unanswered !== undefined) wire.unanswered_question_atom_id = unanswered;
     }
 
     models.push({
@@ -374,13 +323,8 @@ export function buildDiscoveryGroups(
   }
 
   models.sort((left, right) => {
-    const byTime = compareTimestampInstants(
-      right.wire.time_range.to,
-      left.wire.time_range.to,
-    );
-    return byTime === 0
-      ? left.wire.group_id.localeCompare(right.wire.group_id)
-      : byTime;
+    const byTime = compareTimestampInstants(right.wire.time_range.to, left.wire.time_range.to);
+    return byTime === 0 ? left.wire.group_id.localeCompare(right.wire.group_id) : byTime;
   });
   return models;
 }
@@ -393,12 +337,11 @@ export function discoveryGroupSetDigest(
 
 function compactCursor(cursor: DiscoveryCursor): CompactDiscoveryCursorBody {
   return {
-    v: 1,
+    v: 2,
     k: cursor.kind === 'groups' ? 'g' : 'm',
     b: cursor.group_by === 'project' ? 'p' : 't',
     s: cursor.since,
     u: cursor.until,
-    w: cursor.window_hours,
     r: cursor.repo_path,
     o: cursor.offset,
     l: cursor.representative_limit,
@@ -448,7 +391,7 @@ export function decodeDiscoveryCursor(raw: string): DiscoveryCursor {
   }
 
   const obj = parsed as Partial<CompactDiscoveryCursor>;
-  if (obj.v !== 1 || (obj.k !== 'g' && obj.k !== 'm')) {
+  if (obj.v !== 2 || (obj.k !== 'g' && obj.k !== 'm')) {
     throw new DiscoveryCursorError('INVALID', 'unsupported cursor version or kind');
   }
   const allowedKeys = new Set([
@@ -457,7 +400,6 @@ export function decodeDiscoveryCursor(raw: string): DiscoveryCursor {
     'b',
     's',
     'u',
-    'w',
     'r',
     'o',
     'l',
@@ -510,17 +452,10 @@ export function decodeDiscoveryCursor(raw: string): DiscoveryCursor {
   }
 
   return {
-    version: 1,
     kind: obj.k === 'g' ? 'groups' : 'members',
     group_by: obj.b === 'p' ? 'project' : 'thread',
     since: obj.s,
     until: obj.u,
-    window_hours:
-      typeof obj.w === 'number' && obj.w >= 0.1 && obj.w <= 168
-        ? obj.w
-        : (() => {
-            throw new DiscoveryCursorError('INVALID', 'invalid window_hours');
-          })(),
     repo_path: obj.r,
     offset,
     representative_limit: representativeLimit,
@@ -529,45 +464,24 @@ export function decodeDiscoveryCursor(raw: string): DiscoveryCursor {
   };
 }
 
-export function cursorForGroupPage(input: {
-  response: RecentWorkContextResponse;
-  group_by: DiscoveryGroupBy;
-  offset: number;
-  representative_limit: number;
-  snapshot_digest: string;
-}): string {
-  return encodeDiscoveryCursor({
-    version: 1,
-    kind: 'groups',
-    group_by: input.group_by,
-    since: input.response.query.since,
-    until: input.response.query.until,
-    window_hours: input.response.query.window_hours,
-    repo_path: input.response.query.repo_path,
-    offset: input.offset,
-    representative_limit: input.representative_limit,
-    snapshot_digest: input.snapshot_digest,
-  });
+export function cursorForGroupPage(
+  query: DiscoveryQuery,
+  offset: number,
+  snapshotDigest: string,
+): string {
+  return encodeDiscoveryCursor({ kind: 'groups', ...query, offset, snapshot_digest: snapshotDigest });
 }
 
-export function cursorForMemberPage(input: {
-  response: RecentWorkContextResponse;
-  group_by: DiscoveryGroupBy;
-  group: DiscoveryGroupModel;
-  offset: number;
-  representative_limit: number;
-}): string {
+export function cursorForMemberPage(
+  query: DiscoveryQuery,
+  group: DiscoveryGroupModel,
+  offset: number,
+): string {
   return encodeDiscoveryCursor({
-    version: 1,
     kind: 'members',
-    group_by: input.group_by,
-    since: input.response.query.since,
-    until: input.response.query.until,
-    window_hours: input.response.query.window_hours,
-    repo_path: input.response.query.repo_path,
-    offset: input.offset,
-    representative_limit: input.representative_limit,
-    snapshot_digest: input.group.snapshot_digest,
-    group_id: input.group.wire.group_id,
+    ...query,
+    offset,
+    snapshot_digest: group.snapshot_digest,
+    group_id: group.wire.group_id,
   });
 }

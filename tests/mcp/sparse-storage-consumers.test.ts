@@ -1,17 +1,36 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  CLUSTER_MAX_RAW_OBSERVATIONS,
-  CLUSTER_MAX_RAW_STORED_BYTES,
-  getRecentWorkContext,
-} from '../../src/mcp/internal/cluster-engine.js';
+  readDiscoveryWindow,
+  WINDOW_MAX_ROWS,
+  WINDOW_MAX_STORED_BYTES,
+  type DiscoveryWindow,
+} from '../../src/mcp/internal/discovery-window.js';
+import { resolveRepoPath } from '../../src/mcp/util/repo-path.js';
 import { echoResolveMru } from '../../src/mcp/tools/echo-resolve-mru.js';
 import { findClusters } from '../../src/mcp/tools/find-clusters.js';
 import { getAtoms } from '../../src/mcp/tools/get-atoms.js';
 import { searchMemories } from '../../src/mcp/tools/search-memories.js';
 import { waitForNewTurns } from '../../src/mcp/tools/wait-for-new-turns.js';
-import type { CaptureEvent, EventPage, QueryFilter } from '../../src/storage/interface.js';
+import type { CaptureEvent, EventPage, QueryFilter, Storage } from '../../src/storage/interface.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 import { TestStorage } from '../fixtures/storage.js';
+
+/** The rows `find_clusters` groups for one window. */
+async function discoveryWindow(
+  storage: Storage,
+  params: { since: string; until: string; repo_path?: string },
+  signal?: AbortSignal,
+): Promise<DiscoveryWindow> {
+  return readDiscoveryWindow(
+    storage,
+    new Date(params.since).toISOString(),
+    new Date(params.until).toISOString(),
+    params.repo_path === undefined ? null : await resolveRepoPath(params.repo_path),
+    signal,
+  );
+}
+
+const atomIds = (window: DiscoveryWindow): string[] => window.atoms.map((atom) => atom.id);
 
 /** Answers its first reads as storage does after inspecting its fill of rows
  * without a match: an empty page and a cursor to read on from. */
@@ -220,11 +239,11 @@ describe('bounded sparse-scan MCP consumers', () => {
       content: 'commit one',
     });
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T00:00:00.000Z',
       until: '2026-05-11T00:00:00.000Z',
     });
-    expect(result.truncation.truncated).toBe(false);
+    expect(result.truncated).toBe(false);
     // One sparse continuation + the successful on-time page + one empty
     // delayed-observation recovery page.
     expect(storage.queryCalls).toBe(3);
@@ -239,12 +258,12 @@ describe('bounded sparse-scan MCP consumers', () => {
       codexTurn({ logicalId: 'behind-sparse-windows', timestamp: '2026-05-09T10:00:00.000Z' }),
     );
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T00:00:00.000Z',
       until: '2026-05-11T00:00:00.000Z',
     });
-    expect(Object.keys(result.atoms)).toEqual([id]);
-    expect(result.truncation.truncated).toBe(false);
+    expect(atomIds(result)).toEqual([id]);
+    expect(result.truncated).toBe(false);
     expect(result.warnings).toEqual([]);
     // Twenty sparse continuations, the on-time page, and one empty delayed page.
     expect(storage.queryCalls).toBe(22);
@@ -259,11 +278,9 @@ describe('bounded sparse-scan MCP consumers', () => {
     cancel.abort(new Error('cancelled by client'));
 
     await expect(
-      getRecentWorkContext(
+      discoveryWindow(
         storage,
         { since: '2026-05-09T00:00:00.000Z', until: '2026-05-11T00:00:00.000Z' },
-        new Date(),
-        'ranked',
         cancel.signal,
       ),
     ).rejects.toThrow('cancelled by client');
@@ -346,17 +363,15 @@ describe('bounded sparse-scan MCP consumers', () => {
       );
     }
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T01:00:00.000-07:00',
       until: '2026-05-09T03:00:00.000-07:00',
-      limit: 1,
     });
 
-    expect(result.truncation.atoms_total_in_window).toBe(10);
-    expect(storage.queryCalls).toBe(1);
+    expect(result.atoms).toHaveLength(10);
   });
 
-  it('counts fail-closed unknown observations as distinct raw candidates', async () => {
+  it('never folds observations whose kind is unknown onto one turn', async () => {
     const storage = new SparseWindowStorage(0, {
       timestamp: '2026-05-09T08:00:00.000Z',
       id: 'unused',
@@ -378,21 +393,16 @@ describe('bounded sparse-scan MCP consumers', () => {
       });
     }
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T09:00:00.000Z',
       until: '2026-05-09T10:00:00.000Z',
-      limit: 1,
     });
 
-    // Unknown observations are deliberately not collapsed by
-    // projectLogicalTurns, so each physical row must also charge the scan's
-    // limit * STORAGE_OVERFETCH candidate target.
-    expect(result.truncation.atoms_total_in_window).toBe(10);
-    expect(result.warnings.join('\n')).toMatch(/storage cap hit/);
-    expect(storage.queryCalls).toBe(1);
+    expect(result.atoms).toHaveLength(11);
+    expect(result.truncated).toBe(false);
   });
 
-  it('counts identity-less inherited observations as distinct raw candidates', async () => {
+  it('never folds inherited observations that carry no turn id', async () => {
     const storage = new SparseWindowStorage(0, {
       timestamp: '2026-05-09T08:00:00.000Z',
       id: 'unused',
@@ -414,18 +424,16 @@ describe('bounded sparse-scan MCP consumers', () => {
       });
     }
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T09:00:00.000Z',
       until: '2026-05-09T10:00:00.000Z',
-      limit: 1,
     });
 
-    expect(result.truncation.atoms_total_in_window).toBe(10);
-    expect(result.warnings.join('\n')).toMatch(/storage cap hit/);
-    expect(storage.queryCalls).toBe(1);
+    expect(result.atoms).toHaveLength(200);
+    expect(result.truncated).toBe(false);
   });
 
-  it('retains bounded on-time normalization failures for deduped warnings without counting them', async () => {
+  it('reports rows a provider cannot read once per kind, and lists the rest', async () => {
     const storage = new SparseWindowStorage(0, {
       timestamp: '2026-05-09T08:00:00.000Z',
       id: 'unused',
@@ -451,20 +459,16 @@ describe('bounded sparse-scan MCP consumers', () => {
       });
     }
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T08:00:00.000Z',
       until: '2026-05-09T11:00:00.000Z',
-      limit: 1,
     });
 
-    expect(Object.keys(result.atoms)).toEqual([contextId]);
+    expect(atomIds(result)).toEqual([contextId]);
     expect(result.warnings.join('\n')).toMatch(
       /codex: missing metadata\.session_id \(10× events skipped\)/,
     );
-    // Ten malformed rows fill the first page but cannot satisfy the logical
-    // target; the valid older row requires a second indexed query. The final
-    // empty query is the delayed-observation lane.
-    expect(storage.queryCalls).toBe(3);
+    expect(result.truncated).toBe(false);
   });
 
   it('does not treat a delayed malformed observation as in-window evidence', async () => {
@@ -487,16 +491,16 @@ describe('bounded sparse-scan MCP consumers', () => {
       },
     });
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T09:00:00.000Z',
       until: '2026-05-09T10:00:00.000Z',
     });
 
-    expect(Object.keys(result.atoms)).toEqual([contextId]);
+    expect(atomIds(result)).toEqual([contextId]);
     expect(result.warnings).toEqual([]);
   });
 
-  it('does not let successfully stored but unnormalizable noise satisfy the logical scan target', async () => {
+  it('leaves out rows that no provider reads, without a warning', async () => {
     const storage = new SparseWindowStorage(0, {
       timestamp: '2026-05-09T08:00:00.000Z',
       id: 'unused',
@@ -516,14 +520,13 @@ describe('bounded sparse-scan MCP consumers', () => {
       });
     }
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T08:00:00.000Z',
       until: '2026-05-09T11:00:00.000Z',
-      limit: 1,
     });
 
-    expect(Object.keys(result.atoms)).toEqual([contextId]);
-    expect(storage.queryCalls).toBe(3);
+    expect(atomIds(result)).toEqual([contextId]);
+    expect(result.warnings).toEqual([]);
   });
 
   it('treats until as an exclusive logical-occurrence boundary', async () => {
@@ -536,13 +539,12 @@ describe('bounded sparse-scan MCP consumers', () => {
       }),
     );
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T09:00:00.000Z',
       until: '2026-05-09T10:00:00.000Z',
     });
 
-    expect(result.truncation.atoms_total_in_window).toBe(0);
-    expect(result.clusters).toEqual([]);
+    expect(result.atoms).toEqual([]);
   });
 
   it('includes a delayed observation by occurrence time', async () => {
@@ -555,13 +557,12 @@ describe('bounded sparse-scan MCP consumers', () => {
       }),
     );
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T09:00:00.000Z',
       until: '2026-05-09T10:00:00.000Z',
     });
 
-    expect(Object.keys(result.atoms)).toEqual([delayedId]);
-    expect(result.truncation.atoms_total_in_window).toBe(1);
+    expect(atomIds(result)).toEqual([delayedId]);
     expect(result.warnings).toEqual([]);
   });
 
@@ -587,10 +588,8 @@ describe('bounded sparse-scan MCP consumers', () => {
       since: '2026-05-01T00:00:00.000Z',
       until: '2026-05-02T00:00:00.000Z',
     });
-    const returnedIds = result.clusters.flatMap((cluster) => cluster.atom_ids);
-
-    expect(returnedIds.filter((id) => id === targetId)).toHaveLength(1);
-    expect(result.result_caps.atoms_total_in_window).toBe(1);
+    expect(result.groups.map((group) => group.representative_atom_ids)).toEqual([[targetId]]);
+    expect(result.result_caps.segments_total).toBe(1);
     expect(result.result_caps.truncated).toBe(true);
     expect(result.warnings).toEqual([
       expect.stringMatching(/DELAYED_OBSERVATION_INPUT_BUDGET.*4 storage pages/),
@@ -613,12 +612,12 @@ describe('bounded sparse-scan MCP consumers', () => {
     await storage.append(second);
 
     const window = { since: '2026-05-09T09:00:00.000Z', until: '2026-05-09T10:00:00.000Z' };
-    const scoped = await getRecentWorkContext(storage, { ...window, repo_path: '/repo' });
-    const unscoped = await getRecentWorkContext(storage, window);
+    const scoped = await discoveryWindow(storage, { ...window, repo_path: '/repo' });
+    const unscoped = await discoveryWindow(storage, window);
 
-    expect(scoped.truncation.atoms_total_in_window).toBe(2);
-    const projects = (result: typeof scoped) =>
-      Object.values(result.atoms)
+    expect(scoped.atoms).toHaveLength(2);
+    const projects = (result: DiscoveryWindow) =>
+      result.atoms
         .map((atom) => atom.project)
         .sort((left, right) => left!.key.localeCompare(right!.key));
     expect(projects(scoped)).toEqual([
@@ -639,13 +638,13 @@ describe('bounded sparse-scan MCP consumers', () => {
     explicit.metadata!['canonical_root'] = '/explicit/canonical/root';
     const explicitId = await storage.append(explicit);
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T09:00:00.000Z',
       until: '2026-05-09T10:00:00.000Z',
       repo_path: '/repo',
     });
 
-    expect(result.atoms[explicitId]!.project).toEqual({
+    expect(result.atoms.find((atom) => atom.id === explicitId)!.project).toEqual({
       key: 'local:workspace:/repo',
       canonical_root: '/explicit/canonical/root',
       observed_root: '/repo/packages/a',
@@ -654,7 +653,7 @@ describe('bounded sparse-scan MCP consumers', () => {
 
   it('cluster discovery caps retained raw observations during an inherited-copy flood', async () => {
     const storage = new TestStorage();
-    for (let index = 0; index <= CLUSTER_MAX_RAW_OBSERVATIONS; index += 1) {
+    for (let index = 0; index <= WINDOW_MAX_ROWS; index += 1) {
       await storage.append({
         source: 'fs:/repo/.codex/sessions/inherited-flood.jsonl',
         timestamp: '2026-05-09T10:00:00.000Z',
@@ -671,15 +670,14 @@ describe('bounded sparse-scan MCP consumers', () => {
       });
     }
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T00:00:00.000Z',
       until: '2026-05-10T00:00:00.000Z',
-      limit: 500,
     });
 
-    expect(result.truncation.truncated).toBe(true);
+    expect(result.truncated).toBe(true);
     expect(result.warnings.join('\n')).toMatch(
-      /STORAGE_INPUT_BUDGET.*raw observations/,
+      /STORAGE_INPUT_BUDGET.*4000 rows/,
     );
 
     const grouped = await findClusters(storage, {
@@ -688,27 +686,26 @@ describe('bounded sparse-scan MCP consumers', () => {
       group_by: 'thread',
     });
     expect(grouped.result_caps.counts_complete).toBe(false);
-    expect(grouped.result_caps.raw_observations_total).toBe(CLUSTER_MAX_RAW_OBSERVATIONS);
-    expect(grouped.warnings.join('\n')).toMatch(/STORAGE_INPUT_BUDGET.*raw observations/);
+    expect(grouped.result_caps.raw_observations_total).toBe(WINDOW_MAX_ROWS);
+    expect(grouped.warnings.join('\n')).toMatch(/STORAGE_INPUT_BUDGET.*4000 rows/);
   });
 
   it('cluster discovery caps retained raw bytes even when row count is small', async () => {
     const storage = new TestStorage();
     const rowsNeeded =
       Math.ceil(
-        CLUSTER_MAX_RAW_STORED_BYTES / Buffer.byteLength(LARGE_TURN_CONTENT),
+        WINDOW_MAX_STORED_BYTES / Buffer.byteLength(LARGE_TURN_CONTENT),
       ) + 1;
     await appendLargeInheritedTurns(storage, rowsNeeded);
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T00:00:00.000Z',
       until: '2026-05-10T00:00:00.000Z',
-      limit: 500,
     });
 
-    expect(result.truncation.truncated).toBe(true);
+    expect(result.truncated).toBe(true);
     expect(result.warnings.join('\n')).toMatch(
-      /STORAGE_INPUT_BUDGET.*retained bytes/,
+      /STORAGE_INPUT_BUDGET.*stored bytes/,
     );
   });
 
@@ -732,12 +729,12 @@ describe('bounded sparse-scan MCP consumers', () => {
       );
     }
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T09:00:00.000Z',
       until: '2026-05-09T10:00:00.000Z',
     });
 
-    expect(Object.keys(result.atoms)).toEqual([targetId]);
+    expect(atomIds(result)).toEqual([targetId]);
     expect(result.warnings.join('\n')).not.toMatch(/STORAGE_INPUT_BUDGET/);
   });
 
@@ -816,20 +813,19 @@ describe('bounded sparse-scan MCP consumers', () => {
     const storage = new TestStorage();
     await appendLargeInheritedTurns(
       storage,
-      Math.ceil(CLUSTER_MAX_RAW_STORED_BYTES / Buffer.byteLength(LARGE_TURN_CONTENT)) + 1,
+      Math.ceil(WINDOW_MAX_STORED_BYTES / Buffer.byteLength(LARGE_TURN_CONTENT)) + 1,
       'local:workspace:/repo',
     );
     const query = vi.spyOn(storage, 'query');
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T00:00:00.000Z',
       until: '2026-05-10T00:00:00.000Z',
-      limit: 500,
       repo_path: '/repo',
     });
 
-    expect(result.truncation.truncated).toBe(true);
-    expect(result.warnings.join('\n')).toMatch(/STORAGE_INPUT_BUDGET.*retained bytes/);
+    expect(result.truncated).toBe(true);
+    expect(result.warnings.join('\n')).toMatch(/STORAGE_INPUT_BUDGET.*stored bytes/);
     expect(query.mock.calls[0]![0]).toMatchObject({
       project_key: 'local:workspace:/repo',
       legacy_project_roots: ['/repo'],

@@ -77,7 +77,7 @@ describe('what a reader is told about turns', () => {
     for (const group_by of ['project', 'thread'] as const) {
       const result = await findClusters(store, { since: SINCE, until: UNTIL, group_by });
       expect(result.groups).toHaveLength(1);
-      expect(result.groups![0]).toMatchObject({
+      expect(result.groups[0]).toMatchObject({
         unique_turn_count: 2,
         segment_count: 4,
         raw_observation_count: 4,
@@ -102,11 +102,10 @@ describe('what a reader is told about turns', () => {
 
     const result = await findClusters(store, { since: SINCE, until: UNTIL, group_by: 'thread' });
     expect(result.groups).toHaveLength(1);
-    expect(result.groups![0]).toMatchObject({
+    expect(result.groups[0]).toMatchObject({
       unique_turn_count: 4,
       segment_count: 4,
       raw_observation_count: 8,
-      collapsed_observation_count: 4,
     });
   });
 
@@ -127,11 +126,10 @@ describe('what a reader is told about turns', () => {
     expect(result.groups).toHaveLength(1);
     // The first two turns were stored again saying something else; the third
     // was stored again unchanged.
-    expect(result.groups![0]).toMatchObject({
+    expect(result.groups[0]).toMatchObject({
       unique_turn_count: 3,
       segment_count: 5,
       raw_observation_count: 6,
-      collapsed_observation_count: 1,
     });
   });
 });
@@ -192,7 +190,7 @@ describe('which project a row is in', () => {
         ...(repo_path !== undefined ? { repo_path } : {}),
       });
       const found: Record<string, string | null> = {};
-      for (const group of result.groups ?? []) {
+      for (const group of result.groups) {
         for (const [name, id] of Object.entries(ids)) {
           if (group.representative_atom_ids.includes(id)) found[name] = group.project_key;
         }
@@ -240,7 +238,7 @@ describe('which project a row is in', () => {
 
     const result = await findClusters(store, { since: SINCE, until: UNTIL, group_by: 'project' });
     expect(
-      result.groups!.map((group) => [group.project_key, group.segment_count, group.identity_quality]).sort(),
+      result.groups.map((group) => [group.project_key, group.segment_count, group.identity_quality]).sort(),
     ).toEqual([
       ['local:workspace:/srv/repo', 2, 'canonical'],
       ['local:workspace:/srv/repo/packages/api', 1, 'fallback'],

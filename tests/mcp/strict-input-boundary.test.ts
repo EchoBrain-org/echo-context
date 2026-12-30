@@ -6,7 +6,6 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { startMcpServer, type McpServerHandle } from '../../src/mcp/server.js';
-import { FIND_CLUSTERS_DESCRIPTION } from '../../src/mcp/tools/find-clusters.js';
 import { TestStorage } from '../fixtures/storage.js';
 import { captureStdout } from '../fixtures/stdout.js';
 
@@ -136,7 +135,7 @@ describe('MCP boundary — unknown-key rejection (B2)', () => {
     });
   });
 
-  it('find_clusters membership_cursor/next_cursor input keys get trap-specific guidance naming `cursor`', async () => {
+  it('find_clusters response-field and removed input keys get guidance naming the parameter to use', async () => {
     const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
@@ -149,6 +148,10 @@ describe('MCP boundary — unknown-key rejection (B2)', () => {
         next_cursor: 'opaque',
       });
       expect(next).toMatch(/next_cursor[\s\S]*`cursor` parameter/);
+      const removed = await callExpectingValidationError(client, 'find_clusters', {
+        window_hours: 8,
+      });
+      expect(removed).toMatch(/window_hours[\s\S]*removed[\s\S]*`since`\/`until`/);
     });
   });
 
@@ -268,17 +271,5 @@ describe('MCP boundary — wait_for_new_turns timezone trap (B3)', () => {
       { required: ['sources'], properties: { sources: { minItems: 1 } } },
       { required: ['source_prefix'] },
     ]);
-  });
-});
-
-describe('find_clusters continuation description (B2 wording)', () => {
-  it('every continuation instruction names `cursor` as the request parameter', () => {
-    expect(FIND_CLUSTERS_DESCRIPTION).toContain('`next_cursor` value in the `cursor` parameter');
-    expect(FIND_CLUSTERS_DESCRIPTION).toContain(
-      '`membership_cursor` value in the `cursor` parameter',
-    );
-    expect(FIND_CLUSTERS_DESCRIPTION).not.toMatch(
-      /`(?:next_cursor|membership_cursor)` by itself/,
-    );
   });
 });

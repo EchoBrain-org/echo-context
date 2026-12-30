@@ -76,7 +76,7 @@ async function reachableIds(
       : await findClusters(store, { cursor: headerCursor! });
     first = false;
     for (const warning of page.warnings ?? []) warnings.add(warning.slice(0, 60));
-    for (const group of page.groups ?? []) {
+    for (const group of page.groups) {
       groups += 1;
       for (const id of group.representative_atom_ids) ids.add(id);
       let cursor = group.membership_cursor;

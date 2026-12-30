@@ -26,8 +26,8 @@ describe('fork-storm-v1 logical topology benchmark', () => {
       collapsed_observations: 337,
       provider_counts: { codex: 85, claude_code: 38 },
       project_counts: { echo_brain: 72, echo_context: 38, hdc: 13 },
-      clusters: 7,
-      max_cluster_size: 24,
+      groups: 7,
+      max_group_size: 24,
       hydrated_ids: 123,
       warnings: [],
       phase3_routing: {

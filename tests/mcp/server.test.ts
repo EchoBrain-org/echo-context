@@ -104,7 +104,7 @@ describe('startMcpServer', () => {
     expect(parsed.received).toBeUndefined();
   });
 
-  it('tools/call find_clusters view=compact passes structuredContent validation', async () => {
+  it('tools/call find_clusters with no group_by passes structuredContent validation', async () => {
     const storage = new TestStorage();
     for (let i = 0; i < 2; i++) {
       await storage.append({
@@ -134,10 +134,11 @@ describe('startMcpServer', () => {
     expect(result.structuredContent).toBeDefined();
     expect(result.structuredContent?.['query']).toBeDefined();
     expect(result.structuredContent?.['result_caps']).toBeDefined();
-    expect(result.structuredContent?.['clusters']).toBeDefined();
+    expect(result.structuredContent?.['mode']).toBe('groups');
+    expect(result.structuredContent?.['groups']).toHaveLength(1);
   });
 
-  it('tools/call find_clusters group_by=project validates the grouped union shape', async () => {
+  it('tools/call find_clusters group_by=project passes structuredContent validation', async () => {
     const storage = new TestStorage();
     await storage.append({
       source: 'fs:/repo/.codex/sessions/2026/05/20/rollout.jsonl',
@@ -173,7 +174,6 @@ describe('startMcpServer', () => {
 
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent?.['mode']).toBe('groups');
-    expect(result.structuredContent?.['clusters']).toEqual([]);
     expect(result.structuredContent?.['groups']).toEqual([
       expect.objectContaining({
         project_key: 'local:workspace:/repo',

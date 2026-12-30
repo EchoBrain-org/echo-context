@@ -131,7 +131,7 @@ calls or thinking changed in place is listed once for each version. A copy in
 another file, and a row stored before places were recorded, is known by its
 text.
 
-`find_clusters` folds raw observations onto segments before clustering, never
+`find_clusters` folds raw observations onto segments before grouping, never
 treats a later inherited copy as new activity, and reports the three counts
 separately: `unique_turn_count` (turns), `segment_count` (the IDs a group
 lists) and `raw_observation_count` (stored rows). If a bounded scan contains
@@ -139,13 +139,42 @@ only inherited observations, one representative is retained and evaluated at
 the turn's original occurrence time. A row without a provider turn ID is its
 own turn.
 
-Thread topology is project-partitioned and bounded. Explicit root lineage is
-authoritative; repo/workspace and generic conversation references are
-descriptive only. Concrete strong work artifacts may connect activity; weak
-file and document references can attach unowned activity but cannot merge two
-explicit roots, while branch references are descriptive only. The default
-continuity gap stays four hours regardless of retrieval lookback, and the graph
-is emitted as a deterministic spanning forest rather than a pairwise clique.
+## Discovery
+
+`find_clusters` lists what happened in a time window by the identity each row
+stored, and by nothing else:
+
+- `group_by: "thread"` (the default): a root thread with its sub-agents, per
+  project and app. Rows that name no thread, such as commits and meeting
+  notes, are listed together per project and app.
+- `group_by: "project"`: every row of a project, with a `repo_path` that can
+  be passed back to scope later retrieval. Rows that stored no project are
+  listed together.
+
+Every turn, commit and note in the window is in exactly one group of each
+view. Groups are ordered by their newest row. Nothing is ranked, labelled or
+left out, and no row is given a project or thread it did not store. Rows that
+no provider reads (coordination and derived records) are not listed; search
+and `get_atoms` read them.
+
+A thread group may carry `unanswered_question_atom_id`: its last turn started
+by a person, when the assistant's text there ends with a question mark. It is
+a fact about those rows in that window and does not move the group.
+
+Each group reports its counts, source coverage, a time range, and a few
+representative IDs (the newest row of each app, then the newest rows). Group
+pages use the top-level `next_cursor`. A group larger than its representatives
+has a `membership_cursor`; the representatives plus its member pages are the
+whole group, each ID once. A cursor freezes the resolved window and fails
+closed if the rows in it changed.
+
+Historical git commits are listed under their project, in a group of their
+own. Earlier releases also attached a commit to the Claude Code session that
+had touched the same file; that link is gone. On the ledger measured before
+the change it existed in 353 day-window clusters holding 2,630 commits, all
+captured before 17 July 2026, and nowhere since. The commits and the sessions
+are all still stored and reachable: by `search_memories` (a SHA, a path, or
+`source_app: "git"`), by `find_clusters` for the project, and by `get_atoms`.
 
 Run the synthetic fork/copy regression benchmark with:
 
@@ -155,32 +184,9 @@ node --import tsx tools/benchmark-context-topology.ts
 
 It is a deterministic synthetic regression, not a substitute for capture and
 SQLite integration tests. It verifies raw-ledger preservation, logical
-collapse, canonical project scope, seven-thread topology, complete
+collapse, canonical project scope, seven thread groups, complete
 `find_clusters` → `get_atoms` hydration, wire size, and bounded latency under
-a 10× inherited-copy stress case. Its report also includes the opt-in project
-and root-thread routing envelopes, representative-ID cost, and lossless member
-pagination.
-
-## Agent-facing context routing
-
-The MCP roster is six read-only tools. Agents may opt into a lean routing
-projection:
-
-- `group_by: "project"` returns canonical project keys and a `repo_path` that
-  can be passed back to scope later retrieval.
-- `group_by: "thread"` groups a root thread with its child-agent activity,
-  partitioned by canonical project and provider.
-- Each group reports unique logical turns, represented raw observations,
-  collapsed-copy count, source coverage, a time range, and a small set of
-  stored representative IDs.
-
-Grouped discovery pages every logical turn the bounded storage scan admits;
-the response limit and ranking apply only to the ungrouped view.
-Grouped header pages use top-level `next_cursor`. A group whose membership is
-larger than its representative preview has `membership_cursor`; concatenate
-the representative IDs with each returned member page for complete,
-duplicate-free membership. Group cursors freeze the resolved time window and
-fail closed if delayed capture changes the bounded result set.
+a 10× inherited-copy stress case.
 
 `get_atoms` returns whole turns, capped at 50 requested IDs and 80,000 response bytes. When
 that byte budget defers existing atoms, repeat the same IDs and projection
@@ -355,7 +361,7 @@ fresh hosted runners:
 Each lane packs once, installs that disposable tarball into an isolated local
 consumer, starts the installed `dist/cli.js` against scratch state, writes new
 Codex and Claude Code turns only after health is green, and retrieves both
-through raw search and normalized `find_clusters`. The tarball never leaves the
+through search and `find_clusters`. The tarball never leaves the
 runner and is not a release or promotion artifact. Windows process termination
 is forceful, so that lane proves bounded teardown and scratch cleanup rather
 than graceful signal handling.

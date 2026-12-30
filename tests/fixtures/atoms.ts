@@ -4,7 +4,7 @@ import type {
   NormalizedContextEvent,
   ObservedState,
   ProjectRef,
-} from '../../../src/normalize/types.js';
+} from '../../src/normalize/types.js';
 
 export interface AtomSpec {
   id: string;

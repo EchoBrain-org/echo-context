@@ -331,7 +331,7 @@ describe("canonical_root capture stamping", () => {
       repo_path: linkedRepo,
     });
     expect(
-      clusters.clusters.some((cluster) => cluster.atom_ids.includes(event.id)),
+      clusters.groups.some((group) => group.representative_atom_ids.includes(event.id)),
     ).toBe(true);
 
     const waited = await waitForNewTurns(storage, {
