@@ -157,6 +157,13 @@ describe('find_clusters', () => {
     await expect(findClusters(storage, { cursor: `${cursor.slice(0, -2)}xx` })).rejects.toThrow(
       /FIND_CLUSTERS_CURSOR_INVALID/,
     );
+    // A cursor an earlier release issued cannot be continued, only started again.
+    const earlier = Buffer.from(
+      JSON.stringify({ ...JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')), v: 1 }),
+    ).toString('base64url');
+    await expect(findClusters(storage, { cursor: earlier })).rejects.toThrow(
+      /FIND_CLUSTERS_CURSOR_STALE.*restart the original discovery query without a cursor/,
+    );
     const members = await findClusters(storage, { cursor });
     expect(members.mode).toBe('members');
     expect(members.query).toEqual(first.query);

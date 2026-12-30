@@ -404,8 +404,11 @@ export function decodeDiscoveryCursor(raw: string): DiscoveryCursor {
   }
 
   const obj = parsed as Partial<CompactDiscoveryCursor>;
-  if (obj.v !== 2 || (obj.k !== 'g' && obj.k !== 'm')) {
-    throw new DiscoveryCursorError('INVALID', 'unsupported cursor version or kind');
+  if (obj.v !== 2) {
+    throw new DiscoveryCursorError('STALE', 'cursor is from another version');
+  }
+  if (obj.k !== 'g' && obj.k !== 'm') {
+    throw new DiscoveryCursorError('INVALID', 'unsupported cursor kind');
   }
   const allowedKeys = new Set([
     'v',
