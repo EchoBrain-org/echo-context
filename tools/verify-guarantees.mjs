@@ -55,6 +55,7 @@ const LAUNCHD = 'src/runtime/launchd.ts';
 const SERVER = 'src/mcp/server.ts';
 const SQLITE = 'src/storage/sqlite.ts';
 const PAGES = 'src/storage/pages.ts';
+const WAL_FIT = 'src/storage/wal-fit.ts';
 const CALLS = 'src/mcp/request-log.ts';
 const TURN_META = 'src/capture/extractors/_turn_meta.ts';
 const SEARCH = 'src/mcp/tools/search-memories.ts';
@@ -83,7 +84,9 @@ const SEARCH_SCAN = 'tests/mcp/bounded-search.test.ts';
 const SCANS = 'tests/mcp/sparse-storage-consumers.test.ts';
 const MATCH = 'tests/mcp/wire-shape/match.test.ts';
 const CLAUDE_CAPTURE = 'tests/capture/extractors/claude-code.test.ts';
+const SAME_TURN = 'tests/capture/extractors/same-turn.test.ts';
 const COMMANDS = 'tests/runtime/launchd-commands.test.ts';
+const REFUSALS = 'tests/runtime/launchd-refusals.test.ts';
 const FAILURES = 'tests/runtime/launchd-failures.test.ts';
 const CUTOVER_STEPS = 'tests/runtime/launchd-cutover-interruptions.test.ts';
 const ROLLBACK_STEPS = 'tests/runtime/launchd-rollback-interruptions.test.ts';
@@ -897,6 +900,16 @@ export const GUARANTEES = [
     proof: 'stores a turn shortened to fit storage once',
   },
   {
+    id: 'reread-idless-turn-kept',
+    rule: 'A new turn without a turn id is stored when the only stored event that says the same has one.',
+    where: OWNER_REPLAY,
+    violation: [
+      text(SHARED, '        row.id === undefined &&\n        !spokenFor(row) &&', '        !spokenFor(row) &&'),
+    ],
+    tests: [SAME_TURN],
+    proof: 'stores a turn without an id when the only stored event has one, even at the same time',
+  },
+  {
     id: 'rewrite-moved-not-again',
     rule: 'A file rewritten in place with its positions moved stores no surviving turn again.',
     where: OWNER_REPLAY,
@@ -1111,6 +1124,44 @@ export const GUARANTEES = [
     proof: 'refuses a second daemon without touching the database',
   },
   {
+    id: 'pid-lock-one-holder',
+    rule: 'The pid lock a live process holds is not given to a second one.',
+    where: OWNER_UPGRADE,
+    violation: [atStart('src/runtime/pid-lock.ts', 'isProcessAlive', `${ALWAYS} return false;`)],
+    tests: ['tests/runtime/pid-lock.test.ts'],
+    proof: 'holds this process id until it is released, and leaves nothing behind',
+  },
+  {
+    id: 'wal-of-another-file-refused',
+    rule: 'A daemon does not start on a database file whose write-ahead log was written for another file.',
+    where: OWNER_UPGRADE,
+    violation: [atStart(WAL_FIT, 'assertWalFitsDatabase', `${ALWAYS} return;`)],
+    tests: ['tests/runtime/context-runtime.test.ts'],
+    proof: 'refuses to start on a database file that was copied over beside the log of a killed daemon',
+  },
+  {
+    id: 'wal-lost-block-accepted',
+    rule: 'A sound database whose write-ahead log lost a block is not refused.',
+    where: OWNER_UPGRADE,
+    violation: [
+      text(
+        WAL_FIT,
+        '      if (frame.readUInt32BE(16) !== sum[0] || frame.readUInt32BE(20) !== sum[1]) break;\n',
+        '',
+      ),
+    ],
+    tests: ['tests/storage/wal-fit.test.ts'],
+    proof: 'accepts a sound database whose log lost a block to a power cut',
+  },
+  {
+    id: 'same-port-agent-refused',
+    rule: 'Install and cutover are refused while another agent of this package that names the port is loaded.',
+    where: OWNER_UPGRADE,
+    violation: [atStart(LAUNCHD, 'assertNoOtherAgentOnPort', `${ALWAYS} return;`)],
+    tests: [REFUSALS],
+    proof: 'refuses a cutover while a third agent is disabled but still loaded',
+  },
+  {
     id: 'migration-race',
     rule: 'A migration another daemon finished first is not applied again, so the database two racing daemons leave still opens.',
     where: OWNER_UPGRADE,
@@ -1290,8 +1341,8 @@ export const GUARANTEES = [
     violation: [
       text(
         LAUNCHD,
-        "  if (receipt.status === 'rollback_ambiguous') {\n    try {\n",
-        "  if (receipt.status === 'rollback_ambiguous' && Date.now() < 0) {\n    try {\n",
+        "  if (receipt.status === 'rollback_ambiguous') {\n    let rollbackNotFinished",
+        "  if (receipt.status === 'rollback_ambiguous' && Date.now() < 0) {\n    let rollbackNotFinished",
       ),
     ],
     tests: [FAILURES],
