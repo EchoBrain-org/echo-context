@@ -18,6 +18,8 @@ const REFUSED = [
   '2026-04-30T25:00:00Z',
   '2026-04-30T05:00:00+24:00',
   'yesterday',
+  // Well formed, and longer than storage reads a timestamp.
+  `2026-04-30T12:00:00.${'1'.repeat(150)}Z`,
 ];
 
 describe('timestamps a tool accepts', () => {
@@ -33,6 +35,12 @@ describe('timestamps a tool accepts', () => {
         /tool: since must be a valid ISO 8601 timestamp with an explicit offset/,
       );
     }
+  });
+
+  it('refuses an overlong timestamp by name, before the search runs', async () => {
+    await expect(
+      searchMemories(new TestStorage(), { until: `2026-04-30T12:00:00.${'1'.repeat(150)}Z` }),
+    ).rejects.toThrow(/search_memories: until must be a valid ISO 8601 timestamp/);
   });
 
   it('refuses an hours-only offset by name, before the search runs', async () => {

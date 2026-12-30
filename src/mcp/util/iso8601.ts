@@ -6,9 +6,17 @@ import { z } from 'zod';
 export const ISO8601_TZ_REQUIRED_RE =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/;
 
-/** Accepted means the query can read it: the shape alone admits an hour 25. */
+/** Longer than any instant needs, and well inside what storage reads. */
+const MAX_TIMESTAMP_CHARS = 64;
+
+/** Accepted means the query can read it: the shape alone admits an hour 25
+ * and a fraction of any length. */
 function isReadableWithOffset(value: string): boolean {
-  return ISO8601_TZ_REQUIRED_RE.test(value) && !Number.isNaN(Date.parse(value));
+  return (
+    value.length <= MAX_TIMESTAMP_CHARS &&
+    ISO8601_TZ_REQUIRED_RE.test(value) &&
+    !Number.isNaN(Date.parse(value))
+  );
 }
 
 export const isoStringWithOffset = z
