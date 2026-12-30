@@ -281,6 +281,15 @@ function ledger(dbPath) {
   }
 }
 
+/** The result a command printed, or what it said instead of one. */
+function printed(result) {
+  try {
+    return JSON.parse(result.stdout);
+  } catch {
+    return fail(`the command printed no result:\n${result.stderr}${result.stdout}`);
+  }
+}
+
 function plistPath(name) {
   return join(launchAgents, `${name}.plist`);
 }
@@ -411,6 +420,7 @@ function cleanUp() {
     }
   }
   stopProcessesOf(scratch);
+  if (process.env.ECHO_VERIFY_KEEP === '1') return;
   rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 
@@ -572,7 +582,7 @@ async function upgradeSteps({ tarball, digests, port, label }) {
   }
 
   await step('upgrade: rows unchanged, the new version healthy, capture resumes without re-reading', async () => {
-    const result = JSON.parse((await cli(upgrade(one))).stdout);
+    const result = printed(await cli(upgrade(one)));
     check(result.outcome === 'upgraded', `outcome ${result.outcome}`);
     await expectServing(one, homeOne, newVersion);
     const after = ledger(database(homeOne));
@@ -589,14 +599,14 @@ async function upgradeSteps({ tarball, digests, port, label }) {
         resumed.holding('upgrade-codex-before') === before.holding('upgrade-codex-before'),
       `capture re-read history: ${before.events} events before, ${resumed.events} after one new turn`,
     );
-    const again = JSON.parse((await cli(upgrade(one))).stdout);
+    const again = printed(await cli(upgrade(one)));
     check(again.outcome === 'unchanged', `a second upgrade did ${again.outcome}`);
     check(ledger(backupOf(homeOne)).digest === before.digest, 'a second upgrade replaced the backup');
     checkNoCredentialWritten();
   });
 
   await step('restore: the previous release on its backup, and the turns captured since are captured again', async () => {
-    const result = JSON.parse((await cli(['restore', '--label', one])).stdout);
+    const result = printed(await cli(['restore', '--label', one]));
     check(result.outcome === 'restored', `outcome ${result.outcome}`);
     await expectServing(one, homeOne, previous.version);
     await until('the previous release to capture the later turn again', captured(homeOne, 'upgrade-claude-after'));
@@ -620,14 +630,14 @@ async function upgradeSteps({ tarball, digests, port, label }) {
       check(killed.signal === 'SIGKILL', `the upgrade was not killed at ${at}: ${killed.stderr}`);
     };
     const finishByUpgrade = async () => {
-      const result = JSON.parse((await cli(upgrade(one))).stdout);
+      const result = printed(await cli(upgrade(one)));
       check(result.outcome === 'upgraded', `outcome ${result.outcome}: ${result.error}`);
       await expectServing(one, homeOne, newVersion);
       check(ledger(database(homeOne)).digest === before.digest, 'the finished upgrade changed the stored events');
       check(record(one).step === 'done', `the record says ${record(one).step}`);
     };
     const backToPrevious = async (options) => {
-      const result = JSON.parse((await cli(['restore', '--label', one], options)).stdout);
+      const result = printed(await cli(['restore', '--label', one], options));
       check(result.outcome === 'restored', `outcome ${result.outcome}`);
       await expectServing(one, homeOne, previous.version);
       const restored = ledger(database(homeOne));
@@ -671,11 +681,11 @@ async function upgradeSteps({ tarball, digests, port, label }) {
     });
 
     await step('upgrade whose new version never becomes healthy returns to the previous release', async () => {
-      const failed = await cli(upgrade(one, ['--health-timeout', '6']), {
+      const failed = await cli(upgrade(one, ['--health-timeout', '15']), {
         env: { FAKE_LAUNCHD_FAULT: `never-answers:${one}` },
         expectFailure: true,
       });
-      const result = JSON.parse(failed.stdout);
+      const result = printed(failed);
       check(result.outcome === 'restored' && /did not become exact-artifact healthy/.test(result.error), `unexpected result: ${failed.stdout}`);
       await expectServing(one, homeOne, previous.version);
       check(ledger(database(homeOne)).digest === before.digest, 'the failed upgrade lost or changed a row');
@@ -689,7 +699,7 @@ async function upgradeSteps({ tarball, digests, port, label }) {
         live.exec('CREATE TABLE context_database (unexpected)');
         live.close();
         const failed = await cli(upgrade(one), { expectFailure: true });
-        const result = JSON.parse(failed.stdout);
+        const result = printed(failed);
         check(result.outcome === 'restored' && /context_database already exists/.test(result.error), `unexpected result: ${failed.stdout}`);
         await expectServing(one, homeOne, previous.version);
         const restored = ledger(database(homeOne));
@@ -754,7 +764,7 @@ async function upgradeSteps({ tarball, digests, port, label }) {
       check(killed.signal === 'SIGKILL', `the adoption was not killed: ${killed.stderr}`);
       check(existsSync(plistPath(one)) && !existsSync(plistPath(versioned)), 'the kill did not fall between the two plists');
     }
-    const result = JSON.parse((await cli(adopt)).stdout);
+    const result = printed(await cli(adopt));
     check(result.outcome === 'upgraded' && result.label === one, `unexpected result: ${JSON.stringify(result)}`);
     await expectServing(one, homeAdopted, newVersion);
     check(!existsSync(plistPath(versioned)), 'the versioned plist is still there');
@@ -762,7 +772,7 @@ async function upgradeSteps({ tarball, digests, port, label }) {
     check(plistValue(one, 'ECHO_CONTEXT_DB_PATH') === database(homeAdopted), 'the adoption moved the database');
     check(ledger(database(homeAdopted)).digest === adopted.digest, 'the adoption changed the stored events');
 
-    const back = JSON.parse((await cli(['restore', '--label', one])).stdout);
+    const back = printed(await cli(['restore', '--label', one]));
     check(back.outcome === 'restored' && back.label === versioned, `unexpected result: ${JSON.stringify(back)}`);
     await expectServing(versioned, homeAdopted, previous.version);
     check(!existsSync(plistPath(one)), 'the restore left the new plist');
@@ -853,6 +863,7 @@ async function main() {
   ].map((name) => join(scratch, 'homes', name));
   const [legacy, next, stale, interrupted, unstartable, lateFailure, silent] = labels;
 
+  if (process.env.ECHO_VERIFY_UPGRADE_ONLY !== '1') {
   await step('daemon run: start, healthy status, capture, clean stop', async () => {
     let log = '';
     const foreground = spawn(cliPath, ['daemon', 'run', ...runtimeOptions(seedHome, port)], {
@@ -1127,6 +1138,7 @@ async function main() {
     check(readdirSync(launchAgents).length === 0, 'plists remain in the scratch LaunchAgents folder');
   });
 
+  }
   await upgradeSteps({ tarball, digests, port, label });
 
   check(liveLaunchdState() === liveBefore, 'the real LaunchAgents folder or loaded echo jobs changed');
