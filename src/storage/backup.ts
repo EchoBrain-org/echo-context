@@ -154,6 +154,13 @@ export function copyDatabaseFiles(path: string, folder: string): void {
   }
 }
 
+/** Whether SQLite failed because another connection has the database open:
+ * `SQLITE_BUSY` and `SQLITE_LOCKED` with their extended codes, and
+ * `SQLITE_PROTOCOL`, which is a lock on the log's index that never cleared. */
+export function isInUse(err: unknown): boolean {
+  return /^SQLITE_(BUSY|LOCKED|PROTOCOL)/.test((err as { code?: string }).code ?? '');
+}
+
 /** Whether SQLite failed because the file it was given is damaged. */
 export function isDamage(err: unknown): boolean {
   return /^SQLITE_(CORRUPT|NOTADB|IOERR_SHORT_READ)/.test((err as { code?: string }).code ?? '');
@@ -163,11 +170,14 @@ export function isDamage(err: unknown): boolean {
  * keeps its inode, which releases through 0.1.0-beta.11 are bound to, and
  * SQLite deals with whatever log is beside it. A file too damaged for SQLite
  * to write into is emptied first, in place, and its log removed. `holds` is
- * what the backup held when it was taken. */
+ * what the backup held when it was taken. `beforeWrite` runs once the backup
+ * has passed its check, as the last thing before the database is written,
+ * and stops the restore by throwing. */
 export async function restoreDatabase(
   backupPath: string,
   path: string,
   holds: DatabaseState,
+  beforeWrite?: () => void,
 ): Promise<DatabaseState> {
   const dbPath = realDatabasePath(path);
   const expected = readDatabaseState(backupPath, { check: true });
@@ -182,6 +192,7 @@ export async function restoreDatabase(
       source.close();
     }
   };
+  beforeWrite?.();
   try {
     await write();
   } catch (err) {

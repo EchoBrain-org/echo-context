@@ -1465,26 +1465,83 @@ export const GUARANTEES = [
     violation: [
       text(
         UPGRADE,
-        '      did.push(putAside(record));',
-        '      if (Date.now() < 0) did.push(putAside(record));',
+        '  copyDatabaseFiles(copy.of, copy.path);',
+        '  if (Date.now() < 0) copyDatabaseFiles(copy.of, copy.path);',
       ),
     ],
     tests: [UPGRADES],
     proof: 'copies the database\'s files as they are before a restore replaces them',
   },
   {
-    id: 'restore-reads-before-it-copies',
-    rule: 'A return writes nothing to the database or its log before it has copied them.',
+    id: 'copy-is-the-first-touch',
+    rule: 'The copy is the first thing that touches a stopped database: nothing opens it, in any mode, between the stop and the copy.',
     where: RESTORE_RULE,
     violation: [
       text(
         UPGRADE,
-        '    assertNoLiveWriter(record.databasePath);',
-        '    assertNoLiveWriter(record.databasePath);\n    acquireDatabaseAuthority(record.databasePath)?.release();',
+        '  const copy = putAside(record);',
+        '  assertNoLiveWriter(dbPath, dbPath);\n  const copy = putAside(record);',
       ),
     ],
     tests: [UPGRADES],
     proof: 'copies the database\'s files as they are before a restore replaces them',
+  },
+  {
+    id: 'copy-is-the-first-touch-after-kill',
+    rule: 'Wherever a kill leaves a return, the run that finishes it opens the database neither before its copy nor between the copy and the write.',
+    where: RESTORE_RULE,
+    violation: [
+      text(
+        UPGRADE,
+        '  copy.notInBackup = onlyInCopy(copy, record.backup.path);',
+        '  copy.notInBackup = onlyInCopy(copy, record.backup.path);\n  readDatabaseState(dbPath, { check: false });',
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'a fresh copy before every overwrite, and none once the database is back',
+  },
+  {
+    id: 'empty-file-keeps-its-log',
+    rule: 'An emptied database file is copied with its full log, and the copy is not opened, since SQLite deletes the log of an empty file it opens.',
+    where: RESTORE_RULE,
+    violation: [
+      text(
+        UPGRADE,
+        '  if (!existsSync(file) || statSync(file).size === 0) return null;',
+        '  if (!existsSync(file)) return null;',
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'copies an emptied database file with its full log',
+  },
+  {
+    id: 'restore-looks-again-before-writing',
+    rule: 'A return does not write over a database whose file or log was written after they were copied.',
+    where: RESTORE_RULE,
+    violation: [
+      text(UPGRADE, '    if (writeMarks(dbPath) !== asCopied) {', '    if (writeMarks(dbPath) !== asCopied && Date.now() < 0) {'),
+    ],
+    tests: [UPGRADES],
+    proof: 'does not write over a database that was written right after it was copied',
+  },
+  {
+    id: 'restore-looks-after-the-backup-check',
+    rule: 'The look for a writer is the last thing before the write: the backup is checked before it.',
+    where: RESTORE_RULE,
+    violation: [
+      text(BACKUP, '  beforeWrite?.();\n  try {\n    await write();', '  try {\n    await write();'),
+      text(BACKUP, '  const expected = readDatabaseState(backupPath, { check: true });', '  beforeWrite?.();\n  const expected = readDatabaseState(backupPath, { check: true });'),
+    ],
+    tests: [BACKUPS],
+    proof: 'looks once more, after the backup is checked, before it writes',
+  },
+  {
+    id: 'in-use-refuses',
+    rule: 'Every SQLite error that means another connection has the database open refuses: SQLITE_BUSY and SQLITE_LOCKED with their extended codes, and SQLITE_PROTOCOL.',
+    where: RESTORE_RULE,
+    violation: [atStart(BACKUP, 'isInUse', `${ALWAYS} return ['SQLITE_BUSY', 'SQLITE_LOCKED'].includes($0.code);`)],
+    tests: [BACKUPS],
+    proof: 'SQLITE_BUSY_RECOVERY means another connection has the database open',
   },
   {
     id: 'restore-needs-copy',
@@ -1493,8 +1550,8 @@ export const GUARANTEES = [
     violation: [
       text(
         UPGRADE,
-        '  copyDatabaseFiles(of, path);',
-        '  try {\n    copyDatabaseFiles(of, path);\n  } catch {\n    // carry on\n  }',
+        '  copyDatabaseFiles(copy.of, copy.path);',
+        '  try {\n    copyDatabaseFiles(copy.of, copy.path);\n  } catch {\n    // carry on\n  }',
       ),
     ],
     tests: [UPGRADES],
@@ -1507,8 +1564,8 @@ export const GUARANTEES = [
     violation: [
       text(
         UPGRADE,
-        '      did.push(putAside(record));',
-        '      if (record.putAside === undefined) did.push(putAside(record));',
+        '  const copy = putAside(record);',
+        '  const copy = record.putAside?.at(-1) ?? putAside(record);',
       ),
     ],
     tests: [UPGRADES],
@@ -1521,8 +1578,8 @@ export const GUARANTEES = [
     violation: [
       text(
         UPGRADE,
-        '    assertNoLiveWriter(record.databasePath);',
-        '    if (Date.now() < 0) assertNoLiveWriter(record.databasePath);',
+        '    assertNoLiveWriter(file, copy.of);',
+        '    if (Date.now() < 0) assertNoLiveWriter(file, copy.of);',
       ),
     ],
     tests: [UPGRADES],
@@ -1623,8 +1680,8 @@ export const GUARANTEES = [
     violation: [
       text(
         UPGRADE,
-        '  copyDatabaseFiles(of, path);',
-        '  copyDatabaseFiles(record.backup.path, path);',
+        '  copyDatabaseFiles(copy.of, copy.path);',
+        '  copyDatabaseFiles(record.backup.path, copy.path);',
       ),
     ],
     tests: [UPGRADES],
@@ -1637,8 +1694,8 @@ export const GUARANTEES = [
     violation: [
       text(
         UPGRADE,
-        '      did.push(putAside(record));',
-        '      if (record.putAside === undefined) did.push(putAside(record));',
+        '  const copy = putAside(record);',
+        '  const copy = record.putAside?.at(-1) ?? putAside(record);',
       ),
     ],
     tests: [UPGRADES],
@@ -1659,8 +1716,8 @@ export const GUARANTEES = [
     violation: [
       text(
         UPGRADE,
-        "    if (err instanceof LiveWriterError || code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED') {",
-        "    if (err instanceof LiveWriterError || code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED' || Date.now() > 0) {",
+        '    if (err instanceof LiveWriterError || isInUse(err)) throw err;',
+        '    if (err instanceof LiveWriterError || isInUse(err) || Date.now() > 0) throw err;',
       ),
     ],
     tests: [UPGRADES],

@@ -11,6 +11,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -42,16 +43,38 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
-// Called each time the backup is about to be written over the database.
-const overwrite = vi.hoisted(() => ({ about: null as (() => void) | null }));
+// Called each time a database's files have been copied aside, and each time
+// the backup is about to be written over the database.
+const overwrite = vi.hoisted(() => ({
+  copied: null as (() => void) | null,
+  about: null as (() => void) | null,
+}));
 vi.mock('../../src/storage/backup.js', async (importOriginal) => {
   const backup = await importOriginal<typeof import('../../src/storage/backup.js')>();
   return {
     ...backup,
+    copyDatabaseFiles: (...args: Parameters<typeof backup.copyDatabaseFiles>) => {
+      backup.copyDatabaseFiles(...args);
+      overwrite.copied?.();
+    },
     restoreDatabase: (...args: Parameters<typeof backup.restoreDatabase>) => {
       overwrite.about?.();
       return backup.restoreDatabase(...args);
     },
+  };
+});
+
+// Called with the path of every database opened through SQLite.
+const sqlite = vi.hoisted(() => ({ opened: null as ((path: string) => void) | null }));
+vi.mock('better-sqlite3', async (importOriginal) => {
+  const real = (await importOriginal<{ default: typeof import('better-sqlite3') }>()).default;
+  return {
+    default: new Proxy(real, {
+      construct(target, args: ConstructorParameters<typeof real>) {
+        sqlite.opened?.(String(args[0]));
+        return new target(...args);
+      },
+    }),
   };
 });
 
@@ -74,6 +97,8 @@ describe('upgrade and restore against a scratch home', () => {
     vi.unstubAllGlobals();
     volume.freeBytes = undefined;
     overwrite.about = null;
+    overwrite.copied = null;
+    sqlite.opened = null;
   });
 
   const db = (): string => scratch.oldConfig.dbPath;
@@ -93,24 +118,46 @@ describe('upgrade and restore against a scratch home', () => {
   const bytesOf = (path: string): Array<string | null> =>
     DATABASE_FILES.map((suffix) => (existsSync(`${path}${suffix}`) ? sha(`${path}${suffix}`) : null));
 
+  /** The bytes of the files that hold a database's rows: its file and its
+   * log. A log that is empty holds none, like one that is not there. */
+  const rowsOf = (path: string): Array<string | null> =>
+    ['', '-wal'].map((suffix) =>
+      existsSync(`${path}${suffix}`) && statSync(`${path}${suffix}`).size > 0
+        ? sha(`${path}${suffix}`)
+        : null,
+    );
+
   interface Overwrite {
     /** The newest copy the record named when the database was about to be written over. */
     copy: string | undefined;
-    /** Whether that copy held, byte for byte, the files about to be written over. */
+    /** Whether that copy held, byte for byte, the rows about to be written over. */
     identical: boolean;
     step: string | undefined;
+    /** What was done to the database since the watch began or the write
+     * before this one: `open` for each time SQLite opened it, `copy` for the
+     * copy of its files. */
+    touched: string;
   }
-  /** Note every write of the backup over the database from here on. */
+  /** Note every write of the backup over the database from here on, and what
+   * touched the database before it. */
   function watchOverwrites(label = OLD): Overwrite[] {
     const seen: Overwrite[] = [];
+    const touches: string[] = [];
+    const real = (path: string): string => (existsSync(path) ? realpathSync(path) : path);
+    const live = real(db());
+    sqlite.opened = (path) => {
+      if (real(path) === live) touches.push('open');
+    };
+    overwrite.copied = () => touches.push('copy');
     overwrite.about = () => {
       const copy = recorded(label).at(-1);
       seen.push({
         copy,
         identical:
           copy !== undefined &&
-          JSON.stringify(bytesOf(copied(copy))) === JSON.stringify(bytesOf(db())),
+          JSON.stringify(rowsOf(copied(copy))) === JSON.stringify(rowsOf(db())),
         step: readUpgradeRecord(label)?.step,
+        touched: touches.splice(0).join(' '),
       });
     };
     return seen;
@@ -473,12 +520,15 @@ describe('upgrade and restore against a scratch home', () => {
     leaveUnmergedLog(db(), 'only-in-the-log');
     const [file, log] = bytesOf(db());
     expect(log).not.toBeNull();
+    const overwrites = watchOverwrites();
 
     const restored = await scratch.restore();
 
     const [copy] = copiesPutAside();
     expect(copiesPutAside()).toHaveLength(1);
-    // Nothing was written to the database or its log before they were copied.
+    // The copy is the first thing that touches the stopped database: nothing
+    // opened it before, and nothing between the copy and the write.
+    expect(overwrites).toMatchObject([{ copy, identical: true, touched: 'copy' }]);
     expect(bytesOf(copied(copy!)).slice(0, 2)).toEqual([file, log]);
     expect(recorded()).toEqual([copy]);
     expect(restored.putAside).toMatchObject([{ path: copy, of: db(), notInBackup: 2 }]);
@@ -527,6 +577,50 @@ describe('upgrade and restore against a scratch home', () => {
     await expectOneHealthyAgent(OLD);
   });
 
+  it('copies an emptied database file with its full log, which SQLite would delete on opening it', async () => {
+    const before = await oldVersionInstalled();
+    await scratch.upgrade();
+    leaveUnmergedLog(db(), 'only-in-the-log');
+    truncateSync(db(), 0);
+    const [, log] = bytesOf(db());
+    expect(log).not.toBeNull();
+
+    const restored = await scratch.restore();
+
+    const [copy] = recorded();
+    expect(statSync(copied(copy!)).size).toBe(0);
+    expect(bytesOf(copied(copy!))[1]).toBe(log);
+    expect(restored.putAside).toMatchObject([{ path: copy, notInBackup: null }]);
+    expect(state()).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events });
+    await expectOneHealthyAgent(OLD);
+  });
+
+  it.each([
+    ['right after it was copied', 'copied'],
+    ['when the write is about to begin', 'about'],
+  ] as const)('does not write over a database that was written %s', async (_when, moment) => {
+    await oldVersionInstalled();
+    await scratch.upgrade();
+    // A daemon started by hand at that moment stores a turn.
+    overwrite[moment] = () => {
+      overwrite[moment] = null;
+      storeATurnNothingElseHolds();
+    };
+
+    await expect(scratch.restore()).rejects.toThrow(
+      /the return to .* is not finished: .* was written after it was copied.*kept, and never removed/,
+    );
+
+    expect(turnsNothingElseHolds()).toBe(1);
+    expect(state().schemaVersion).toBe(latestSchemaVersion());
+    expect(readUpgradeRecord(OLD)?.step).toBe('restoring');
+    // The next run copies what is there now, the turn included, and returns.
+    expect(await scratch.restore()).toMatchObject({ outcome: 'restored' });
+    expect(recorded()).toHaveLength(2);
+    expect(turnsNothingElseHolds(copied(recorded()[1]!))).toBe(1);
+    expect(turnsNothingElseHolds()).toBe(0);
+  });
+
   describe.each(['pages', 'header'] as const)('a live database with its %s damaged', (where) => {
     it('is copied aside as it is and returned to its backup, and the previous version runs', async () => {
       const before = await oldVersionInstalled();
@@ -546,7 +640,7 @@ describe('upgrade and restore against a scratch home', () => {
       expect(bytesOf(copied(recorded()[0]!))[0]).toBe(damaged[0]);
       if (where === 'header') {
         expect(restored.putAside).toMatchObject([{ notInBackup: null }]);
-        expect(restored.did.join('\n')).toMatch(/could not be read, so what only it holds is not known/);
+        expect(restored.did.join('\n')).toMatch(/could not be read as a database, so what only it holds is not known/);
       }
       expect(scratch.plistOf(OLD)).toBe(before.plist);
       await expectOneHealthyAgent(OLD);
@@ -597,7 +691,8 @@ describe('upgrade and restore against a scratch home', () => {
 
     expect(state()).toMatchObject({ schemaVersion: latestSchemaVersion(), events: before.events + 1 });
     expect(readUpgradeRecord(OLD)?.step).toBe('restoring');
-    expect(recorded()).toEqual([]);
+    // The record names the folder before it is made; none was.
+    expect(recorded().filter((copy) => existsSync(copy))).toEqual([]);
     expect(readdirSync(folder)).toEqual(['context.db']);
   });
 
@@ -887,7 +982,7 @@ describe('upgrade and restore against a scratch home', () => {
       storeOneMoreEvent();
       const first = watchOverwrites();
       const points = distinct(await pointsOf(OLD, () => scratch.restore()));
-      expect(first).toMatchObject([{ identical: true, step: 'restoring' }]);
+      expect(first).toMatchObject([{ identical: true, step: 'restoring', touched: 'copy' }]);
 
       const interrupted = points.filter((candidate) =>
         ['restoring', 'returned'].includes(candidate.step),
@@ -919,8 +1014,9 @@ describe('upgrade and restore against a scratch home', () => {
 
           expect(result, where).toMatchObject({ outcome: 'restored', label: OLD });
           for (const written of overwrites) {
-            // Its own copy, recorded, of exactly what it replaced.
-            expect(written, where).toMatchObject({ identical: true, step: 'restoring' });
+            // Its own copy, recorded, of exactly what it replaced, and nothing
+            // opened the database before that copy or between it and the write.
+            expect(written, where).toMatchObject({ identical: true, step: 'restoring', touched: 'copy' });
             expect(copiesAtTheKill, where).not.toContain(written.copy);
           }
           expect(new Set(overwrites.map((written) => written.copy)).size, where).toBe(overwrites.length);
@@ -1019,7 +1115,8 @@ describe('upgrade and restore against a scratch home', () => {
         writer?.release();
       }
 
-      expect(recorded()).toHaveLength(1);
+      // The writer row is read from the copy the refused run made, not from the database.
+      expect(recorded()).toHaveLength(2);
       expect(readUpgradeRecord(OLD)?.step).toBe('restoring');
       expect(state()).toEqual(asLeft);
       expect(await scratch.restore()).toMatchObject({ outcome: 'restored' });

@@ -20,6 +20,7 @@ import {
   backupDatabase,
   copyDatabaseFiles,
   eventsMissingFrom,
+  isInUse,
   readDatabaseState,
   restoreDatabase,
 } from '../../src/storage/backup.js';
@@ -186,6 +187,46 @@ describe('backing a database up and restoring it', () => {
 
     await expect(restoreDatabase(backup, db, held)).rejects.toThrow(/quick_check|malformed/);
     expect(sha(db)).toBe(before);
+  });
+
+  it('looks once more, after the backup is checked, before it writes', async () => {
+    const { db, backup } = await database(3);
+    const held = await backupDatabase(db, backup);
+    const before = sha(db);
+    const order: string[] = [];
+
+    await expect(
+      restoreDatabase(backup, db, held, () => {
+        order.push(sha(db) === before ? 'unwritten' : 'written');
+        throw new Error('someone has it open');
+      }),
+    ).rejects.toThrow(/someone has it open/);
+
+    expect(order).toEqual(['unwritten']);
+    expect(sha(db)).toBe(before);
+
+    // A backup that fails its check is refused before the look is taken.
+    const fd = openSync(backup, 'r+');
+    writeSync(fd, Buffer.alloc(8_192), 0, 8_192, 4_096);
+    closeSync(fd);
+    await expect(
+      restoreDatabase(backup, db, held, () => order.push('looked')),
+    ).rejects.toThrow(/quick_check|malformed/);
+    expect(order).toEqual(['unwritten']);
+  });
+
+  it.each([
+    ['SQLITE_BUSY', true],
+    ['SQLITE_BUSY_RECOVERY', true],
+    ['SQLITE_BUSY_SNAPSHOT', true],
+    ['SQLITE_LOCKED', true],
+    ['SQLITE_LOCKED_SHAREDCACHE', true],
+    ['SQLITE_PROTOCOL', true],
+    ['SQLITE_CORRUPT', false],
+    ['SQLITE_NOTADB', false],
+    ['SQLITE_ERROR', false],
+  ])('%s means another connection has the database open: %s', (code, expected) => {
+    expect(isInUse(Object.assign(new Error('x'), { code }))).toBe(expected);
   });
 
   it('will not restore a backup that is not the one that was recorded', async () => {

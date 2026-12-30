@@ -20,6 +20,7 @@ import {
   backupDatabase,
   copyDatabaseFiles,
   eventsMissingFrom,
+  isInUse,
   readDatabaseState,
   restoreDatabase,
   type DatabaseState,
@@ -100,13 +101,14 @@ export interface UpgradeRecord {
 
 /** The database's files as they were immediately before they were replaced. */
 export interface PutAside {
-  /** The folder that holds them. */
+  /** The folder that holds them. It is recorded before it is made, so a
+   * folder that is on disk is always named. */
   path: string;
   /** The database file they are a copy of, with any symlink followed. */
   of: string;
   at: string;
-  /** Events the database held that the backup does not; null when the
-   * database could not be read. */
+  /** Events the copy holds that the backup does not; null when the copy
+   * could not be read as a database. */
   notInBackup: number | null;
 }
 
@@ -604,43 +606,85 @@ async function goForward(
   writeRecord(record, 'done');
 }
 
-/** How many events the database about to be replaced holds that its backup
- * does not, or null when the database cannot be read. Refused while another
- * process is the database's writer or holds it locked. The database is only
- * read, so its files are still as the service left them when they are copied. */
-function onlyInDatabase(record: UpgradeRecord): number | null {
+/** What changes whenever a database's file or its log is written. Neither
+ * is opened to ask. */
+function writeMarks(dbPath: string): string {
+  return ['', '-wal']
+    .map((suffix) => {
+      const file = statSync(`${dbPath}${suffix}`, { bigint: true, throwIfNoEntry: false });
+      return file === undefined ? 'none' : `${file.ino} ${file.size} ${file.mtimeNs}`;
+    })
+    .join(', ');
+}
+
+/** Copy the database's files aside, exactly as they are, into a new folder
+ * that the record names before it is made. */
+function putAside(record: UpgradeRecord): PutAside {
+  const at = new Date().toISOString();
+  const copy: PutAside = {
+    path: join(
+      dirname(record.backup.path),
+      `context.before-restore.${at.replace(/[-:]|\.\d+/g, '')}.${randomUUID().slice(0, 8)}`,
+    ),
+    of: realDatabasePath(record.databasePath),
+    at,
+    notInBackup: null,
+  };
+  record.putAside = [...(record.putAside ?? []), copy];
+  writeRecord(record, record.step);
+  copyDatabaseFiles(copy.of, copy.path);
+  return copy;
+}
+
+/** How many events a copy holds that the database at `otherPath` does not,
+ * or null when the copy cannot be read as a database. Refused when the
+ * copy's writer row names a running process, or SQLite says another
+ * connection has the copy open. Every other error goes on with null: it is
+ * an error of reading the copy, whose bytes are on disk whatever SQLite
+ * makes of them, and the database itself has not been opened. */
+function onlyInCopy(copy: PutAside, otherPath: string): number | null {
+  const file = join(copy.path, basename(copy.of));
+  // SQLite makes a file that is not there and deletes the log of an empty one.
+  if (!existsSync(file) || statSync(file).size === 0) return null;
   try {
-    assertNoLiveWriter(record.databasePath);
-    return eventsMissingFrom(record.databasePath, record.backup.path);
+    assertNoLiveWriter(file, copy.of);
+    return eventsMissingFrom(file, otherPath);
   } catch (err) {
-    const code = (err as { code?: string }).code;
-    if (err instanceof LiveWriterError || code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED') {
-      throw err;
-    }
+    if (err instanceof LiveWriterError || isInUse(err)) throw err;
     return null;
   }
 }
 
-/** Copy the database's files aside and record where, as the last thing
- * before a return writes over them. What only the database holds is counted
- * first, when it can be read; the copy and the return do not depend on it. */
-function putAside(record: UpgradeRecord): string {
-  const notInBackup = onlyInDatabase(record);
-  const at = new Date().toISOString();
-  const path = join(
-    dirname(record.backup.path),
-    `context.before-restore.${at.replace(/[-:]|\.\d+/g, '')}.${randomUUID().slice(0, 8)}`,
+/** Write the backup over the database, whose service is proven stopped. The
+ * copy of the database's files is the first thing that touches them: nothing
+ * opens the database before it, and what is known of the database is read
+ * from the copy. The database is written only if no running process is its
+ * writer and, looked at once more after the backup is checked, its file and
+ * log are as they were when they were copied. */
+async function replaceDatabase(
+  record: UpgradeRecord,
+  holds: DatabaseState,
+  did: string[],
+): Promise<DatabaseState> {
+  const dbPath = realDatabasePath(record.databasePath);
+  const asCopied = writeMarks(dbPath);
+  const copy = putAside(record);
+  copy.notInBackup = onlyInCopy(copy, record.backup.path);
+  writeRecord(record, record.step);
+  did.push(
+    `kept the files of the database being replaced, as they were, in ${copy.path}: ` +
+      (copy.notInBackup === null
+        ? 'the copy could not be read as a database, so what only it holds is not known'
+        : `it holds ${copy.notInBackup} events that the backup does not`),
   );
-  const of = realDatabasePath(record.databasePath);
-  copyDatabaseFiles(of, path);
-  record.putAside = [...(record.putAside ?? []), { path, of, at, notInBackup }];
-  writeRecord(record, 'restoring');
-  return (
-    `kept the files of the database being replaced, as they were, in ${path}: ` +
-    (notInBackup === null
-      ? 'the database could not be read, so what only it holds is not known'
-      : `it holds ${notInBackup} events that the backup does not`)
-  );
+  return restoreDatabase(record.backup.path, dbPath, holds, () => {
+    if (writeMarks(dbPath) !== asCopied) {
+      throw new Error(
+        `${dbPath} was written after it was copied: another process has it open, ` +
+          `so it was left as it is`,
+      );
+    }
+  });
 }
 
 /** The other database the installed agent was moved to since the upgrade,
@@ -691,12 +735,7 @@ async function goBack(
 
   if (record.step === 'restoring') {
     if (record.backup.holds !== null) {
-      did.push(putAside(record));
-      const restored = await restoreDatabase(
-        record.backup.path,
-        record.databasePath,
-        record.backup.holds,
-      );
+      const restored = await replaceDatabase(record, record.backup.holds, did);
       did.push(
         `restored the database from ${record.backup.path}: schema ${restored.schemaVersion}, ` +
           `${restored.events} events, quick_check ok`,

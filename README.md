@@ -664,8 +664,11 @@ The rule it keeps: nothing writes the backup over the database without first
 copying the database's files exactly as they are (`context.db`, and
 `context.db-wal` and `context.db-shm` when they are there) into a new folder
 beside the backup, with the service proven stopped, the copy synced and its
-path written into the record. Every such write has its own copy, and no
-command reuses, changes or removes one. If the copy cannot be written, the
+path written into the record. The copy is the first thing that touches the
+stopped database: nothing opens it, in any mode, between the stop and the
+copy, and what the command reports about the database is read from the copy.
+Every such write has its own copy, and no command reuses or removes one, or
+changes the file or the log in it. If the copy cannot be written, the
 database is not touched and the command stops. Once the record says
 `returned`, the database is not written from the backup again for that
 upgrade, whatever has been captured into it since: `restore` and `upgrade`
@@ -674,7 +677,14 @@ then only put the plist back, start the previous version and wait for it.
 The copy is a plain copy of files, so a database that SQLite can no longer
 read is copied like any other and then replaced by its backup; a file SQLite
 will not even open is emptied in place first, so it stays the same file.
-`restore` does not write while another process is the database's writer.
+
+The stop is proven by launchd and the port. A process outside the label that
+has the database open is looked for twice, without opening the database: the
+writer row in the copy must not name a running process, and, as the last
+thing before the write, after the backup has passed its check, the
+database's file and log must still have the size and modification time they
+had when they were copied. Either refusal leaves the database as it is and
+the copy on disk; stop that process and run `restore` again.
 
 Before it stops anything, it checks that it can finish: the backup is there
 and is byte for byte the file the upgrade verified (by its SHA-256 in the
@@ -703,8 +713,12 @@ A folder is as large as the database it copies, and a restore that is killed
 and run again makes another. Every result of `upgrade` and `restore` lists,
 under `putAside`, each folder that is still on disk: its `path`, the database
 it is a copy `of`, when it was taken (`at`), how many events it held that the
-backup did not (`notInBackup`, `null` when the database could not be read),
-and two commands. To look inside one:
+backup did not (`notInBackup`, `null` when the copy could not be read as a
+database: a damaged file, or an empty one), and two commands. The path is
+recorded before the folder is made, so a folder that is on disk is always
+listed. To look inside one (reading a copy rewrites its `-shm`, an index that
+holds no rows, and can leave an empty `-wal`; its file and log stay as they
+were):
 
 ```sh
 sqlite3 -readonly "$COPY/context.db" "SELECT count(*) FROM events"

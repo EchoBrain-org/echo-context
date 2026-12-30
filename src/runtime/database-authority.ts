@@ -12,7 +12,7 @@ export interface DatabaseAuthorityLock {
 }
 
 /** The process the writer row names, when it still runs and the row was
- * taken on this file. */
+ * taken on the file at `dbPath`. */
 function liveWriter(db: Database.Database, dbPath: string): number | null {
   const dbStat = statSync(dbPath);
   const existing = db
@@ -31,11 +31,11 @@ function liveWriter(db: Database.Database, dbPath: string): number | null {
     : null;
 }
 
-/** Refuse while a running process holds the database's writer row. Nothing
- * is written: the row is read, not taken, so the files stay as they are. */
-export function assertNoLiveWriter(dbPath: string): void {
-  if (!existsSync(dbPath)) return;
-  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+/** Refuse while a running process holds the writer row of the database at
+ * `dbPath`, as read from `copyPath`, a copy of that database's files: the
+ * database itself is not opened. */
+export function assertNoLiveWriter(copyPath: string, dbPath: string): void {
+  const db = new Database(copyPath, { readonly: true, fileMustExist: true });
   try {
     const hasWriterRow =
       db
