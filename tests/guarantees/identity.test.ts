@@ -109,6 +109,36 @@ describe('what a reader is told about turns', () => {
     });
   });
 
+  it('lists a turn once when a later pass stored it again with only its metadata changed', async () => {
+    const turns = [1, 2, 3, 4].map((minute) =>
+      row(minute, {
+        logical_turn_id: `turn-${minute}`,
+        model: 'm1',
+        git: { repository_url: 'https://user:token@example.com/x/proj.git' },
+      }),
+    );
+    const store = await seeded([
+      ...turns,
+      ...turns.map((turn) => ({
+        ...turn,
+        metadata: {
+          ...turn.metadata,
+          source_generation: 1,
+          model: 'm2',
+          git: { repository_url: 'https://example.com/x/proj.git' },
+        },
+      })),
+    ]);
+
+    const result = await findClusters(store, { since: SINCE, until: UNTIL, group_by: 'thread' });
+    expect(result.groups).toHaveLength(1);
+    expect(result.groups[0]).toMatchObject({
+      unique_turn_count: 4,
+      segment_count: 4,
+      raw_observation_count: 8,
+    });
+  });
+
   it('lists both versions of a turn stored at one place, and counts the turn once', async () => {
     const turns = [1, 2, 3].map((minute) => row(minute, { logical_turn_id: `turn-${minute}` }));
     const changed = turns.map((turn, index) => ({

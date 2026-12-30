@@ -45,17 +45,22 @@ function inKeyOrder(value: unknown): unknown {
   );
 }
 
-/** What a stored row says of a turn: its text and all of its metadata that
- *  comes from the turn itself. Capture stores a turn again only when this
- *  differs, and a reader tells two rows at one place apart by it. A row
- *  shortened to fit the storage budget carries the key of the whole turn, so
- *  the turn read again matches it however much it is shortened by. */
+/** A row shortened to fit the storage budget carries capture's key of the
+ *  whole turn, and is compared by that key however much it was shortened by. */
+function keyOfWholeTurn(
+  metadata: Record<string, unknown> | undefined,
+): string | undefined {
+  const whole = metadata?.["unshortened_digest"];
+  return typeof whole === "string" ? whole : undefined;
+}
+
+/** Capture's question: is everything I would store equal to what is stored? */
 export function saidKey(event: {
   content: string;
   metadata?: Record<string, unknown>;
 }): string {
-  const whole = event.metadata?.["unshortened_digest"];
-  if (typeof whole === "string") return whole;
+  const whole = keyOfWholeTurn(event.metadata);
+  if (whole !== undefined) return whole;
   const said = Object.entries(event.metadata ?? {}).filter(
     ([key]) => !NOT_COMPARED.has(key),
   );
@@ -66,4 +71,26 @@ export function saidKey(event: {
     .digest()
     .subarray(0, 12)
     .toString("base64");
+}
+
+/** A reader's question: are two rows at one place the same version of the
+ *  turn, in its text, tool calls and thinking? */
+export function versionKey(event: {
+  content: string;
+  metadata?: Record<string, unknown>;
+}): string {
+  const meta = event.metadata;
+  return (
+    keyOfWholeTurn(meta) ??
+    createHash("sha256")
+      .update(
+        JSON.stringify([
+          event.content,
+          meta?.["tool_calls"] ?? null,
+          meta?.["thinking"] ?? null,
+        ]),
+        "utf8",
+      )
+      .digest("hex")
+  );
 }

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { CaptureEvent } from '../../storage/interface.js';
-import { saidKey } from '../../said.js';
+import { versionKey } from '../../said.js';
 import { NormalizationError } from '../errors.js';
 import { isValidLogicalTurnId } from '../logical-turn-id.js';
 import type { ConversationRef, ProvenanceRef } from '../types.js';
@@ -18,14 +18,13 @@ export function sha256Hex(input: string): string {
 }
 
 /** A stored original is identified by where it ends in its source file and
- * what it says there, not by which read of the file stored it: capture stores
- * a second row at one place only when the turn there has changed. The
- * position stays out of the atom; only its hash is carried. */
+ * which version of the turn it is there, not by which read of the file
+ * stored it. The position stays out of the atom; only its hash is carried. */
 export function buildProvenance(event: CaptureEvent): ProvenanceRef {
   const meta = event.metadata;
   const position =
     meta?.['observation_kind'] === 'original' && typeof meta['byte_offset'] === 'number'
-      ? [event.source, meta['byte_offset'], meta['parts_after'] ?? 0, saidKey(event)].join(
+      ? [event.source, meta['byte_offset'], meta['parts_after'] ?? 0, versionKey(event)].join(
           '\u0000',
         )
       : undefined;

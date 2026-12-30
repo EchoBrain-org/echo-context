@@ -1027,7 +1027,7 @@ export const GUARANTEES = [
     rule: 'A turn shortened to fit the storage event budget is not stored again on a re-read.',
     where: OWNER_REPLAY,
     violation: [
-      text(SAID, 'if (typeof whole === "string") return whole;', 'if (typeof whole === "string" && whole.length === 0) return whole;'),
+      text(SAID, '  if (whole !== undefined) return whole;\n  const said =', '  if (whole !== undefined && whole.length === 0) return whole;\n  const said ='),
     ],
     tests: [REREAD],
     proof: 'stores a turn shortened to fit storage once',
@@ -1231,19 +1231,27 @@ export const GUARANTEES = [
     violation: [
       text(
         ROW_PROVENANCE,
-        "meta['parts_after'] ?? 0, saidKey(event)]",
-        "meta['parts_after'] ?? 0, String(meta['source_generation'] ?? 0) + saidKey(event).slice(0, 0)]",
+        "meta['parts_after'] ?? 0, versionKey(event)]",
+        "meta['parts_after'] ?? 0, String(meta['source_generation'] ?? 0) + versionKey(event).slice(0, 0)]",
       ),
     ],
     tests: [IDENTITY],
     proof: 'folds a turn that a later pass over its file stored again',
   },
   {
+    id: 'identity-metadata-folded',
+    rule: 'A turn stored again with only its metadata changed is one segment: a reader compares text, tool calls and thinking, not all that capture stores.',
+    where: OWNER_REPLAY,
+    violation: [atStart(SAID, 'versionKey', `${ALWAYS} return saidKey($0);`)],
+    tests: [IDENTITY],
+    proof: 'lists a turn once when a later pass stored it again with only its metadata changed',
+  },
+  {
     id: 'identity-versions-listed',
     rule: 'Two versions of a turn stored at one place are both listed; the turn is counted once.',
     where: OWNER_REPLAY,
     violation: [
-      text(ROW_PROVENANCE, "meta['parts_after'] ?? 0, saidKey(event)]", "meta['parts_after'] ?? 0, saidKey(event).slice(0, 0)]"),
+      text(ROW_PROVENANCE, "meta['parts_after'] ?? 0, versionKey(event)]", "meta['parts_after'] ?? 0, versionKey(event).slice(0, 0)]"),
     ],
     tests: [IDENTITY],
     proof: 'lists both versions of a turn stored at one place',

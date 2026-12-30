@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeEvent } from '../../../src/context-adapters/normalization.js';
 import { projectLogicalTurns } from '../../../src/normalize/logical-turns.js';
+import { saidKey } from '../../../src/said.js';
 import { claudeCodeFixture } from '../fixtures/claude-code.js';
 
 describe('claude-code adapter', () => {
@@ -141,27 +142,41 @@ describe('claude-code adapter: segments of one turn', () => {
     expect(projected.collapsed_observation_count).toBe(1);
   });
 
-  it('tells two rows at one place apart by everything capture compares, and by nothing else', () => {
-    const files = (path: string) => ({ byte_offset: 100, files_referenced: [path] });
+  it('folds two rows at one place that differ only in metadata a reader does not read as the turn', () => {
     const projected = projectLogicalTurns([
-      segment('first', empty, files('/a')),
-      // Read again later, from elsewhere in a rewritten file's numbering.
-      segment('again', empty, { ...files('/a'), turn_index: 9, mtime: 5, source_generation: 2 }),
-      // Capture stored this one because the turn there had changed.
-      segment('changed', empty, files('/b')),
+      segment('first', empty, {
+        byte_offset: 100,
+        model: 'm1',
+        files_referenced: ['/a'],
+        git: { repository_url: 'https://user:token@example.com/x/proj.git' },
+      }),
+      // Capture stored the turn again: what it stores with the turn changed,
+      // the turn did not.
+      segment('again', empty, {
+        byte_offset: 100,
+        source_generation: 1,
+        model: 'm2',
+        files_referenced: ['/a', '/b'],
+        git: { repository_url: 'https://example.com/x/proj.git' },
+      }),
     ]);
-    const listed = projected.atoms.map((atom) => atom.id);
-    expect(listed).toHaveLength(2);
-    expect(listed).toContain('changed');
+    expect(projected.atoms).toHaveLength(1);
     expect(projected.collapsed_observation_count).toBe(1);
   });
 
   it('folds two rows cut short from one turn, and keeps the turn stored whole beside them', () => {
-    const cut = (text: string) => ({ byte_offset: 100, unshortened_digest: 'd'.repeat(64), thinking: text });
+    const whole = { byte_offset: 100, thinking: 'abcdef' };
+    // The digest capture writes on a row it cuts short: its own key of the
+    // whole turn, which is not what a reader compares.
+    const digest = saidKey({
+      content: empty,
+      metadata: { ...claudeCodeFixture.metadata, logical_turn_id: 'turn-1', ...whole },
+    });
+    const cut = (text: string) => ({ byte_offset: 100, unshortened_digest: digest, thinking: text });
     const projected = projectLogicalTurns([
       segment('cut-short', empty, cut('abc')),
       segment('cut-shorter', empty, cut('ab')),
-      segment('whole', empty, { byte_offset: 100, thinking: 'abcdef' }),
+      segment('whole', empty, whole),
     ]);
     expect(projected.atoms.map((atom) => atom.id).sort()).toEqual(['cut-short', 'whole']);
     expect(projected.collapsed_observation_count).toBe(1);
