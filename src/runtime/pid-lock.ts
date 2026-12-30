@@ -29,11 +29,12 @@ export function isProcessAlive(pid: number): boolean {
 
 /** When the process with this id started, as `ps` words it; null when it
  * cannot be told. A process id is reused, a start time with it is not. `ps`
- * words a date by the caller's locale, so it is asked in one. */
+ * words a date by its caller's locale and time zone, so it is given neither
+ * and words every date as it does for a daemon under launchd. */
 export function processIdentity(pid: number): string | null {
   const result = spawnSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
     encoding: 'utf8',
-    env: { ...process.env, LC_ALL: 'C' },
+    env: { LC_ALL: 'C' },
   });
   if (result.status !== 0) return null;
   const identity = (result.stdout ?? '').trim();

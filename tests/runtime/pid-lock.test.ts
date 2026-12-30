@@ -100,11 +100,12 @@ async function contend(
 describe('a process\'s identity', () => {
   afterEach(() => vi.unstubAllEnvs());
 
-  it('is worded the same whatever the locale of the shell that asks', () => {
-    // A daemon under launchd has no locale; the operator's shell may have any.
+  it('is worded the same whatever the locale and time zone of the shell that asks', () => {
+    // A daemon under launchd has neither; the operator's shell may have any.
     vi.stubEnv('LC_ALL', 'C');
     const plain = processIdentity(process.pid);
     vi.stubEnv('LC_ALL', 'zh_CN.UTF-8');
+    vi.stubEnv('TZ', process.env['TZ'] === 'Pacific/Kiritimati' ? 'UTC' : 'Pacific/Kiritimati');
 
     expect(plain).toMatch(/^\w{3} \w{3} +\d+ [\d:]+ \d{4}$/);
     expect(processIdentity(process.pid)).toBe(plain);
