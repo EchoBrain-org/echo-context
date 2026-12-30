@@ -572,7 +572,17 @@ describe('upgrade and restore against a scratch home', () => {
       const upgraded = await upgradedAndCapturing();
       rmSync(scratch.installedRelease);
 
-      await expect(scratch.restore()).rejects.toThrow(/the release .* does not verify/);
+      await expect(scratch.restore()).rejects.toThrow(/would refuse to start: runtime artifact manifest not found/);
+      await expectUntouched(upgraded);
+    });
+
+    it('a previous release that would refuse to start, over one stray file in its prefix, is refused with the service still running', async () => {
+      const upgraded = await upgradedAndCapturing();
+      writeFileSync(scratch.installedRelease, 'installed tree does not match the promotion receipt');
+
+      await expect(scratch.restore()).rejects.toThrow(
+        /cannot be returned to: the release at .* would refuse to start: installed tree does not match the promotion receipt; this command stopped and changed nothing/,
+      );
       await expectUntouched(upgraded);
     });
 
@@ -580,7 +590,7 @@ describe('upgrade and restore against a scratch home', () => {
       const upgraded = await upgradedAndCapturing();
       writeFileSync(scratch.installedRelease, '9'.repeat(64));
 
-      await expect(scratch.restore()).rejects.toThrow(/is not the artifact .* was installed with/);
+      await expect(scratch.restore()).rejects.toThrow(/would refuse to start: promotion receipt artifact digest mismatch/);
       await expectUntouched(upgraded);
     });
 
@@ -597,7 +607,7 @@ describe('upgrade and restore against a scratch home', () => {
       await oldVersionInstalled();
       rmSync(scratch.installedRelease);
 
-      await expect(scratch.upgrade()).rejects.toThrow(/could not be undone.*does not verify/);
+      await expect(scratch.upgrade()).rejects.toThrow(/could not be undone.*would refuse to start/);
       expect(existsSync(upgradeRecordPath(OLD))).toBe(false);
       expect(fakeLaunchd.running()).toEqual([OLD]);
     });
@@ -893,7 +903,7 @@ describe('upgrade and restore against a scratch home', () => {
         ['restoring', 'returned'].includes(candidate.step),
       );
       const obstacles: Array<[string, () => void, RegExp]> = [
-        ['the previous release gone', () => rmSync(scratch.installedRelease), /does not verify/],
+        ['the previous release gone', () => rmSync(scratch.installedRelease), /would refuse to start/],
         ['the backup gone', () => rmSync(backup()), /the backup .* is gone/],
       ];
 

@@ -27,7 +27,6 @@ import {
 import { latestSchemaVersion, SqliteStorage } from '../storage/sqlite.js';
 import { assertWalFitsDatabase } from '../storage/wal-fit.js';
 import { ECHO_CONTEXT_VERSION } from '../version.js';
-import { verifyRuntimeArtifact } from './artifact-identity.js';
 import { resolveContextRuntimeConfig, type ContextRuntimeConfig } from './config.js';
 import { acquireDatabaseAuthority, LiveWriterError } from './database-authority.js';
 import {
@@ -48,7 +47,7 @@ import {
   waitForStarted,
   withLaunchIdentity,
 } from './launchd.js';
-import { digestRegularFile } from './promotion-receipt.js';
+import { digestRegularFile, verifyPromotionReceipt } from './promotion-receipt.js';
 
 /** The steps of an upgrade in order, then those of going back. The record
  * names the last one finished. */
@@ -305,9 +304,10 @@ function installedAgents(): string[] {
     .sort();
 }
 
-/** Why the version a plist runs could not be started again, or null: its
- * program must be there, and be the artifact the plist was written for. */
-function programObstacle(label: string, plist: string): string | null {
+/** Why the version a plist runs would not start again, or null: its program
+ * must be there and pass the check that release makes of itself at every
+ * start, against the receipt its plist names. */
+export function programObstacle(label: string, plist: string): string | null {
   const block = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(plist)?.[1] ?? '';
   const [node, cli] = [...block.matchAll(/<string>([^<]*)<\/string>/g)].map((match) =>
     unxml(match[1]!),
@@ -316,19 +316,25 @@ function programObstacle(label: string, plist: string): string | null {
   for (const path of [node, cli]) {
     if (!existsSync(path)) return `${path}, which ${label} runs, is gone`;
   }
-  const expected = /<key>ECHO_CONTEXT_ARTIFACT_DIGEST<\/key>\s*<string>([^<]+)<\/string>/.exec(
-    plist,
-  )?.[1];
-  if (expected === undefined) return null;
-  let found: string;
+  const named = (key: string): string | undefined =>
+    new RegExp(`<key>${key}</key>\\s*<string>([^<]+)</string>`).exec(plist)?.[1];
+  const artifactDigest = named('ECHO_CONTEXT_ARTIFACT_DIGEST');
+  const receiptDigest = named('ECHO_CONTEXT_PROMOTION_RECEIPT_DIGEST');
+  // A plist without them starts its program unverified.
+  if (artifactDigest === undefined || receiptDigest === undefined) return null;
   try {
-    found = verifyRuntimeArtifact(cli).digest;
+    verifyPromotionReceipt({
+      startPath: cli,
+      expectedArtifactDigest: artifactDigest,
+      expectedPromotionReceiptDigest: receiptDigest,
+      nodeExecutable: node,
+      // Releases from before the database id check their tarball at every start.
+      tarball: named('ECHO_CONTEXT_DATABASE_ID') === undefined,
+    });
+    return null;
   } catch (err) {
-    return `the release at ${cli} does not verify: ${errorMessage(err)}`;
+    return `the release at ${cli} would refuse to start: ${errorMessage(err)}`;
   }
-  return found === expected
-    ? null
-    : `the release at ${cli} is not the artifact ${label} was installed with`;
 }
 
 /** Why the previous version cannot be returned to, or null. Everything here

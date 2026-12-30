@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -20,6 +21,7 @@ import {
   verifyPromotionReceipt,
   type PromotionReceipt,
 } from "../../src/runtime/promotion-receipt.js";
+import { programObstacle } from "../../src/runtime/upgrade.js";
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -172,6 +174,75 @@ describe("promotion receipt", () => {
         "export {};;\n",
       );
       expect(atStart(value)).toThrow(/installed tree/);
+    });
+  });
+
+  describe("as a return checks the release it goes back to, before it stops anything", () => {
+    /** The plist a release was installed with: its Node, its CLI, its two digests. */
+    const plistOf = (
+      value: ReturnType<typeof fixture>,
+      { databaseId = true, node = process.execPath, receiptDigest = value.receiptDigest } = {},
+    ): string =>
+      `<key>ProgramArguments</key><array><string>${node}</string>` +
+      `<string>${value.receipt.cliPath}</string></array>` +
+      `<key>ECHO_CONTEXT_ARTIFACT_DIGEST</key><string>${value.receipt.artifactDigest}</string>` +
+      `<key>ECHO_CONTEXT_PROMOTION_RECEIPT_DIGEST</key><string>${receiptDigest}</string>` +
+      (databaseId ? `<key>ECHO_CONTEXT_DATABASE_ID</key><string>${"1".repeat(32)}</string>` : "");
+
+    it("finds no obstacle in a release that would start", () => {
+      const value = fixture();
+      expect(programObstacle("label", plistOf(value))).toBeNull();
+    });
+
+    it("names what a stray file in the prefix would make the release refuse", () => {
+      const value = fixture();
+      writeFileSync(join(value.prefix, ".DS_Store"), "x");
+      expect(programObstacle("label", plistOf(value))).toMatch(
+        /would refuse to start: installed tree does not match the promotion receipt/,
+      );
+    });
+
+    it("names a changed file of the package itself", () => {
+      const value = fixture();
+      writeFileSync(value.cliPath, "export {};;\n");
+      expect(programObstacle("label", plistOf(value))).toMatch(
+        /would refuse to start: runtime artifact (size|content) mismatch/,
+      );
+    });
+
+    it("asks for the tarball only of a release that checks it at every start", () => {
+      const value = fixture();
+      rmSync(value.receipt.artifact);
+      expect(programObstacle("label", plistOf(value))).toBeNull();
+      // A release from before the database id.
+      expect(programObstacle("label", plistOf(value, { databaseId: false }))).toMatch(
+        /would refuse to start: .*echo-context-1\.2\.3-test\.1\.tgz/,
+      );
+    });
+
+    it("checks the release against the Node its plist names, not the one running this command", () => {
+      const value = fixture();
+      const node = join(value.prefix, "..", "node");
+      const answers = (version: string): void => {
+        writeFileSync(node, `#!/bin/sh\necho ${version}\n`);
+        chmodSync(node, 0o755);
+      };
+      answers("9.9.9");
+      const bytes = encodePromotionReceipt({
+        ...value.receipt,
+        nodeExecutable: realpathSync(node),
+        nodeVersion: "9.9.9",
+      });
+      writeFileSync(value.receiptPath, bytes);
+      const plist = plistOf(value, { node, receiptDigest: promotionReceiptDigest(bytes) });
+
+      expect(programObstacle("label", plist)).toBeNull();
+      answers("9.9.10");
+      expect(programObstacle("label", plist)).toMatch(/would refuse to start: .*Node version/);
+      // The plist of this process's Node does not fit that receipt.
+      expect(
+        programObstacle("label", plistOf(value, { receiptDigest: promotionReceiptDigest(bytes) })),
+      ).toMatch(/would refuse to start: .*nodeExecutable/);
     });
   });
 

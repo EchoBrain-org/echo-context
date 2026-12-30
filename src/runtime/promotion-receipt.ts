@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { createHash, type Hash } from "node:crypto";
 import {
   closeSync,
@@ -340,13 +341,16 @@ function assertRealPath(
 /** Verify the release `startPath` belongs to against its promotion receipt:
  * the package's own files, the Node it runs under, every file of the
  * installed prefix and, unless `tarball` is false, the tarball it was
- * installed from. A start leaves the tarball out, so it may be tidied away. */
+ * installed from. A start leaves the tarball out, so it may be tidied away.
+ * `nodeExecutable` is the Node another release runs under, when that release
+ * is checked from this one. */
 export function verifyPromotionReceipt(input: {
   startPath: string;
   cliPath?: string;
   expectedArtifactDigest: string;
   expectedPromotionReceiptDigest: string;
   tarball?: boolean;
+  nodeExecutable?: string;
 }): VerifiedPromotionReceipt {
   if (!SHA256_RE.test(input.expectedArtifactDigest)) {
     throw new Error(
@@ -399,9 +403,13 @@ export function verifyPromotionReceipt(input: {
   ) {
     throw new Error("invoked CLI does not match the promotion receipt CLI");
   }
-  const nodeExecutable = realpathSync(process.execPath);
+  const nodeExecutable = realpathSync(input.nodeExecutable ?? process.execPath);
   assertRealPath(receipt.nodeExecutable, nodeExecutable, "nodeExecutable");
-  if (receipt.nodeVersion !== process.versions.node) {
+  const nodeVersion =
+    nodeExecutable === realpathSync(process.execPath)
+      ? process.versions.node
+      : (spawnSync(nodeExecutable, ["-p", "process.versions.node"], { encoding: "utf8" }).stdout ?? "").trim();
+  if (receipt.nodeVersion !== nodeVersion) {
     throw new Error(
       "running Node version does not match the promotion receipt",
     );

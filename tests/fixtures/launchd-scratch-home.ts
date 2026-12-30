@@ -34,44 +34,44 @@ vi.mock('node:os', async (importOriginal) => {
 });
 
 // The package and its promotion receipt are verified by their own tests; here
-// every artifact the commands are given is the reviewed one.
+// every artifact the commands are given is the reviewed one. Asked about the
+// release a plist names, as a return asks before it stops anything, the
+// answer is what `installedRelease` holds: the digest its files have, or why
+// it would refuse to start; it is gone when that file is.
 vi.mock('../../src/runtime/promotion-receipt.js', async (importOriginal) => {
   const original = await importOriginal<typeof import('../../src/runtime/promotion-receipt.js')>();
   const { fakeLaunchd: launchd } = await import('./fake-launchd.js');
   const { join: joinPath } = await import('node:path');
-  const { realpathSync: realpath } = await import('node:fs');
+  const { existsSync: exists, readFileSync: read, realpathSync: realpath } = await import('node:fs');
   const { ECHO_CONTEXT_VERSION } = await import('../../src/version.js');
   return {
     ...original,
     verifyPromotionReceipt: (input: {
       expectedArtifactDigest: string;
       expectedPromotionReceiptDigest: string;
-    }) => ({
-      receipt: {
-        version: ECHO_CONTEXT_VERSION,
-        artifactDigest: input.expectedArtifactDigest,
-        nodeExecutable: realpath(process.execPath),
-        sourceCommit: 'c'.repeat(40),
-        packageRoot: launchd.home,
-      },
-      receiptPath: joinPath(launchd.home, 'promotion-receipt.json'),
-      receiptDigest: input.expectedPromotionReceiptDigest,
-      installedTree: { digest: 'd'.repeat(64) },
-    }),
-  };
-});
-
-// The installed version's release: its files digest to what `installedRelease`
-// holds, and it is gone when that file is.
-vi.mock('../../src/runtime/artifact-identity.js', async () => {
-  const { fakeLaunchd: launchd } = await import('./fake-launchd.js');
-  const { join: joinPath } = await import('node:path');
-  const { existsSync: exists, readFileSync: read } = await import('node:fs');
-  return {
-    verifyRuntimeArtifact: () => {
-      const release = joinPath(launchd.home, 'installed-release');
-      if (!exists(release)) throw new Error('runtime artifact manifest not found');
-      return { digest: read(release, 'utf8') };
+      nodeExecutable?: string;
+    }) => {
+      if (input.nodeExecutable !== undefined) {
+        const release = joinPath(launchd.home, 'installed-release');
+        if (!exists(release)) throw new Error('runtime artifact manifest not found');
+        const holds = read(release, 'utf8');
+        if (!/^[a-f0-9]{64}$/.test(holds)) throw new Error(holds);
+        if (holds !== input.expectedArtifactDigest) {
+          throw new Error('promotion receipt artifact digest mismatch');
+        }
+      }
+      return {
+        receipt: {
+          version: ECHO_CONTEXT_VERSION,
+          artifactDigest: input.expectedArtifactDigest,
+          nodeExecutable: realpath(process.execPath),
+          sourceCommit: 'c'.repeat(40),
+          packageRoot: launchd.home,
+        },
+        receiptPath: joinPath(launchd.home, 'promotion-receipt.json'),
+        receiptDigest: input.expectedPromotionReceiptDigest,
+        installedTree: { digest: 'd'.repeat(64) },
+      };
     },
   };
 });
