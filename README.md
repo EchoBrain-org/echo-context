@@ -127,7 +127,10 @@ long turn is stored as several segments, each a row with its own ID that
 `get_atoms` returns. A segment is known by where it ends in its source file and
 what it says there: the same place read twice is one segment whichever read
 stored it, the same words further on are another, and a turn whose text, tool
-calls or thinking changed in place is listed once for each version. Of two
+calls or thinking changed in place is listed once for each version. Capture
+compares more than a reader does: it stores a turn again when any metadata
+that comes from the turn has changed, such as its model, and those rows are
+one version, listed once. Of two
 versions, the later read is the row with the higher `source_generation` in
 its metadata; a first read has none. If a turn changed back to an earlier
 text nothing new was stored, so the later read is then not the current text. A copy in
