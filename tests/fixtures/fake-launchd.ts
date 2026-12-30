@@ -372,6 +372,16 @@ class FakeLaunchd {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
 
+  /** The daemon dies and launchd has it running again before anyone looks:
+   * another process, on the same port. */
+  restartAtOnce(label: string): void {
+    const job = this.jobs.get(label);
+    if (job === undefined || job.pid === null) return;
+    job.pid = this.nextPid;
+    this.nextPid += 1;
+    job.startedAt = Date.now();
+  }
+
   /** The operator runs `launchctl bootout` by hand. */
   bootout(label: string): void {
     this.launchctl(['bootout', `gui/0/${label}`]);

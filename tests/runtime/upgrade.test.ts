@@ -522,14 +522,14 @@ describe('upgrade and restore against a scratch home', () => {
     const before = await oldVersionInstalled();
     fakeLaunchd.behaviour.set(OLD, { restartHealthyAfterMs: 6_000_000, untilHealthy: 'catching_up' });
     clockRuns(40);
-    // The new version dies every twenty seconds and launchd starts it again,
-    // until the upgrade gives up and stops it.
+    // The new version dies every twenty seconds and is running again at
+    // once, until the upgrade gives up and stops it.
     let bootouts = 0;
     fakeLaunchd.onChange = (call) => {
       if (call.startsWith('launchctl bootout')) bootouts += 1;
     };
     const dying = setInterval(() => {
-      if (bootouts === 1) void fakeLaunchd.crash(OLD);
+      if (bootouts === 1) fakeLaunchd.restartAtOnce(OLD);
     }, 500);
 
     try {

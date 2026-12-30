@@ -1507,8 +1507,8 @@ export const GUARANTEES = [
     violation: [
       text(
         UPGRADE,
-        '  if (!existsSync(file) || statSync(file).size === 0) return null;',
-        '  if (!existsSync(file)) return null;',
+        '  return existsSync(file) && statSync(file).size > 0 ? file : null;',
+        '  return existsSync(file) ? file : null;',
       ),
     ],
     tests: [UPGRADES],
