@@ -584,8 +584,12 @@ is nothing to retype. In order, and recording each step:
 
 1. Refuse, with the service still running, unless the artifact verifies, no
    other agent can start on the port, the database's log belongs to it, its
-   schema is not newer than this version, and the backup folder can be written
-   and has room.
+   schema is not newer than this version, the installed release could be
+   returned to, the backup folder can be written, and there is room for the
+   upgrade and for a return from it: twice the database beside the backup (the
+   backup, and the copy a return keeps) and once more on the database's volume
+   (a restore writes the whole database through its log). On one volume that
+   is three times the database.
 2. Write the record: the previous plist in full, the new artifact, the
    database and backup paths.
 3. Stop the service, disable its label so a login cannot start it, and prove
@@ -631,8 +635,9 @@ again if it is killed.
 
 Before it stops anything, it checks that it can finish: the backup is there
 and is byte for byte the file the upgrade verified (by its SHA-256 in the
-record), and the previous release is still in its prefix and still digests to
-the artifact its plist names. If not, it refuses and the service keeps
+record), there is room for the copy it keeps and for its own write, and the
+previous release is still in its prefix and still digests to the artifact its
+plist names. If not, it refuses and the service keeps
 running. So keep the previous release folder, and leave the backup alone,
 until the next upgrade. `upgrade` makes the same check of the installed
 release before it starts, since a failed upgrade returns to it.

@@ -300,6 +300,19 @@ function whyNotBack(record: UpgradeRecord): string | null {
     if (digestRegularFile(path).digest !== sha256) {
       return `${path} is not the backup this upgrade took: it was replaced or changed`;
     }
+    // The copy of the database being replaced, unless it is taken already,
+    // and the write of the backup into the database.
+    const room = roomObstacle(
+      [
+        {
+          folder: dirname(path),
+          bytes: record.replaced === undefined ? sizeWithLog(record.databasePath) : 0,
+        },
+        { folder: dirname(record.databasePath), bytes: statSync(path).size },
+      ],
+      'the return needs',
+    );
+    if (room !== null) return room;
   }
   return programObstacle(record.previous.label, record.previous.plist);
 }
@@ -320,8 +333,35 @@ async function runningVersion(config: ContextRuntimeConfig): Promise<string | nu
   }
 }
 
-/** Refuse a backup folder that cannot be written or has no room, while the
- * service is still running. */
+function sizeWithLog(dbPath: string): number {
+  const log = `${dbPath}-wal`;
+  return statSync(dbPath).size + (existsSync(log) ? statSync(log).size : 0);
+}
+
+/** Why the folders lack room for what is to be written into them, or null.
+ * Folders on one volume share its room. */
+function roomObstacle(
+  writes: ReadonlyArray<{ folder: string; bytes: number }>,
+  purpose: string,
+): string | null {
+  const volumes = new Map<number, { folder: string; bytes: number }>();
+  for (const { folder, bytes } of writes) {
+    const { dev } = statSync(folder);
+    volumes.set(dev, { folder, bytes: (volumes.get(dev)?.bytes ?? 0) + bytes });
+  }
+  for (const { folder, bytes } of volumes.values()) {
+    const { bavail, bsize } = statfsSync(folder);
+    if (bavail * bsize < bytes) {
+      return `the volume of ${folder} has ${bavail * bsize} bytes free and ${purpose} ${bytes}`;
+    }
+  }
+  return null;
+}
+
+/** Refuse, while the service is still running, a backup folder that cannot
+ * be written, or volumes without room for the upgrade and for a return from
+ * it: the backup and the copy a return keeps, each the size of the database,
+ * beside each other, and the write of the backup back into the database. */
 function assertBackupCanBeTaken(dbPath: string, backupPath: string): void {
   const folder = dirname(backupPath);
   try {
@@ -332,14 +372,15 @@ function assertBackupCanBeTaken(dbPath: string, backupPath: string): void {
   } catch (err) {
     throw new Error(`the backup folder ${folder} cannot be written: ${errorMessage(err)}`);
   }
-  const log = `${dbPath}-wal`;
-  const needed = statSync(dbPath).size + (existsSync(log) ? statSync(log).size : 0);
-  const { bavail, bsize } = statfsSync(folder);
-  if (bavail * bsize < needed) {
-    throw new Error(
-      `the backup folder ${folder} has ${bavail * bsize} bytes free and the database needs ${needed}`,
-    );
-  }
+  const size = sizeWithLog(dbPath);
+  const obstacle = roomObstacle(
+    [
+      { folder, bytes: 2 * size },
+      { folder: dirname(dbPath), bytes: size },
+    ],
+    'the upgrade and a return from it need',
+  );
+  if (obstacle !== null) throw new Error(obstacle);
 }
 
 /** Check everything that can be checked while the service still runs, then

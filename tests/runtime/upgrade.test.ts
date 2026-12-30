@@ -19,6 +19,19 @@ import { readUpgradeRecord, upgradeRecordPath } from '../../src/runtime/upgrade.
 import { readDatabaseState } from '../../src/storage/backup.js';
 import { latestSchemaVersion } from '../../src/storage/sqlite.js';
 
+// The room the volume reports, when a test sets it.
+const volume = vi.hoisted(() => ({ freeBytes: undefined as number | undefined }));
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...fs,
+    statfsSync: (path: string) =>
+      volume.freeBytes === undefined
+        ? fs.statfsSync(path)
+        : { ...fs.statfsSync(path), bavail: volume.freeBytes, bsize: 1 },
+  };
+});
+
 const DEADLINE_MS = 2_500;
 const OLD_SCHEMA = 7;
 
@@ -36,6 +49,7 @@ describe('upgrade and restore against a scratch home', () => {
   });
   afterEach(() => {
     vi.unstubAllGlobals();
+    volume.freeBytes = undefined;
   });
 
   const db = (): string => scratch.oldConfig.dbPath;
@@ -161,6 +175,20 @@ describe('upgrade and restore against a scratch home', () => {
     expect(calls).toEqual([]);
     expect(existsSync(upgradeRecordPath(OLD))).toBe(false);
     expect(fakeLaunchd.running()).toEqual([OLD]);
+  });
+
+  it('refuses, with the service still running, without room for the backup and for the way back', async () => {
+    await oldVersionInstalled();
+    // Room for the backup, and not for the copy and the write a return makes.
+    volume.freeBytes = Math.floor(statSync(db()).size * 2.5);
+
+    await expect(scratch.upgrade()).rejects.toThrow(/bytes free and the upgrade and a return from it need/);
+
+    expect(existsSync(upgradeRecordPath(OLD))).toBe(false);
+    expect(fakeLaunchd.running()).toEqual([OLD]);
+
+    volume.freeBytes = statSync(db()).size * 4;
+    expect(await scratch.upgrade()).toMatchObject({ outcome: 'upgraded' });
   });
 
   it('refuses while a third agent on the port can start, and names the two commands', async () => {
@@ -453,6 +481,15 @@ describe('upgrade and restore against a scratch home', () => {
       writeFileSync(scratch.installedRelease, '9'.repeat(64));
 
       await expect(scratch.restore()).rejects.toThrow(/is not the artifact .* was installed with/);
+      await expectUntouched(upgraded);
+    });
+
+    it('a volume without room for the copy and the write is refused with the service still running', async () => {
+      const upgraded = await upgradedAndCapturing();
+      volume.freeBytes = Math.floor(statSync(db()).size * 1.5);
+
+      await expect(scratch.restore()).rejects.toThrow(/bytes free and the return needs/);
+      volume.freeBytes = undefined;
       await expectUntouched(upgraded);
     });
 
