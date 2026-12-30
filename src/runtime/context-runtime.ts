@@ -19,7 +19,7 @@ import {
   type DatabaseAuthorityLock,
 } from './database-authority.js';
 import { readDatabaseId } from '../storage/database-id.js';
-import { verifyPromotionReceipt } from './promotion-receipt.js';
+import { verifyRuntimeArtifact } from './artifact-identity.js';
 import { createCaptureAdapterRunner } from './capture-adapter-runner.js';
 
 const log = createLogger('runtime.context');
@@ -65,19 +65,19 @@ export async function startContextRuntime(
       'exact launch requires instance, artifact, promotion receipt, and database identity',
     );
   }
-  let artifactDigest = config.identity.artifactDigest;
-  let promotionReceiptDigest = config.identity.promotionReceiptDigest;
+  const { artifactDigest, promotionReceiptDigest } = config.identity;
   if (exactLaunch) {
-    const verified = verifyPromotionReceipt({
-      startPath: fileURLToPath(import.meta.url),
-      expectedArtifactDigest: artifactDigest as string,
-      expectedPromotionReceiptDigest: promotionReceiptDigest as string,
-    });
-    if (verified.receipt.version !== ECHO_CONTEXT_VERSION) {
-      throw new Error('verified package version does not match runtime version');
+    // install and upgrade verified the receipt, the tarball, Node and the
+    // installed tree. A start re-hashes the package's own files, so the
+    // digest health reports is of the code that is running.
+    const running = verifyRuntimeArtifact(fileURLToPath(import.meta.url));
+    if (running.digest !== artifactDigest || running.packageVersion !== ECHO_CONTEXT_VERSION) {
+      throw new Error(
+        `the package files are not the artifact this service was installed with ` +
+          `(they digest to ${running.digest}, the service expects ${artifactDigest}); ` +
+          `install the reviewed release again with install --replace`,
+      );
     }
-    artifactDigest = verified.receipt.artifactDigest;
-    promotionReceiptDigest = verified.receiptDigest;
   }
   const databaseId = config.identity.databaseId;
   // Compose provider bindings before acquiring process-owned resources.

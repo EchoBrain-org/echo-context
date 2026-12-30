@@ -521,7 +521,11 @@ the tarball, the Node executable and every file of the installed prefix),
 creates the database if there is none, writes the plist, starts the service and
 accepts it only when version, per-install nonce, artifact digest, receipt
 digest and database id all match for three consecutive probes and the launchd
-process owns the listening socket. A database an older version left is first
+process owns the listening socket. After that, every start re-hashes the
+package's own files against the digest in the plist and checks the database
+id; the receipt, the tarball, Node and the rest of the installed tree are
+verified by `install` and `upgrade`, not at each start, so a release's tarball
+may be tidied away once it is installed. A database an older version left is first
 backed up to `<home>/backup/context.before-install.db`, checked, and then
 migrated. Runtime options (`--home`, `--db`, `--port`) and capture options
 (`--no-capture-codex`, `--no-capture-claude`, the two session-folder options)

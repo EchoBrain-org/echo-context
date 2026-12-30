@@ -10,17 +10,9 @@ import { readDatabaseId } from '../../src/storage/database-id.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 import { ECHO_CONTEXT_VERSION } from '../../src/version.js';
 
-vi.mock('../../src/runtime/promotion-receipt.js', () => ({
-  verifyPromotionReceipt: (input: {
-    expectedArtifactDigest: string;
-    expectedPromotionReceiptDigest: string;
-  }) => ({
-    receipt: {
-      version: ECHO_CONTEXT_VERSION,
-      artifactDigest: input.expectedArtifactDigest,
-    },
-    receiptDigest: input.expectedPromotionReceiptDigest,
-  }),
+// The package files here digest to 'a' repeated; their own test covers the hashing.
+vi.mock('../../src/runtime/artifact-identity.js', () => ({
+  verifyRuntimeArtifact: () => ({ digest: 'a'.repeat(64), packageVersion: ECHO_CONTEXT_VERSION }),
 }));
 
 const fileDigest = (path: string): string =>
@@ -96,6 +88,15 @@ describe('database identity', () => {
       /is not the one this service was installed on/,
     );
     expect(fileDigest(config.dbPath)).toBe(before);
+  });
+
+  it('refuses to start when the package files are not the artifact it was installed with', async () => {
+    const config = managedConfig();
+    const installedWith = { ...config.identity, artifactDigest: 'b'.repeat(64) };
+
+    await expect(startContextRuntime({ ...config, identity: installedWith })).rejects.toThrow(
+      /the package files are not the artifact this service was installed with/,
+    );
   });
 
   it('refuses a database from before the id without migrating it', async () => {
