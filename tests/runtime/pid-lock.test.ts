@@ -1,10 +1,41 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { acquirePidLock } from '../../src/runtime/pid-lock.js';
+
+// A filesystem without hard links, ExFAT for one, refuses `link` like this.
+const links = vi.hoisted(() => ({ supported: true }));
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...fs,
+    linkSync: (from: string, to: string): void => {
+      if (links.supported) return fs.linkSync(from, to);
+      throw Object.assign(new Error('ENOTSUP: operation not supported, link'), {
+        code: 'ENOTSUP',
+      });
+    },
+  };
+});
+const NO_LINKS = `
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+fs.linkSync = () => {
+  throw Object.assign(new Error('ENOTSUP: operation not supported, link'), { code: 'ENOTSUP' });
+};
+syncBuiltinESMExports();
+`;
 
 const MODULE = fileURLToPath(new URL('../../src/runtime/pid-lock.ts', import.meta.url));
 // No process has this pid: it is above the largest macOS and Linux allow.
@@ -29,11 +60,22 @@ process.stdin.once('data', async () => {
 process.stdout.write('READY\\n');
 `;
 
-async function contend(path: string, processes: number): Promise<Array<[number, number]>> {
+async function contend(
+  path: string,
+  processes: number,
+  hardLinks = true,
+): Promise<Array<[number, number]>> {
   const children = Array.from({ length: processes }, () => {
     const child = spawn(
       process.execPath,
-      ['--import', 'tsx', '--input-type=module', '-e', CONTENDER, path],
+      [
+        '--import',
+        'tsx',
+        '--input-type=module',
+        '-e',
+        (hardLinks ? '' : NO_LINKS) + CONTENDER,
+        path,
+      ],
       { stdio: ['pipe', 'pipe', 'inherit'] },
     );
     let output = '';
@@ -65,6 +107,7 @@ describe('the pid lock', () => {
   });
 
   afterEach(() => {
+    links.supported = true;
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -122,4 +165,56 @@ describe('the pid lock', () => {
     },
     120_000,
   );
+  describe('on a filesystem without hard links', () => {
+    beforeEach(() => {
+      links.supported = false;
+    });
+
+    it('holds this process id until it is released, and leaves nothing behind', () => {
+      const lock = acquirePidLock(path);
+      expect(readFileSync(path, 'utf8')).toBe(`${process.pid}\n`);
+      expect(() => acquirePidLock(path)).toThrow(`already running (pid ${process.pid})`);
+      lock.release();
+      expect(readdirSync(dir)).toEqual([]);
+    });
+
+    it('takes over a lock left by a process that has died', () => {
+      writeFileSync(path, `${DEAD_PID}\n`);
+      const lock = acquirePidLock(path);
+      expect(readFileSync(path, 'utf8')).toBe(`${process.pid}\n`);
+      lock.release();
+      expect(readdirSync(dir)).toEqual([]);
+    });
+
+    it('does not take the lock while another process is putting its file there, and names what to remove', () => {
+      mkdirSync(`${path}.placing`);
+      expect(() => acquirePidLock(path)).toThrow(
+        `another process is taking the daemon PID lock at ${path}; if none is, remove ${path}.placing`,
+      );
+      expect(readdirSync(dir)).toEqual(['daemon.pid.placing']);
+    });
+
+    it.each([
+      ['no lock file', false],
+      ['a lock file left by a dead process', true],
+    ])(
+      'is held by one process at a time when six take it at once with %s',
+      async (_, stale) => {
+        for (let round = 0; round < 10; round += 1) {
+          rmSync(path, { force: true });
+          if (stale) writeFileSync(path, `${DEAD_PID}\n`);
+          const held = await contend(path, 6, false);
+          expect(held.length).toBeGreaterThanOrEqual(1);
+          const together = held.some(([from, to], index) =>
+            held.some(
+              ([otherFrom, otherTo], other) => index < other && from < otherTo && otherFrom < to,
+            ),
+          );
+          expect(together).toBe(false);
+          expect(readdirSync(dir)).toEqual([]);
+        }
+      },
+      120_000,
+    );
+  });
 });

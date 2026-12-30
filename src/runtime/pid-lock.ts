@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import {
+  existsSync,
   linkSync,
   mkdirSync,
   readFileSync,
   renameSync,
+  rmdirSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -45,6 +47,30 @@ function unlinkIfPresent(path: string): void {
   }
 }
 
+/** What `link` fails with on a filesystem that has no hard links. */
+const NO_HARD_LINKS = new Set(['ENOTSUP', 'EOPNOTSUPP', 'EPERM', 'ENOSYS']);
+
+/** What `linkSync(own, path)` does, where there are no hard links: the lock
+ * file appears whole, and only if none is there. Only one process can make
+ * the folder, and only the one that made it looks and then renames. */
+function placeWithoutLink(own: string, path: string): void {
+  const placing = `${path}.placing`;
+  try {
+    mkdirSync(placing);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    throw new Error(
+      `another process is taking the daemon PID lock at ${path}; if none is, remove ${placing}`,
+    );
+  }
+  try {
+    if (existsSync(path)) throw Object.assign(new Error(`${path} exists`), { code: 'EEXIST' });
+    renameSync(own, path);
+  } finally {
+    rmdirSync(placing);
+  }
+}
+
 /**
  * Acquire a single-process lock without inheriting a dead process's file.
  *
@@ -62,7 +88,12 @@ export function acquirePidLock(path: string): PidLock {
   try {
     for (let attempt = 0; attempt < 4; attempt += 1) {
       try {
-        linkSync(own, path);
+        try {
+          linkSync(own, path);
+        } catch (err) {
+          if (!NO_HARD_LINKS.has((err as NodeJS.ErrnoException).code ?? '')) throw err;
+          placeWithoutLink(own, path);
+        }
         return held(path);
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
