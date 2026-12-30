@@ -640,12 +640,6 @@ export async function runPortableOnboarding() {
     }
 
     teardown = await stopDaemon(daemon);
-    if (
-      process.platform !== 'win32' &&
-      existsSync(join(runtimeHome, 'daemon.pid'))
-    ) {
-      throw new Error('daemon PID lock survived graceful shutdown');
-    }
     completed = true;
     return {
       schema: 'portable-onboarding-smoke.v1',

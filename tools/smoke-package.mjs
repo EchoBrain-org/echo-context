@@ -331,9 +331,6 @@ try {
   }
 
   await stopDaemon();
-  if (existsSync(join(runtimeHome, 'daemon.pid'))) {
-    throw new Error('daemon PID lock survived clean shutdown');
-  }
   const installedTree = imported.digestPromotionInstalledTree(prefix);
   const artifactPath = realpathSync(artifact);
   const artifactSha256 = imported.digestRegularFileBounded(artifactPath).digest;

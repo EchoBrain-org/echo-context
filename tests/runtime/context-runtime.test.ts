@@ -20,7 +20,7 @@ describe('context runtime resource transaction', () => {
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
   });
 
-  it('releases its PID lock and storage when MCP binding fails', async () => {
+  it('releases the database when MCP binding fails, so the next start is not refused', async () => {
     const root = mkdtempSync(join(tmpdir(), 'echo-context-runtime-'));
     roots.push(root);
     occupied = createServer();
@@ -35,6 +35,30 @@ describe('context runtime resource transaction', () => {
       ECHO_CONTEXT_CAPTURE_CLAUDE: 'false',
     });
     await expect(startContextRuntime(config)).rejects.toMatchObject({ code: 'EADDRINUSE' });
+    await new Promise<void>((resolve) => occupied!.close(() => resolve()));
+    occupied = undefined;
+    const runtime = await startContextRuntime({ ...config, port: 0 });
+    await runtime.stop();
+  });
+
+  it('refuses a second daemon on the same home and database, by the database\'s writer row alone', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'echo-context-runtime-'));
+    roots.push(root);
+    const config = {
+      ...resolveContextRuntimeConfig({
+        ECHO_CONTEXT_HOME: root,
+        ECHO_CONTEXT_CAPTURE_CODEX: 'false',
+        ECHO_CONTEXT_CAPTURE_CLAUDE: 'false',
+      }),
+      port: 0,
+    };
+    const first = await startContextRuntime(config);
+    try {
+      await expect(startContextRuntime(config)).rejects.toThrow(/already has a live writer/);
+      expect(first.health().status).toBe('healthy');
+    } finally {
+      await first.stop();
+    }
     expect(existsSync(join(root, 'daemon.pid'))).toBe(false);
   });
 
@@ -50,8 +74,7 @@ describe('context runtime resource transaction', () => {
     await expect(startContextRuntime(config)).rejects.toThrow(
       /exact launch requires instance, artifact, promotion receipt, and database identity/,
     );
-    expect(existsSync(root)).toBe(true);
-    expect(existsSync(join(root, 'daemon.pid'))).toBe(false);
+    expect(existsSync(config.dbPath)).toBe(false);
   });
 
   it('refuses to start on a database file that was copied over beside the log of a killed daemon', async () => {
@@ -97,7 +120,6 @@ describe('context runtime resource transaction', () => {
       /context\.db-wal does not belong to this database file/,
     );
     expect(sha(config.dbPath)).toBe(sha(backup));
-    expect(existsSync(join(root, 'daemon.pid'))).toBe(false);
 
     rmSync(`${config.dbPath}-wal`);
     const runtime = await startContextRuntime(config);

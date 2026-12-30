@@ -39,7 +39,7 @@ describe('context adapter runtime boundary', () => {
     expect(runtime).toContain('createCaptureAdapterRegistrations');
     expect(runtime).toContain('const captureRegistrations');
     expect(runtime.indexOf('const captureRegistrations')).toBeLessThan(
-      runtime.indexOf('const pidLock'),
+      runtime.indexOf('mkdirSync(config.home'),
     );
     expect(runtime).toContain('captureRunner.start(startupStorage, health)');
   });

@@ -1,5 +1,4 @@
 import { chmodSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
 import {
   captureAdapterStatus,
   createCaptureAdapterRegistrations,
@@ -10,7 +9,6 @@ import { SqliteStorage } from '../storage/sqlite.js';
 import { assertWalFitsDatabase } from '../storage/wal-fit.js';
 import type { ContextRuntimeConfig } from './config.js';
 import { HealthTracker, type HealthSnapshot } from './health.js';
-import { acquirePidLock, type PidLock } from './pid-lock.js';
 import {
   ECHO_CONTEXT_NODE_VERSION,
   ECHO_CONTEXT_VERSION,
@@ -82,8 +80,7 @@ export async function startContextRuntime(
     promotionReceiptDigest = verified.receiptDigest;
   }
   const databaseId = config.identity.databaseId;
-  // Compose provider bindings before acquiring process-owned resources. A
-  // future adapter configuration error must not strand the PID lock.
+  // Compose provider bindings before acquiring process-owned resources.
   const captureRegistrations = createCaptureAdapterRegistrations(
     config.capture,
   );
@@ -92,7 +89,6 @@ export async function startContextRuntime(
   mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
   chmodSync(config.home, 0o700);
   chmodSync(config.dataDir, 0o700);
-  const pidLock: PidLock = acquirePidLock(join(config.home, 'daemon.pid'));
   const health = new HealthTracker({ initialStatus: 'starting' });
   const runtimeDetails = {
     version: ECHO_CONTEXT_VERSION,
@@ -171,7 +167,6 @@ export async function startContextRuntime(
     ]);
     storage?.close();
     databaseAuthority?.release();
-    pidLock.release();
     throw err;
   }
 
@@ -181,7 +176,6 @@ export async function startContextRuntime(
     ]);
     storage?.close();
     databaseAuthority?.release();
-    pidLock.release();
     throw new Error('context runtime startup completed without required resources');
   }
   const runningMcp = mcp;
@@ -200,8 +194,7 @@ export async function startContextRuntime(
       await settleStop('mcp', runningMcp.stop);
       runningStorage.close();
       databaseAuthority?.release();
-      pidLock.release();
-      log.info('stopped', {});
+        log.info('stopped', {});
     },
   };
 }

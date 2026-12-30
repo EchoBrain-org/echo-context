@@ -858,7 +858,6 @@ async function main() {
     children.delete(foreground);
     rmSync(join(scratch, 'foreground.pid'), { force: true });
     check((await health(port)) === undefined, 'status still reports healthy after the daemon stopped');
-    check(!existsSync(join(seedHome, 'daemon.pid')), 'the PID lock survived a clean stop');
     check(log.includes('"message":"ready"'), 'the daemon did not log that it was ready');
     check(!log.includes('operator-codex-one'), 'the daemon logged captured text');
   });
