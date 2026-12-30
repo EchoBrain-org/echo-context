@@ -49,6 +49,9 @@ import ts from 'typescript';
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
 const SHARED = 'src/capture/extractors/_shared.ts';
+const LIFECYCLE = 'src/capture/extractors/_lifecycle.ts';
+const SAID = 'src/said.ts';
+const ROW_PROVENANCE = 'src/normalize/adapters/_shared.ts';
 const CODEX = 'src/capture/extractors/codex.ts';
 const CLAUDE = 'src/capture/extractors/claude-code.ts';
 const LAUNCHD = 'src/runtime/launchd.ts';
@@ -78,6 +81,9 @@ const MEMORY = `${G}bounded-capture-memory.test.ts`;
 const LEDGER = `${G}ledger-append-only.test.ts`;
 const BUDGETS = 'tests/storage/sqlite-budgets.test.ts';
 const REREAD = 'tests/capture/extractors/reread.test.ts';
+const RECOVERY = 'tests/capture/extractors/recovery.test.ts';
+const WATCHER_START = 'tests/capture/extractors/watcher-start.test.ts';
+const PROJECT_LOOKUPS = 'tests/capture/extractors/project-lookups.test.ts';
 const IDENTITY = `${G}identity.test.ts`;
 const DISCOVERY = 'tests/mcp/discovery-groups.test.ts';
 const PROJECT_RULE = 'tests/storage/project-rule-conformance.test.ts';
@@ -919,10 +925,64 @@ export const GUARANTEES = [
     tests: ['tests/capture/segment-design.test.ts'],
   },
   {
+    id: 'kill-no-turn-repeated',
+    rule: 'A pass killed at any storage write is resumed without storing a turn twice, for either provider.',
+    where: AGENTS_CHECKPOINT,
+    violation: [atStart(LIFECYCLE, 'turnPosition', '$0 = `${$0}#${Date.now()}`;')],
+    tests: [RECOVERY],
+    proof: 'resumes a pass killed at any of its storage writes without losing or repeating a turn',
+  },
+  {
+    id: 'kill-no-turn-lost',
+    rule: 'A pass killed at any storage write is resumed from its last durable position, not from where its page ended, for either provider.',
+    where: AGENTS_CHECKPOINT,
+    violation: [
+      text(
+        LIFECYCLE,
+        '      offset: cur.offset,\n      session: cur.session,',
+        '      offset: replayThrough ?? cur.offset,\n      session: cur.session,',
+      ),
+    ],
+    tests: [RECOVERY],
+    proof: 'resumes a pass killed at any of its storage writes without losing or repeating a turn',
+  },
+  {
+    id: 'kill-replay-reads-on',
+    rule: 'After the page of a killed pass is replayed, the rest of the file is read at once, whether or not the replay stored anything.',
+    where: AGENTS_CHECKPOINT,
+    violation: [text(SHARED, 'readShort = (await handle(path)) === true;', 'await handle(path);')],
+    tests: [RECOVERY],
+    proof: 'reads on to the end of the file after replaying a page of a killed pass',
+  },
+  {
+    id: 'watcher-start-window',
+    rule: 'A session file written just after the watcher is created is stored without waiting for the one-minute check.',
+    where: OWNER_REPLAY,
+    violation: [text(SHARED, 'emitter.emit("armed", armedAt)', 'emitter.emit("never", armedAt)')],
+    tests: [WATCHER_START],
+    proof: 'written just after the watcher was created',
+  },
+  {
+    id: 'watcher-late-folder',
+    rule: 'A provider folder that does not exist at start is watched from when it appears.',
+    where: OWNER_REPLAY,
+    violation: [text(SHARED, '  if (!arm()) {\n    lookingForFolder = setInterval', '  if (!arm() && Date.now() < 0) {\n    lookingForFolder = setInterval')],
+    tests: [WATCHER_START],
+    proof: 'stored soon after its folder appears',
+  },
+  {
+    id: 'project-lookup-once',
+    rule: 'The project of a working directory is resolved once for the session files that ran there, not once a file.',
+    where: AGENTS_MEMORY,
+    violation: [atStart(LIFECYCLE, 'projectIdentityOf', '$0.clear();')],
+    tests: [PROJECT_LOOKUPS],
+    proof: 'is resolved once for the session files that ran there',
+  },
+  {
     id: 'rewrite-stored',
     rule: 'A turn rewritten in place is stored again, not dropped as a duplicate.',
     where: OWNER_REPLAY,
-    violation: [atStart(SHARED, 'saidKey', "$0 = { ...$0, content: '' };")],
+    violation: [atStart(SAID, 'saidKey', "$0 = { ...$0, content: '' };")],
     tests: [REREAD],
     proof: 'stores only the changed turn',
   },
@@ -932,7 +992,7 @@ export const GUARANTEES = [
     where: OWNER_REPLAY,
     violation: [
       atStart(
-        SHARED,
+        SAID,
         'saidKey',
         '$0 = { ...$0, metadata: { ...$0.metadata, tool_calls: null, thinking: null } };',
       ),
@@ -946,7 +1006,7 @@ export const GUARANTEES = [
     where: OWNER_REPLAY,
     violation: [
       atStart(
-        SHARED,
+        SAID,
         'saidKey',
         '$0 = { ...$0, metadata: { ...$0.metadata, tool_calls: null, thinking: null } };',
       ),
@@ -959,7 +1019,7 @@ export const GUARANTEES = [
     rule: 'A turn shortened to fit the storage event budget is not stored again on a re-read.',
     where: OWNER_REPLAY,
     violation: [
-      text(SHARED, 'if (typeof whole === "string") return whole;', 'if (typeof whole === "string" && whole.length === 0) return whole;'),
+      text(SAID, 'if (typeof whole === "string") return whole;', 'if (typeof whole === "string" && whole.length === 0) return whole;'),
     ],
     tests: [REREAD],
     proof: 'stores a turn shortened to fit storage once',
@@ -1009,18 +1069,10 @@ export const GUARANTEES = [
 
   // Identity: which app, project, thread and turn a row is.
   {
-    id: 'identity-app-recorded-claude',
-    rule: 'Claude Code capture records its app on every row it stores, so the row is found by app wherever its file is.',
+    id: 'identity-app-recorded',
+    rule: 'Capture records the provider\'s app on every row it stores, for either provider, so the row is found by app wherever its file is.',
     where: OWNER_ONE_OWNER,
-    violation: [text(CLAUDE, '[SOURCE_APP_FIELD]: CLAUDE_CODE_APP,', '[SOURCE_APP_FIELD]: undefined,')],
-    tests: [IDENTITY],
-    proof: 'are found by app name in every tool',
-  },
-  {
-    id: 'identity-app-recorded-codex',
-    rule: 'Codex capture records its app on every row it stores, so the row is found by app wherever its file is.',
-    where: OWNER_ONE_OWNER,
-    violation: [text(CODEX, '[SOURCE_APP_FIELD]: CODEX_APP,', '[SOURCE_APP_FIELD]: undefined,')],
+    violation: [atStart(LIFECYCLE, 'turnMetadata', '$0 = undefined as unknown as string;')],
     tests: [IDENTITY],
     proof: 'are found by app name in every tool',
   },
@@ -1169,10 +1221,10 @@ export const GUARANTEES = [
     rule: 'A turn that a later pass over its file stored again is one segment, not two.',
     where: OWNER_REPLAY,
     violation: [
-      atStart(
-        'src/normalize/adapters/_shared.ts',
-        'saidDigest',
-        `${ALWAYS} return String($0.metadata?.['source_generation'] ?? 0);`,
+      text(
+        ROW_PROVENANCE,
+        "meta['parts_after'] ?? 0, saidKey(event)]",
+        "meta['parts_after'] ?? 0, String(meta['source_generation'] ?? 0) + saidKey(event).slice(0, 0)]",
       ),
     ],
     tests: [IDENTITY],
@@ -1182,7 +1234,9 @@ export const GUARANTEES = [
     id: 'identity-versions-listed',
     rule: 'Two versions of a turn stored at one place are both listed; the turn is counted once.',
     where: OWNER_REPLAY,
-    violation: [atStart('src/normalize/adapters/_shared.ts', 'saidDigest', `${ALWAYS} return '';`)],
+    violation: [
+      text(ROW_PROVENANCE, "meta['parts_after'] ?? 0, saidKey(event)]", "meta['parts_after'] ?? 0, saidKey(event).slice(0, 0)]"),
+    ],
     tests: [IDENTITY],
     proof: 'lists both versions of a turn stored at one place',
   },
