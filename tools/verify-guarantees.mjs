@@ -68,6 +68,8 @@ const BUDGETS = 'tests/storage/sqlite-budgets.test.ts';
 const REREAD = 'tests/capture/extractors/reread.test.ts';
 const COMMANDS = 'tests/runtime/launchd-commands.test.ts';
 const FAILURES = 'tests/runtime/launchd-failures.test.ts';
+const CUTOVER_STEPS = 'tests/runtime/launchd-cutover-interruptions.test.ts';
+const ROLLBACK_STEPS = 'tests/runtime/launchd-rollback-interruptions.test.ts';
 
 const AGENTS_LOOPBACK = 'AGENTS.md: "The runtime binds loopback only"';
 const AGENTS_LOGS = 'AGENTS.md: "Never put product credentials in this package, its plist, logs, or evidence"';
@@ -86,8 +88,13 @@ const atStart = (file, target, code) => ({ file, target, code });
 const text = (file, find, replace) => ({ file, find, replace });
 const ALWAYS = 'if (Date.now() > 0)';
 
+// A re-read that knows a turn by where it sits, as a first read does.
+const REREAD_BY_POSITION = [
+  atStart(SHARED, 'storeJsonlTurn', 'if ($0.generation > 0) { $0 = { ...$0, generation: 0 }; }'),
+];
+
 // Two things keep a re-read from storing history again: a file is known by
-// its inode alone, and a turn already stored for its position is left alone.
+// its inode alone, and a turn already stored for the file is left alone.
 // Either one holds the rule by itself, so the violation removes both.
 const REREAD_STORES_AGAIN = [
   atStart(SHARED, 'sameJsonlFile', `${ALWAYS} return $0 === $1;`),
@@ -545,15 +552,39 @@ export const GUARANTEES = [
     id: 'rewrite-stored',
     rule: 'A turn rewritten in place is stored again, not dropped as a duplicate.',
     where: OWNER_REPLAY,
+    violation: [atStart(SHARED, 'turnKey', "$1 = { ...$1, content: '' };")],
+    tests: [REREAD],
+    proof: 'stores only the changed turn',
+  },
+  {
+    id: 'rewrite-tool-calls-stored',
+    rule: "A change to only a turn's tool calls or thinking is stored on a re-read.",
+    where: OWNER_REPLAY,
     violation: [
       atStart(
-        'src/capture/pipeline.ts',
-        'captureDedupeKey',
-        "$1 = $1.filter((part) => !String(part).startsWith('text:'));",
+        SHARED,
+        'turnKey',
+        '$1 = { ...$1, metadata: { ...$1.metadata, tool_calls: null, thinking: null } };',
       ),
     ],
     tests: [REREAD],
-    proof: 'stores only the changed turn',
+    proof: 'stores a turn again when only its tool output changed',
+  },
+  {
+    id: 'rewrite-moved-not-again',
+    rule: 'A file rewritten in place with its positions moved stores no surviving turn again.',
+    where: OWNER_REPLAY,
+    violation: REREAD_BY_POSITION,
+    tests: [REREAD],
+    proof: "when a rewrite changes an earlier turn's length",
+  },
+  {
+    id: 'rewrite-moved-none-lost',
+    rule: 'A file rewritten in place loses no turn that now sits where another one did.',
+    where: OWNER_REPLAY,
+    violation: REREAD_BY_POSITION,
+    tests: [REREAD],
+    proof: 'stores every turn of an equal-size replacement with different content',
   },
   {
     id: 'touch-stores-nothing',
@@ -602,12 +633,99 @@ export const GUARANTEES = [
     proof: 'refuses a second daemon without touching the database',
   },
   {
+    id: 'migration-race',
+    rule: 'A migration another daemon finished first is not applied again, so the database two racing daemons leave still opens.',
+    where: OWNER_UPGRADE,
+    violation: [
+      text(
+        'src/storage/migrate.ts',
+        'if (current >= m.version) return current;',
+        'if (current >= m.version && Date.now() < 0) return current;',
+      ),
+    ],
+    tests: ['tests/storage/migrate.test.ts'],
+    proof: 'applies nothing twice when the other process finishes first',
+  },
+  {
     id: 'one-agent-enabled',
     rule: 'After authority moves, only the agent that holds it starts at login.',
     where: OWNER_UPGRADE,
     violation: [atStart(LAUNCHD, 'disableLaunchdAgent', `${ALWAYS} return;`)],
     tests: [COMMANDS],
     proof: 'leaves one agent able to start after a cutover',
+  },
+  // At every step: each violation leaves the command's end state as it is and
+  // only moves the disabling of one agent to after the enabling of the other.
+  {
+    id: 'one-agent-cutover-steps',
+    rule: 'Wherever a cutover stops, at most one launch agent is enabled.',
+    where: OWNER_UPGRADE,
+    violation: [
+      text(
+        LAUNCHD,
+        '        disableLaunchdAgent(options.legacyLabel);\n      },\n      startNext: async () => {\n',
+        '      },\n      startNext: async () => {\n',
+      ),
+      text(
+        LAUNCHD,
+        '        receiptPath = writeAuthorityReceipt(options.config.home, receipt);\n',
+        '        receiptPath = writeAuthorityReceipt(options.config.home, receipt);\n        disableLaunchdAgent(options.legacyLabel);\n',
+      ),
+    ],
+    tests: [CUTOVER_STEPS],
+    proof: 'a cutover leaves at most one agent able to start at every step',
+  },
+  {
+    id: 'one-agent-rollback-steps',
+    rule: 'Wherever a rollback stops, at most one launch agent is enabled.',
+    where: OWNER_UPGRADE,
+    violation: [
+      text(
+        LAUNCHD,
+        '        disableLaunchdAgent(nextLabel);\n      },\n      startLegacy: () =>\n',
+        '      },\n      startLegacy: () =>\n',
+      ),
+      text(
+        LAUNCHD,
+        "  if (nextAtRollback === undefined) {\n    throw transactionError(\n      'rollback',\n",
+        "  disableLaunchdAgent(nextLabel);\n  if (nextAtRollback === undefined) {\n    throw transactionError(\n      'rollback',\n",
+      ),
+    ],
+    tests: [ROLLBACK_STEPS],
+    proof: 'a rollback leaves at most one agent able to start at every step',
+  },
+  {
+    id: 'one-agent-recover-steps',
+    rule: 'Wherever a recover stops, at most one launch agent is enabled.',
+    where: OWNER_UPGRADE,
+    violation: [
+      text(
+        LAUNCHD,
+        '  disableLaunchdAgent(receipt.nextLabel);\n  if (receipt.legacyInitiallyRunning) {\n',
+        '  if (receipt.legacyInitiallyRunning) {\n',
+      ),
+      text(
+        LAUNCHD,
+        '  } else if (receipt.legacyInitiallyEnabled === false) {\n    disableLaunchdAgent(label);\n  }\n',
+        '  } else if (receipt.legacyInitiallyEnabled === false) {\n    disableLaunchdAgent(label);\n  }\n  disableLaunchdAgent(receipt.nextLabel);\n',
+      ),
+    ],
+    tests: [ROLLBACK_STEPS],
+    proof: 'recover itself leaves at most one agent able to start at every step',
+  },
+  {
+    id: 'one-agent-install',
+    rule: 'An install of the new agent is refused while the old one it would share a port with can still start.',
+    where: OWNER_UPGRADE,
+    violation: [
+      text(
+        LAUNCHD,
+        '      !launchdAgentIsDisabled(supersedes.legacyLabel)\n',
+        '      !launchdAgentIsDisabled(supersedes.legacyLabel) &&\n      Date.now() < 0\n',
+      ),
+    ],
+    tests: [CUTOVER_STEPS],
+    proof: 'after a rollback whose old service no longer starts, the operator returns to the new one',
   },
   {
     id: 'recover-converges',
@@ -692,7 +810,11 @@ export const GUARANTEES = [
     rule: 'A rollback that was interrupted is finished and recorded as a rollback.',
     where: AGENTS_FAILBACK,
     violation: [
-      text(LAUNCHD, "    status: recoveringRollback ? 'rolled_back' : 'cutover_failed',", "    status: 'cutover_failed',"),
+      text(
+        LAUNCHD,
+        "  if (receipt.status === 'rollback_ambiguous') {\n    try {\n",
+        "  if (receipt.status === 'rollback_ambiguous' && Date.now() < 0) {\n    try {\n",
+      ),
     ],
     tests: [FAILURES],
     proof: 'finishes a rollback that died after its first write as rolled back',
