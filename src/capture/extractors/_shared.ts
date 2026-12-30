@@ -133,21 +133,57 @@ export function lastTimestampAt(
     : before.last_timestamp;
 }
 
-/** What an event says of a turn: which part of a long turn it is, and the
- *  words, tool calls and thinking stored for it. */
+/** Metadata that is not compared when a re-read asks whether a turn is
+ *  already stored. Every other stored field is, so a field added later is
+ *  compared unless it is named here. */
+const NOT_COMPARED = new Set([
+  // Where the turn sat and when it was read. The file's path gives the
+  // project and session id, and the lookup is for that path alone.
+  "turn_index",
+  "byte_offset",
+  "mtime",
+  "source_generation",
+  "project",
+  "session_id",
+  // Sampled from the disk at the time of the read.
+  "git_state",
+  "branch",
+  "canonical_root",
+  "project_key",
+  // Which turn it is and when: the turn id and the event's time decide these.
+  "logical_turn_id",
+  "occurred_at",
+  "observed_at",
+  // Carried into the turn from the records before it. Codex rewrites a file
+  // without its copied history, and every turn left is still the same turn.
+  "history_mode",
+  "codex",
+  "observation_kind",
+]);
+
+function inKeyOrder(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(inKeyOrder);
+  if (value === null || typeof value !== "object") return value;
+  const record = value as Record<string, unknown>;
+  return Object.fromEntries(
+    Object.keys(record)
+      .sort()
+      .map((key) => [key, inKeyOrder(record[key])]),
+  );
+}
+
+/** What an event says of a turn: its text and all of its metadata that
+ *  comes from the turn itself. */
 function saidKey(event: {
   content: string;
   metadata?: Record<string, unknown>;
 }): string {
-  const metadata = event.metadata ?? {};
+  const said = Object.entries(event.metadata ?? {}).filter(
+    ([key]) => !NOT_COMPARED.has(key),
+  );
   return createHash("sha256")
     .update(
-      JSON.stringify([
-        metadata["parts_after"] ?? null,
-        event.content,
-        metadata["tool_calls"] ?? null,
-        metadata["thinking"] ?? null,
-      ]),
+      JSON.stringify([event.content, inKeyOrder(Object.fromEntries(said))]),
     )
     .digest()
     .subarray(0, 12)

@@ -448,6 +448,64 @@ describe.each([claudeCode, codex])(
       expect(await handedToWaiter(since)).toEqual([text(THREE[0]!)]);
     });
 
+    // An event keeps a turn's first fifty tool calls, the count of all of
+    // them and the files they name. Work past the fiftieth changes only the
+    // count and the files.
+    it.runIf(provider === claudeCode)(
+      "stores a running turn again, and wakes a waiter, when tool calls past its fiftieth were added before the file was replaced",
+      async () => {
+        const edit = (n: number): unknown => ({
+          type: "assistant",
+          sessionId: "s1",
+          cwd: "/Users/x/proj",
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: `t${n}`,
+                name: "Edit",
+                input: { file_path: `/p/f${n}.ts`, old_string: "a", new_string: "b" },
+              },
+            ],
+            stop_reason: "tool_use",
+          },
+          uuid: `e${n}`,
+          timestamp: new Date(Date.parse(at(1, 2)) + n * 1_000).toISOString(),
+        });
+        const running = (edits: number): unknown[] => [
+          provider.exchange(1, THREE[0]!)[0],
+          ...Array.from({ length: edits }, (_, n) => edit(n)),
+        ];
+        const quiet = new Date(Date.now() - 2 * JSONL_QUIET_MS);
+        writeJsonl(path, running(60));
+        utimesSync(path, quiet, quiet);
+        await pass();
+        const first = await storage.query({ order: "asc" });
+        expect(first.map((event) => event.metadata?.["tool_call_total"])).toEqual([60]);
+        const since = first[0]!.timestamp;
+
+        const replacement = `${path}.replacement`;
+        writeJsonl(replacement, running(80));
+        utimesSync(replacement, quiet, quiet);
+        renameSync(replacement, path);
+        await pass();
+
+        const events = await storage.query({ order: "asc" });
+        expect(
+          events.map((event) => event.metadata?.["tool_call_total"]).sort(),
+        ).toEqual([60, 80]);
+        expect(
+          new Set(
+            events.flatMap(
+              (event) => event.metadata?.["files_referenced"] as string[],
+            ),
+          ).size,
+        ).toBe(80);
+        expect(await handedToWaiter(since)).toHaveLength(1);
+      },
+    );
+
     // A process killed after the checkpoint that starts a re-read: from then
     // on nothing it writes reaches the database.
     async function killedAfterCheckpoint(nth: number): Promise<void> {
