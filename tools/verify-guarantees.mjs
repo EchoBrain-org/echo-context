@@ -1033,6 +1033,14 @@ export const GUARANTEES = [
     proof: 'stores a turn shortened to fit storage once',
   },
   {
+    id: 'reread-scrubbed-remote-not-again',
+    rule: 'A turn stored with a credential in its git remote is not stored again when a re-read gives the remote scrubbed.',
+    where: OWNER_REPLAY,
+    violation: [atStart(SAID, 'remoteScrubbed', `${ALWAYS} return $0;`)],
+    tests: [REREAD],
+    proof: 'stores nothing again when the stored remote differs only by the credential in it',
+  },
+  {
     id: 'reread-idless-turn-kept',
     rule: 'A new turn without a turn id is stored when the only stored event that says the same has one.',
     where: OWNER_REPLAY,

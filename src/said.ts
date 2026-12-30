@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { scrubOriginUrlCredentials } from "./capture/git-state.js";
 import { SOURCE_APP_FIELD } from "./source-app.js";
 
 /** Metadata that is not compared when a re-read asks whether a turn is
@@ -54,6 +55,17 @@ function keyOfWholeTurn(
   return typeof whole === "string" ? whole : undefined;
 }
 
+/** A session's git remote as it is stored today. A row stored before the
+ *  credential in a remote was scrubbed still says what the turn read again
+ *  says. */
+function remoteScrubbed(git: unknown): unknown {
+  if (typeof git !== "object" || git === null || Array.isArray(git)) return git;
+  const { origin_url: stored, ...rest } = git as Record<string, unknown>;
+  if (typeof stored !== "string") return git;
+  const remote = scrubOriginUrlCredentials(stored);
+  return remote === undefined ? rest : { ...rest, origin_url: remote };
+}
+
 /** Capture's question: is everything I would store equal to what is stored? */
 export function saidKey(event: {
   content: string;
@@ -61,9 +73,9 @@ export function saidKey(event: {
 }): string {
   const whole = keyOfWholeTurn(event.metadata);
   if (whole !== undefined) return whole;
-  const said = Object.entries(event.metadata ?? {}).filter(
-    ([key]) => !NOT_COMPARED.has(key),
-  );
+  const said = Object.entries(event.metadata ?? {})
+    .filter(([key]) => !NOT_COMPARED.has(key))
+    .map(([key, value]) => [key, key === "git" ? remoteScrubbed(value) : value]);
   return createHash("sha256")
     .update(
       JSON.stringify([event.content, inKeyOrder(Object.fromEntries(said))]),

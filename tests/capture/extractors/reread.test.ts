@@ -1069,3 +1069,65 @@ describe("Codex: a fork is rewritten in place without its copied history", () =>
     expect(await ids()).toHaveLength(14);
   });
 });
+
+describe("Codex: a session stored before its git remote was scrubbed", () => {
+  let dir: string;
+  let handle: ExtractorHandle | null = null;
+  let storage: SqliteStorage | null = null;
+  let captured: ReturnType<typeof captureStdout> | null = null;
+
+  afterEach(async () => {
+    if (handle !== null) await handle.stop();
+    handle = null;
+    storage?.close();
+    captured?.restore();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("stores nothing again when the stored remote differs only by the credential in it", async () => {
+    dir = tmpDir("echo-reread-remote-");
+    const root = `${dir}/sessions/`;
+    const path = join(root, codex.file);
+    mkdirSync(join(path, ".."), { recursive: true });
+    storage = new SqliteStorage(join(dir, "context.db"));
+    captured = captureStdout();
+    const remote = "https://user:token@example.com/x/proj.git";
+    const [meta] = codex.header() as [{ payload: Record<string, unknown> }];
+    const records = [
+      { ...meta, payload: { ...meta.payload, git: { repository_url: remote } } },
+      ...THREE.flatMap((exchange, index) => codex.exchange(index + 1, exchange)),
+    ];
+    const pass = async (): Promise<void> => {
+      handle = await codex.start(storage!, root);
+      await handle.initialCatchUp;
+      await handle.stop();
+      handle = null;
+    };
+    writeJsonl(path, records);
+    await pass();
+    const first = await allEvents(storage, { order: "asc" });
+    expect(first.map((event) => event.metadata?.["git"])).toEqual(
+      THREE.map(() => ({ origin_url: "https://example.com/x/proj.git" })),
+    );
+    // As an earlier version stored them: the remote as the file gives it.
+    const raw = new Database(join(dir, "context.db"));
+    for (const event of first) {
+      raw
+        .prepare("UPDATE events SET metadata = ? WHERE id = ?")
+        .run(
+          JSON.stringify({ ...event.metadata, git: { origin_url: remote } }),
+          event.id,
+        );
+    }
+    raw.close();
+
+    // Replaced by a copy: every turn is read again.
+    const copy = `${path}.copy`;
+    writeJsonl(copy, records);
+    renameSync(copy, path);
+    await pass();
+
+    expect(captured.writes.join("")).toContain("jsonl_source_reset");
+    expect(await allEvents(storage, { order: "asc" })).toHaveLength(3);
+  });
+});
