@@ -22,7 +22,7 @@ export interface ContextRuntimeConfig {
     instanceNonce: string | null;
     artifactDigest: string | null;
     promotionReceiptDigest: string | null;
-    databaseDigest: string | null;
+    databaseId: string | null;
   };
 }
 
@@ -81,7 +81,7 @@ export function resolveContextRuntimeConfig(
       artifactDigest: env['ECHO_CONTEXT_ARTIFACT_DIGEST'] ?? null,
       promotionReceiptDigest:
         env['ECHO_CONTEXT_PROMOTION_RECEIPT_DIGEST'] ?? null,
-      databaseDigest: env['ECHO_CONTEXT_DATABASE_DIGEST'] ?? null,
+      databaseId: env['ECHO_CONTEXT_DATABASE_ID'] ?? null,
     },
   };
 }

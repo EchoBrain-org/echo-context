@@ -10,4 +10,5 @@ export {
   promotionReceiptDigest,
   verifyPromotionReceipt,
 } from './runtime/promotion-receipt.js';
+export { readDatabaseId } from './storage/database-id.js';
 export { ECHO_CONTEXT_NODE_VERSION, ECHO_CONTEXT_VERSION } from './version.js';

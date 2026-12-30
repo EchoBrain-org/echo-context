@@ -74,7 +74,7 @@ async function waitForHealth(url, expected) {
         details?.instance_nonce === expected.nonce &&
         details?.artifact_digest === expected.artifactDigest &&
         details?.promotion_receipt_digest === expected.promotionReceiptDigest &&
-        details?.database_digest === expected.databaseDigest
+        details?.database_id === expected.databaseId
       ) {
         return body;
       }
@@ -256,7 +256,7 @@ try {
   delete smokeEnvironment.ECHO_CONTEXT_INSTANCE_NONCE;
   delete smokeEnvironment.ECHO_CONTEXT_ARTIFACT_DIGEST;
   delete smokeEnvironment.ECHO_CONTEXT_PROMOTION_RECEIPT_DIGEST;
-  delete smokeEnvironment.ECHO_CONTEXT_DATABASE_DIGEST;
+  delete smokeEnvironment.ECHO_CONTEXT_DATABASE_ID;
   daemon = spawn(
     join(prefix, 'bin', 'echo-context'),
     [
@@ -293,7 +293,7 @@ try {
     nonce: null,
     artifactDigest: null,
     promotionReceiptDigest: null,
-    databaseDigest: null,
+    databaseId: null,
   });
 
   // Written after health is green, so a hit proves live capture into the migrated database.
@@ -386,7 +386,7 @@ try {
   // Restart once under the exact launch identity. This proves that the daemon
   // performs the same receipt/tree/tarball/Node verification before health.
   const exactNonce = randomUUID();
-  const databaseDigest = imported.databaseIdentityDigest(dbPath);
+  const databaseId = imported.readDatabaseId(dbPath);
   stderr = '';
   daemon = spawn(
     join(prefix, 'bin', 'echo-context'),
@@ -410,7 +410,7 @@ try {
         ECHO_CONTEXT_INSTANCE_NONCE: exactNonce,
         ECHO_CONTEXT_ARTIFACT_DIGEST: verified.digest,
         ECHO_CONTEXT_PROMOTION_RECEIPT_DIGEST: promotionReceiptDigest,
-        ECHO_CONTEXT_DATABASE_DIGEST: databaseDigest,
+        ECHO_CONTEXT_DATABASE_ID: databaseId,
       },
       stdio: ['ignore', 'ignore', 'pipe'],
     },
@@ -427,7 +427,7 @@ try {
     nonce: exactNonce,
     artifactDigest: verified.digest,
     promotionReceiptDigest,
-    databaseDigest,
+    databaseId,
   });
   await stopDaemon();
   process.stdout.write(

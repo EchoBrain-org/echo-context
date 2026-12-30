@@ -70,6 +70,7 @@ const IDENTITY_RULES = 'src/normalize/identity.ts';
 const PROJECT = 'src/project-identity.ts';
 const SOURCE_APP = 'src/source-app.ts';
 const APP_MIGRATION = 'src/storage/migrations/0007_source_app.sql';
+const DATABASE_ID = 'src/storage/database-id.ts';
 
 const G = 'tests/guarantees/';
 const LOOPBACK = `${G}loopback-only.test.ts`;
@@ -1291,18 +1292,23 @@ export const GUARANTEES = [
 
   // One daemon, one database.
   {
-    id: 'device-number-database',
-    rule: 'A database is accepted as the daemon\'s own after the device number changes.',
+    id: 'restored-backup-accepted',
+    rule: 'A backup of the daemon\'s database, restored as another file, is accepted as its own.',
     where: OWNER_UPGRADE,
     violation: [
-      atStart(
-        'src/runtime/artifact-identity.ts',
-        'databaseIdentityMatches',
-        `${ALWAYS} return $1 === databaseIdentityDigest($0);`,
-      ),
+      text(DATABASE_ID, "import { existsSync } from 'node:fs';", "import { existsSync, statSync } from 'node:fs';"),
+      atStart(DATABASE_ID, 'readDatabaseId', `${ALWAYS} return existsSync($0) ? String(statSync($0).ino) : null;`),
     ],
     tests: ['tests/runtime/database-identity.test.ts'],
-    proof: 'starts on its database after the device number has changed',
+    proof: 'accepts a backup of its database restored as another file',
+  },
+  {
+    id: 'different-database-refused',
+    rule: 'A different database at the configured path is refused and left as it was.',
+    where: OWNER_UPGRADE,
+    violation: [atStart(DATABASE_ID, 'readDatabaseId', `${ALWAYS} return 'the same for every database';`)],
+    tests: ['tests/runtime/database-identity.test.ts'],
+    proof: 'refuses a different database at the configured path',
   },
   {
     id: 'second-daemon-untouched',

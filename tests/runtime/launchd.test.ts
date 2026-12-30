@@ -109,7 +109,7 @@ describe('launchd package boundary', () => {
         instanceNonce: 'nonce-123',
         artifactDigest: 'a'.repeat(64),
         promotionReceiptDigest: 'c'.repeat(64),
-        databaseDigest: 'b'.repeat(64),
+        databaseId: 'b'.repeat(32),
       },
     };
     const plist = renderLaunchdPlist(
@@ -120,7 +120,7 @@ describe('launchd package boundary', () => {
     expect(plist).toContain('nonce-123');
     expect(plist).toContain('a'.repeat(64));
     expect(plist).toContain('c'.repeat(64));
-    expect(plist).toContain('b'.repeat(64));
+    expect(plist).toContain('b'.repeat(32));
   });
 });
 

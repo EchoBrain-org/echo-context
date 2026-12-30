@@ -74,7 +74,7 @@ describe('a service that fails, and what the commands leave behind', () => {
     expect(fakeLaunchd.loaded()).toEqual([OLD]);
   }, 60_000);
 
-  it.each(['instance_nonce', 'artifact_digest', 'promotion_receipt_digest', 'database_digest'])(
+  it.each(['instance_nonce', 'artifact_digest', 'promotion_receipt_digest', 'database_id'])(
     'refuses to install a healthy service whose %s is not the one in its plist',
     async (field) => {
       fakeLaunchd.behaviour.set(OLD, { reports: { [field]: 'f'.repeat(64) } });

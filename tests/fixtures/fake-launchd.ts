@@ -167,7 +167,7 @@ class FakeLaunchd {
                 artifact_digest: job.env['ECHO_CONTEXT_ARTIFACT_DIGEST'],
                 promotion_receipt_digest:
                   job.env['ECHO_CONTEXT_PROMOTION_RECEIPT_DIGEST'],
-                database_digest: job.env['ECHO_CONTEXT_DATABASE_DIGEST'],
+                database_id: job.env['ECHO_CONTEXT_DATABASE_ID'],
                 ...this.behaviour.get(label)?.reports,
               },
             },

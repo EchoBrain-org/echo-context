@@ -30,10 +30,8 @@ import {
   type AuthorityPlistBinding,
   type AuthorityReceipt,
 } from './authority-receipt.js';
-import {
-  databaseIdentityDigest,
-  databaseIdentityMatches,
-} from './artifact-identity.js';
+import { databaseIdentityMatches } from './artifact-identity.js';
+import { readDatabaseId } from '../storage/database-id.js';
 import { verifyPromotionReceipt } from './promotion-receipt.js';
 import { acquirePidLock } from './pid-lock.js';
 import { assertCopyContainsCurrentLegacy } from '../migration/copy-lineage.js';
@@ -105,7 +103,7 @@ export interface LaunchdInstallResult {
   instanceNonce: string;
   artifactDigest: string;
   promotionReceiptDigest: string;
-  databaseDigest: string;
+  databaseId: string;
 }
 
 export interface LaunchdCutoverOptions extends LaunchdInstallOptions {
@@ -404,7 +402,7 @@ interface LaunchIdentity {
   instanceNonce: string;
   artifactDigest: string;
   promotionReceiptDigest: string;
-  databaseDigest: string;
+  databaseId: string;
 }
 
 function verifyExpectedArtifact(
@@ -444,11 +442,13 @@ function createLaunchIdentity(
     expectedArtifactDigest,
     expectedPromotionReceiptDigest,
   );
+  const databaseId = readDatabaseId(dbPath);
+  if (databaseId === null) throw new Error(`context database has no id: ${dbPath}`);
   return {
     instanceNonce: randomUUID(),
     artifactDigest: verified.verifiedDigest,
     promotionReceiptDigest: verified.verifiedPromotionReceiptDigest,
-    databaseDigest: databaseIdentityDigest(dbPath),
+    databaseId,
   };
 }
 
@@ -542,7 +542,7 @@ function readLaunchIdentity(plistPath: string): LaunchIdentity {
     promotionReceiptDigest: valueAfter(
       'ECHO_CONTEXT_PROMOTION_RECEIPT_DIGEST',
     ),
-    databaseDigest: valueAfter('ECHO_CONTEXT_DATABASE_DIGEST'),
+    databaseId: valueAfter('ECHO_CONTEXT_DATABASE_ID'),
   };
 }
 
@@ -937,7 +937,7 @@ async function waitForExactHealth(
     expected.instanceNonce === null ||
     expected.artifactDigest === null ||
     expected.promotionReceiptDigest === null ||
-    expected.databaseDigest === null
+    expected.databaseId === null
   ) {
     throw new Error('exact-health acceptance requires launch identity fields');
   }
@@ -958,7 +958,7 @@ async function waitForExactHealth(
               instance_nonce?: unknown;
               artifact_digest?: unknown;
               promotion_receipt_digest?: unknown;
-              database_digest?: unknown;
+              database_id?: unknown;
             };
           };
         };
@@ -970,7 +970,7 @@ async function waitForExactHealth(
         details.artifact_digest === expected.artifactDigest &&
         details.promotion_receipt_digest ===
           expected.promotionReceiptDigest &&
-        details.database_digest === expected.databaseDigest;
+        details.database_id === expected.databaseId;
       const process = launchdProcess(label);
       const launchdAccepted =
         process.running &&
@@ -1016,8 +1016,8 @@ function environmentEntries(config: ContextRuntimeConfig): Array<[string, string
       config.identity.promotionReceiptDigest,
     ]);
   }
-  if (config.identity.databaseDigest !== null) {
-    entries.push(['ECHO_CONTEXT_DATABASE_DIGEST', config.identity.databaseDigest]);
+  if (config.identity.databaseId !== null) {
+    entries.push(['ECHO_CONTEXT_DATABASE_ID', config.identity.databaseId]);
   }
   return entries;
 }
@@ -1348,7 +1348,7 @@ function assertReceiptBindings(input: {
       identity.artifactDigest !== receipt.artifact.verifiedDigest ||
       identity.promotionReceiptDigest !==
         receipt.artifact.verifiedPromotionReceiptDigest ||
-      !databaseIdentityMatches(receipt.nextDbBefore.path, identity.databaseDigest)
+      readDatabaseId(receipt.nextDbBefore.path) !== identity.databaseId
     ) {
       throw new Error('next launch identity does not match the authority receipt');
     }

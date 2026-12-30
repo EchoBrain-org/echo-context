@@ -24,7 +24,7 @@ describe('the launchd plist', () => {
           ECHO_CONTEXT_INSTANCE_NONCE: 'nonce-123',
           ECHO_CONTEXT_ARTIFACT_DIGEST: 'a'.repeat(64),
           ECHO_CONTEXT_PROMOTION_RECEIPT_DIGEST: 'b'.repeat(64),
-          ECHO_CONTEXT_DATABASE_DIGEST: 'c'.repeat(64),
+          ECHO_CONTEXT_DATABASE_ID: 'c'.repeat(32),
         }),
       ),
     );
@@ -42,7 +42,7 @@ describe('the launchd plist', () => {
       ECHO_CONTEXT_INSTANCE_NONCE: 'nonce-123',
       ECHO_CONTEXT_ARTIFACT_DIGEST: 'a'.repeat(64),
       ECHO_CONTEXT_PROMOTION_RECEIPT_DIGEST: 'b'.repeat(64),
-      ECHO_CONTEXT_DATABASE_DIGEST: 'c'.repeat(64),
+      ECHO_CONTEXT_DATABASE_ID: 'c'.repeat(32),
     };
     // Every key launchd is given. RunAtLoad starts the daemon at login,
     // KeepAlive restarts it after a crash, and both streams go to /dev/null

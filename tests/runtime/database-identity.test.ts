@@ -1,5 +1,12 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
+import {
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -12,6 +19,7 @@ import {
 } from '../../src/runtime/artifact-identity.js';
 import { resolveContextRuntimeConfig } from '../../src/runtime/config.js';
 import { startContextRuntime } from '../../src/runtime/context-runtime.js';
+import { readDatabaseId } from '../../src/storage/database-id.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 import { ECHO_CONTEXT_VERSION } from '../../src/version.js';
 
@@ -35,14 +43,18 @@ function digestWithDevice(dbPath: string, device: number): string {
     .digest('hex');
 }
 
-describe('database identity across a reboot', () => {
+const fileDigest = (path: string): string =>
+  createHash('sha256').update(readFileSync(path)).digest('hex');
+
+describe('database identity', () => {
   const roots: string[] = [];
 
   afterEach(() => {
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
   });
 
-  function managedConfig(deviceWhenInstalled: (dbPath: string) => number) {
+  /** A service installed on a new database: its plist names the id in it. */
+  function managedConfig() {
     const root = mkdtempSync(join(tmpdir(), 'echo-context-db-identity-'));
     roots.push(root);
     const dbPath = join(root, 'data', 'context.db');
@@ -54,25 +66,73 @@ describe('database identity across a reboot', () => {
       ECHO_CONTEXT_INSTANCE_NONCE: 'nonce',
       ECHO_CONTEXT_ARTIFACT_DIGEST: 'a'.repeat(64),
       ECHO_CONTEXT_PROMOTION_RECEIPT_DIGEST: 'c'.repeat(64),
-      ECHO_CONTEXT_DATABASE_DIGEST: digestWithDevice(dbPath, deviceWhenInstalled(dbPath)),
+      ECHO_CONTEXT_DATABASE_ID: readDatabaseId(dbPath) ?? '',
     });
     return { ...config, port: 0 };
   }
 
-  it('starts on its database when the device number is the one it was installed under', async () => {
-    const config = managedConfig((dbPath) => statSync(dbPath).dev);
+  it('gives every database its own id, once', () => {
+    const { dbPath, dataDir } = managedConfig();
+    const id = readDatabaseId(dbPath);
+    expect(id).toMatch(/^[a-f0-9]{32}$/);
+    new SqliteStorage(dbPath).close();
+    expect(readDatabaseId(dbPath)).toBe(id);
+    const other = join(dataDir, 'other.db');
+    new SqliteStorage(other).close();
+    expect(readDatabaseId(other)).not.toBe(id);
+    expect(readDatabaseId(join(dataDir, 'absent.db'))).toBeNull();
+  });
+
+  it('starts on its database', async () => {
+    const runtime = await startContextRuntime(managedConfig());
+    expect(runtime.health().components['runtime']?.details).toMatchObject({
+      database_id: runtime.config.identity.databaseId,
+    });
+    await runtime.stop();
+  });
+
+  it('accepts a backup of its database restored as another file', async () => {
+    const config = managedConfig();
+    const inodeBefore = statSync(config.dbPath).ino;
+    const backup = join(config.dataDir, 'backup.db');
+    const source = new Database(config.dbPath);
+    await source.backup(backup);
+    source.close();
+    rmSync(config.dbPath);
+    renameSync(backup, config.dbPath);
+    expect(statSync(config.dbPath).ino).not.toBe(inodeBefore);
+
     const runtime = await startContextRuntime(config);
     await runtime.stop();
   });
 
-  it('starts on its database after the device number has changed', async () => {
-    const config = managedConfig((dbPath) => statSync(dbPath).dev + 4);
-    const runtime = await startContextRuntime(config);
-    await runtime.stop();
+  it('refuses a different database at the configured path and leaves it as it was', async () => {
+    const config = managedConfig();
+    rmSync(config.dbPath);
+    new SqliteStorage(config.dbPath).close();
+    const before = fileDigest(config.dbPath);
+
+    await expect(startContextRuntime(config)).rejects.toThrow(
+      /is not the one this service was installed on/,
+    );
+    expect(fileDigest(config.dbPath)).toBe(before);
+  });
+
+  it('refuses a database from before the id without migrating it', async () => {
+    const config = managedConfig();
+    const db = new Database(config.dbPath);
+    db.exec('DROP TABLE context_database');
+    db.pragma('user_version = 7');
+    db.close();
+
+    await expect(startContextRuntime(config)).rejects.toThrow(/its id is absent/);
+    const after = new Database(config.dbPath, { readonly: true });
+    expect(after.pragma('user_version', { simple: true })).toBe(7);
+    after.close();
   });
 
   it('accepts its own digest and an earlier release\'s digest under any device number', () => {
-    const { dbPath } = managedConfig((path) => statSync(path).dev);
+    const { dbPath } = managedConfig();
     const device = statSync(dbPath).dev;
     expect(databaseIdentityMatches(dbPath, databaseIdentityDigest(dbPath))).toBe(true);
     for (const stored of [device, device + 4, device - 2]) {
@@ -85,7 +145,7 @@ describe('database identity across a reboot', () => {
   });
 
   it('accepts a copy whose lineage was recorded under another device number', async () => {
-    const { dbPath: source } = managedConfig((path) => statSync(path).dev);
+    const { dbPath: source } = managedConfig();
     const copy = join(source, '..', 'copy', 'context.db');
     await copyDatabaseForContext(source, copy);
     const db = new Database(copy);
@@ -99,16 +159,6 @@ describe('database identity across a reboot', () => {
     new SqliteStorage(unrelated).close();
     expect(() => assertCopyContainsCurrentLegacy(unrelated, copy)).toThrow(
       /sourceDatabaseDigest no longer matches/,
-    );
-  });
-
-  it('refuses a different file at the configured path', async () => {
-    const config = managedConfig((dbPath) => statSync(dbPath).dev);
-    rmSync(config.dbPath);
-    new SqliteStorage(join(config.dataDir, 'other.db')).close();
-    new SqliteStorage(config.dbPath).close();
-    await expect(startContextRuntime(config)).rejects.toThrow(
-      /configured database digest does not match/,
     );
   });
 });

@@ -20,7 +20,7 @@ import {
   acquireDatabaseAuthority,
   type DatabaseAuthorityLock,
 } from './database-authority.js';
-import { databaseIdentityMatches } from './artifact-identity.js';
+import { readDatabaseId } from '../storage/database-id.js';
 import { verifyPromotionReceipt } from './promotion-receipt.js';
 import { createCaptureAdapterRunner } from './capture-adapter-runner.js';
 
@@ -59,7 +59,7 @@ export async function startContextRuntime(
     config.identity.instanceNonce,
     config.identity.artifactDigest,
     config.identity.promotionReceiptDigest,
-    config.identity.databaseDigest,
+    config.identity.databaseId,
   ];
   const exactLaunch = identityValues.some((value) => value !== null);
   if (exactLaunch && identityValues.some((value) => value === null)) {
@@ -81,13 +81,7 @@ export async function startContextRuntime(
     artifactDigest = verified.receipt.artifactDigest;
     promotionReceiptDigest = verified.receiptDigest;
   }
-  const databaseDigest = config.identity.databaseDigest;
-  if (
-    databaseDigest !== null &&
-    !databaseIdentityMatches(config.dbPath, databaseDigest)
-  ) {
-    throw new Error('configured database digest does not match runtime database identity');
-  }
+  const databaseId = config.identity.databaseId;
   // Compose provider bindings before acquiring process-owned resources. A
   // future adapter configuration error must not strand the PID lock.
   const captureRegistrations = createCaptureAdapterRegistrations(
@@ -105,7 +99,7 @@ export async function startContextRuntime(
     instance_nonce: config.identity.instanceNonce,
     artifact_digest: artifactDigest,
     promotion_receipt_digest: promotionReceiptDigest,
-    database_digest: databaseDigest,
+    database_id: databaseId,
   };
   health.setComponent('runtime', 'starting', {
     details: runtimeDetails,
@@ -133,6 +127,18 @@ export async function startContextRuntime(
   try {
     // Opening the database writes its log into it, so look first.
     assertWalFitsDatabase(config.dbPath);
+    // Read before anything is written: a database that is not the one this
+    // service was installed on is left exactly as it was found.
+    if (databaseId !== null) {
+      const found = readDatabaseId(config.dbPath);
+      if (found !== databaseId) {
+        throw new Error(
+          `the database at ${config.dbPath} is not the one this service was installed on ` +
+            `(its id is ${found ?? 'absent'}, the service expects ${databaseId}); ` +
+            `restore the right database, or run install --replace to accept this one`,
+        );
+      }
+    }
     // Own the database before opening storage, which migrates it: a daemon
     // refused here has not touched a database another daemon is serving.
     databaseAuthority = acquireDatabaseAuthority(config.dbPath) ?? undefined;

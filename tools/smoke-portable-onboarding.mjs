@@ -170,7 +170,7 @@ async function waitForHealth(baseUrl, version, child, daemonError) {
         runtime?.instance_nonce === null &&
         runtime?.artifact_digest === null &&
         runtime?.promotion_receipt_digest === null &&
-        runtime?.database_digest === null &&
+        runtime?.database_id === null &&
         body.components?.codex?.status === 'healthy' &&
         body.components?.codex?.details?.sourceStatus === 'active' &&
         body.components?.claude_code?.status === 'healthy' &&
