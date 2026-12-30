@@ -924,8 +924,8 @@ export const GUARANTEES = [
     violation: [
       text(
         SQLITE,
-        'clauses.push("source_app = @source_app");',
-        'postDescriptorSqlPredicates.push("e.source_app = @source_app");',
+        'index = "idx_events_source_app_timestamp_id";\n    clauses.push("source_app = @source_app");',
+        'postFilters.push("e.source_app = @source_app");',
       ),
     ],
     tests: [IDENTITY],
