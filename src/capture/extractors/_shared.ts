@@ -370,16 +370,21 @@ export async function storeJsonlTurn(opts: {
   const said = saidKey(candidate);
   const id = turnId(candidate.metadata);
   const { generation } = opts;
+  const at = Date.parse(storedTime);
+  const own = Date.parse(storableTime(candidate.timestamp) ?? storedTime);
+  const previous = Date.parse(opts.previousTimestamp ?? "");
   const known = await storedTurnsOf(storage, candidate.source, {
     generation,
-    through: Date.parse(opts.previousTimestamp ?? ""),
+    // 0.1.0-beta.11 carries the time of a file's last event into a re-read
+    // of it. A time that far past this turn's own says nothing of what the
+    // re-read has met.
+    through: previous <= own + SAME_TURN_MS ? previous : NaN,
   });
   const rows = known.said.get(said) ?? [];
   if (id !== undefined && rows.some((row) => row.id === id)) {
     return { result: { accepted: true }, timestamp };
   }
-  const at = Date.parse(storedTime);
-  const near = [at, Date.parse(storableTime(candidate.timestamp) ?? storedTime)];
+  const near = [at, own];
   const turn = { generation, position: JSON.stringify(opts.position) };
   const spokenFor = (row: StoredEvent): boolean =>
     (row.stoodFor?.generation === generation &&

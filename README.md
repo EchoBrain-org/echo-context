@@ -83,8 +83,10 @@ Known limits:
 - Two segments of one turn that say exactly the same, with no tool call in
   either, are one stored event after a re-read.
 - If 0.1.0-beta.11 is killed part-way through a re-read and this version
-  finishes it, the turns without a turn id that were still to come are stored
-  once more and reported as new, as that version would have done itself.
+  finishes it, and every stored event of the file lies within one second (a
+  short file, or a fork's copied history at one timestamp), the turns without
+  a turn id that were still to come are stored once more and reported as new,
+  as that version would have done itself.
 - If this version is killed part-way through a re-read and 0.1.0-beta.11
   finishes it, that version stores every turn of the page it resumes in once
   more.

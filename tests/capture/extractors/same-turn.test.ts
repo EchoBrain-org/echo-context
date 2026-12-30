@@ -394,6 +394,32 @@ describe("a re-read asks whether a turn is already stored", () => {
       expect(await rows()).toBe(2);
     });
 
+    it("stores nothing when three such turns are already stored, each finding its own event", async () => {
+      const last = { ...bare, byte_offset: 12_288 };
+      let previous = await firstRead({ metadata: bare });
+      previous = await firstRead({ metadata: further, timestamp: later(700) }, previous);
+      await firstRead({ metadata: last, timestamp: later(1_400) }, previous);
+      previous = await reread({ metadata: bare });
+      previous = await reread({ metadata: further, timestamp: later(700) }, previous);
+      await reread({ metadata: last, timestamp: later(1_400) }, previous);
+      expect(await rows()).toBe(3);
+    });
+
+    it("knows a turn again in a later re-read of the same run, wherever it then sits", async () => {
+      await firstRead({ metadata: bare });
+      await reread({ metadata: bare });
+      await reread({ metadata: further }, undefined, 2);
+      expect(await rows()).toBe(1);
+    });
+
+    // 0.1.0-beta.11 starts a re-read with the time of the file's last event
+    // still in the checkpoint.
+    it("knows a turn when a re-read begins with a time carried over from the end of the file", async () => {
+      await firstRead({ metadata: bare });
+      await reread({ metadata: bare }, later(3_600_000));
+      expect(await rows()).toBe(1);
+    });
+
     it("stores nothing when a turn is tried again after its checkpoint failed", async () => {
       const previous = await firstRead({ metadata: bare });
       await reread({ metadata: bare });
