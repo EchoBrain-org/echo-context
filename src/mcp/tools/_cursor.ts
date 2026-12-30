@@ -7,8 +7,6 @@ export interface DecodedCursor {
   id: string;
 }
 
-export type BeforeFilter = DecodedCursor;
-
 export class CursorDecodeError extends Error {
   constructor(reason: string) {
     super(`malformed cursor: ${reason}; pass back the prior call's next_cursor verbatim`);

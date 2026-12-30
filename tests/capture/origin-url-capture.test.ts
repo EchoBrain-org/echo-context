@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { _resetGitStateCache, probeGitState } from '../../src/capture/git-state.js';
+import { probeGitState } from '../../src/capture/git-state.js';
 import { captureStdout } from '../fixtures/stdout.js';
 
 const execFileP = promisify(execFile);
@@ -47,7 +47,6 @@ describe('origin URL capture', () => {
   let restoreStdout: () => void;
 
   beforeEach(() => {
-    _resetGitStateCache();
     cleanups = [];
     const captured = captureStdout();
     stdout = captured.writes;

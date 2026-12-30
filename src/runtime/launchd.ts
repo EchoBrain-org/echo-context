@@ -9,7 +9,7 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { createConnection } from 'node:net';
-import { basename, dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import Database from 'better-sqlite3';
@@ -1905,13 +1905,4 @@ export async function rollbackLaunchdCutover(
   } finally {
     operationLock.release();
   }
-}
-
-export function readInstalledLaunchdProgram(label = DEFAULT_LAUNCHD_LABEL): string | null {
-  assertLabel(label);
-  const plistPath = join(homedir(), 'Library', 'LaunchAgents', `${label}.plist`);
-  if (!existsSync(plistPath)) return null;
-  const raw = readFileSync(plistPath, 'utf8');
-  const match = /<string>([^<]*\/dist\/cli\.js)<\/string>/.exec(raw);
-  return match?.[1] ?? basename(plistPath);
 }

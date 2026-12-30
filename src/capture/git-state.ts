@@ -143,8 +143,3 @@ export async function readBranch(cwd: string | undefined): Promise<string | unde
   lruSet(branchCache, cwd, { branch, expiresAt: now + BRANCH_CACHE_TTL_MS });
   return branch ?? undefined;
 }
-
-export function _resetGitStateCache(): void {
-  cache.clear();
-  branchCache.clear();
-}

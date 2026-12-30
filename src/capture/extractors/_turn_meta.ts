@@ -97,11 +97,6 @@ export function fitEventBudget(event: {
 /** Tool-input keys whose values are file paths. */
 export const FILE_INPUT_KEYS = ['file_path', 'path', 'notebook_path'] as const;
 
-export const FILE_INPUT_REGEX = new RegExp(
-  `"(?:${FILE_INPUT_KEYS.join('|')})"\\s*:\\s*"([^"]+)"`,
-  'g',
-);
-
 export function buildToolCall(opts: {
   name: string;
   call_id?: string;

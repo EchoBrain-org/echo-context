@@ -13,14 +13,6 @@ import type {
 
 const TURN_PAIR_RE = /^USER: ([\s\S]*?)\n\nASSISTANT: ([\s\S]*)$/;
 
-export function parseTurnPair(content: string): { user: string; assistant: string } {
-  const m = TURN_PAIR_RE.exec(content);
-  if (m === null) {
-    throw new Error('content does not match USER: ... \\n\\nASSISTANT: ... envelope');
-  }
-  return { user: m[1] as string, assistant: m[2] as string };
-}
-
 export function tryParseTurnPair(content: string): { user: string; assistant: string } | null {
   const m = TURN_PAIR_RE.exec(content);
   if (m === null) return null;
