@@ -10,7 +10,6 @@ import {
 } from '../runtime/health.js';
 import type { Storage } from '../storage/interface.js';
 import { ECHO_CONTEXT_VERSION } from '../version.js';
-import { handleServiceApi } from './service-api.js';
 import {
   instrumentMcpServer,
   readRecentMcpCalls,
@@ -91,14 +90,11 @@ function methodNotAllowed(
 function handleRecentCalls(
   req: import('node:http').IncomingMessage,
   res: import('node:http').ServerResponse,
-  host: string,
-  boundPort: number,
-): boolean {
-  const url = new URL(req.url ?? '/', `http://${urlHost(host)}:${boundPort}`);
-  if (url.pathname !== '/mcp/recent-calls') return false;
+  url: URL,
+): void {
   if (req.method !== 'GET') {
     methodNotAllowed(res, req.method, 'GET');
-    return true;
+    return;
   }
 
   const since = parseNumberParam(url.searchParams.get('since'), 0);
@@ -108,7 +104,7 @@ function handleRecentCalls(
     res.statusCode = 400;
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify({ error: 'invalid recent-calls query parameters' }));
-    return true;
+    return;
   }
 
   res.statusCode = 200;
@@ -118,21 +114,16 @@ function handleRecentCalls(
       calls: readRecentMcpCalls({ since, until, ...(status !== undefined ? { status } : {}) }),
     }),
   );
-  return true;
 }
 
 async function handleHealthz(
   req: import('node:http').IncomingMessage,
   res: import('node:http').ServerResponse,
-  host: string,
-  boundPort: number,
   healthSnapshotProvider: HealthSnapshotProvider,
-): Promise<boolean> {
-  const url = new URL(req.url ?? '/', `http://${urlHost(host)}:${boundPort}`);
-  if (url.pathname !== '/healthz') return false;
+): Promise<void> {
   if (req.method !== 'GET') {
     methodNotAllowed(res, req.method, 'GET');
-    return true;
+    return;
   }
 
   let snapshot: HealthSnapshot;
@@ -160,7 +151,6 @@ async function handleHealthz(
   res.setHeader('cache-control', 'no-store');
   res.setHeader('content-type', 'application/json');
   res.end(JSON.stringify(snapshot));
-  return true;
 }
 
 function parseNumberParam(raw: string | null, fallback: number): number | null {
@@ -245,12 +235,20 @@ export async function startMcpServer(
         );
         return;
       }
-      if (await handleServiceApi(req, res, storage, host)) return;
-      if (await handleHealthz(req, res, host, boundPort, healthSnapshotProvider)) {
+      // These three paths are the whole surface.
+      const url = new URL(req.url ?? '/', `http://${requestHost}`);
+      if (url.pathname === '/healthz') {
+        await handleHealthz(req, res, healthSnapshotProvider);
         return;
       }
-
-      if (handleRecentCalls(req, res, host, boundPort)) {
+      if (url.pathname === '/mcp/recent-calls') {
+        handleRecentCalls(req, res, url);
+        return;
+      }
+      if (url.pathname !== '/mcp') {
+        res.statusCode = 404;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ error: 'not found' }));
         return;
       }
 

@@ -30,7 +30,6 @@ export const PORTABLE_ONBOARDING_REQUIRED_FILES = Object.freeze([
   'package.json',
   'npm-shrinkwrap.json',
   'context-tools.v2.json',
-  'schemas/service-api.v1.json',
   'skills/using-echo-mcp/SKILL.md',
   'skills/using-echo-mcp/agents/openai.yaml',
   'dist/cli.js',
@@ -212,15 +211,11 @@ async function waitForCapturedTurn(baseUrl, marker, sourceApp) {
   let last = 'not observed';
   while (Date.now() < deadline) {
     try {
-      const body = await fetchJson(`${baseUrl}/v1/search`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          query: marker,
-          source_app: sourceApp,
-          limit: 10,
-        }),
+      const result = await rpc(baseUrl, 'tools/call', {
+        name: 'search_memories',
+        arguments: { query: marker, source_app: sourceApp, limit: 10 },
       });
+      const body = result.structuredContent ?? {};
       const match = body.matches?.find((candidate) =>
         candidate.content?.includes(marker),
       );
@@ -560,10 +555,6 @@ export async function runPortableOnboarding() {
 
     const baseUrl = `http://127.0.0.1:${port}`;
     await waitForHealth(baseUrl, installedPackage.version, daemon, daemonError);
-    const servicePing = await fetchJson(`${baseUrl}/v1/ping`);
-    if (servicePing.pong !== true)
-      throw new Error('service API ping did not return pong');
-
     const codexMarker = `portable-codex-live-${randomUUID()}`;
     const claudeMarker = `portable-claude-live-${randomUUID()}`;
     const codexPath = join(
@@ -675,7 +666,6 @@ export async function runPortableOnboarding() {
         'artifact-identity',
         'sqlite-runtime',
         'health',
-        'service-api',
         'post-start-codex-capture',
         'post-start-claude-capture',
         'mcp-roster',

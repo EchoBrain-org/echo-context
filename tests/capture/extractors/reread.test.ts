@@ -11,7 +11,6 @@ import {
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { CAPTURED_SOURCES } from "../../../src/capture/sources.js";
 import { startClaudeCodeExtractor } from "../../../src/capture/extractors/claude-code.js";
 import { startCodexExtractor } from "../../../src/capture/extractors/codex.js";
 import {
@@ -21,11 +20,6 @@ import {
 } from "../../../src/capture/extractors/_shared.js";
 import { waitForNewTurns } from "../../../src/mcp/tools/wait-for-new-turns.js";
 import { SqliteStorage } from "../../../src/storage/sqlite.js";
-import {
-  resetAllowlist,
-  restoreFsPaths,
-  snapshotFsPaths,
-} from "../../fixtures/allowlist.js";
 import { appendJsonl, tmpDir, writeJsonl } from "../../fixtures/jsonl.js";
 import { captureStdout } from "../../fixtures/stdout.js";
 import { allEvents } from "../../fixtures/storage.js";
@@ -208,7 +202,6 @@ describe.each([claudeCode, codex])(
     let path: string;
     let storage: SqliteStorage;
     let handle: ExtractorHandle | null = null;
-    let originalFsPaths: string[];
     let captured: ReturnType<typeof captureStdout>;
 
     const records = (
@@ -263,14 +256,12 @@ describe.each([claudeCode, codex])(
     }
 
     beforeEach(() => {
-      originalFsPaths = snapshotFsPaths();
       dir = tmpDir("echo-reread-");
       root = `${dir}/sessions/`;
       path = join(root, provider.file);
       mkdirSync(join(path, ".."), { recursive: true });
       storage = new SqliteStorage(join(dir, "context.db"));
       captured = captureStdout();
-      (CAPTURED_SOURCES.fs_paths as unknown as string[]).push(`${dir}/`);
     });
 
     afterEach(async () => {
@@ -278,8 +269,6 @@ describe.each([claudeCode, codex])(
       handle = null;
       storage.close();
       captured.restore();
-      resetAllowlist();
-      restoreFsPaths(originalFsPaths);
       rmSync(dir, { recursive: true, force: true });
     });
 
@@ -960,7 +949,6 @@ describe("Codex: a fork is rewritten in place without its copied history", () =>
   let root: string;
   let path: string;
   let storage: SqliteStorage;
-  let originalFsPaths: string[];
   let captured: ReturnType<typeof captureStdout>;
   let largestPage: number;
 
@@ -983,7 +971,6 @@ describe("Codex: a fork is rewritten in place without its copied history", () =>
   }
 
   beforeEach(() => {
-    originalFsPaths = snapshotFsPaths();
     dir = tmpDir("echo-reread-fork-");
     root = `${dir}/sessions/`;
     path = join(root, codex.file);
@@ -997,14 +984,11 @@ describe("Codex: a fork is rewritten in place without its copied history", () =>
       },
     });
     captured = captureStdout();
-    (CAPTURED_SOURCES.fs_paths as unknown as string[]).push(`${dir}/`);
   });
 
   afterEach(() => {
     storage.close();
     captured.restore();
-    resetAllowlist();
-    restoreFsPaths(originalFsPaths);
     rmSync(dir, { recursive: true, force: true });
   });
 

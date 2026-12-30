@@ -1,4 +1,3 @@
-import { homedir } from 'node:os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createLogger } from '../../src/logging/index.js';
 import {
@@ -193,92 +192,19 @@ describe('nothing a session or a caller says reaches the logs', () => {
     expect(output.text()).toContain('"level":"debug"');
   });
 
-  it('accepts an event on the capture route without logging its content', async () => {
+  it('refuses an unrouted or malformed request without logging its body', async () => {
     daemon = await startScratchRuntime(scratch);
-    const response = await fetch(`${daemon.baseUrl}/v1/capture`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        source: 'api:granola',
-        timestamp: '2026-07-20T00:00:01.000Z',
-        content: marker('posted-content'),
-        metadata: { note: marker('posted-metadata') },
-      }),
-    });
-    expect(response.status).toBe(200);
-    expect(await stored(marker('posted-content'))).toBe(true);
-    await daemon.stop();
-    daemon = undefined;
-
-    expect(output.text().trim().split('\n').length).toBeGreaterThan(1);
-    expect(output.text()).not.toContain('CANARY');
-  });
-
-  it('refuses an event on the capture route without logging anything the caller sent', async () => {
-    daemon = await startScratchRuntime(scratch);
-    const post = async (body: string): Promise<number> =>
-      (
-        await fetch(`${daemon!.baseUrl}/v1/capture`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body,
-        })
-      ).status;
-    const event = {
-      source: 'api:granola',
-      timestamp: '2026-07-20T00:00:01.000Z',
-      content: marker('refused-content'),
-    };
-    const refused = [
-      // A source that is not on the allowlist, of each kind.
-      ...['api', 'fs', 'app', 'domain', 'git'].map((kind) => ({
-        ...event,
-        source: `${kind}:${marker(`refused-${kind}-source`)}`,
-      })),
-      { ...event, source: marker('refused-source-without-kind') },
-      { ...event, source: `${marker('refused-source-kind')}:granola` },
-      { ...event, timestamp: marker('refused-timestamp') },
-      // A source the allowlist accepts by its prefix, in an event refused later.
-      {
-        ...event,
-        source: `fs:${homedir()}/.codex/sessions/${marker('refused-allowed-path')}.jsonl`,
-        timestamp: 'not a time',
-      },
-      { ...event, metadata: marker('refused-metadata') },
-      { ...event, content: { text: marker('refused-content-object') } },
-      [marker('refused-array')],
-      marker('refused-string'),
-    ];
-    for (const body of refused) {
-      const status = await post(JSON.stringify(body));
-      expect(status, JSON.stringify(body)).toBeGreaterThanOrEqual(400);
-      expect(status, JSON.stringify(body)).toBeLessThan(500);
-    }
-    expect(await post(`{"source": ${marker('refused-not-json')}`)).toBeGreaterThanOrEqual(400);
-    expect(await stored(marker('refused-content'))).toBe(false);
-    await daemon.stop();
-    daemon = undefined;
-
-    expect(output.text()).toContain('rejected');
-    expect(output.text()).not.toContain('CANARY');
-  });
-
-  it('serves the other service routes without logging their request bodies', async () => {
-    daemon = await startScratchRuntime(scratch);
-    const bodies: Record<string, unknown> = {
-      '/v1/search': { query: marker('route-search-query'), source_prefix: `fs:/${marker('route-search-prefix')}` },
-      '/v1/clusters': { repo_path: `/tmp/${marker('route-clusters-repo')}`, group_by: marker('route-clusters-group') },
-      '/v1/atoms': { atom_ids: [marker('route-atoms-id')], prefer: marker('route-atoms-prefer') },
-      '/v1/wait': { source_prefix: `fs:/${marker('route-wait-prefix')}`, since: marker('route-wait-since'), timeout: 0 },
-      [`/v1/${marker('route-unknown')}`]: { anything: marker('route-unknown-body') },
-    };
-    for (const [route, body] of Object.entries(bodies)) {
-      for (const text of [JSON.stringify(body), `{"query": ${marker('route-not-json')}`]) {
-        await fetch(`${daemon.baseUrl}${route}`, {
+    for (const route of ['/v1/search', '/v1/capture', `/${marker('route-unknown')}`]) {
+      for (const text of [
+        JSON.stringify({ query: marker('route-body'), content: marker('route-content') }),
+        `{"query": ${marker('route-not-json')}`,
+      ]) {
+        const response = await fetch(`${daemon.baseUrl}${route}`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: text,
         });
+        expect(response.status).toBe(404);
       }
     }
     await fetch(`${daemon.baseUrl}/mcp`, {

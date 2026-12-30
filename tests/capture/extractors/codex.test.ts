@@ -9,7 +9,6 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { CAPTURED_SOURCES } from "../../../src/capture/sources.js";
 import { occurredAtFromUuidV7 } from "../../../src/capture/logical-identity.js";
 import { normalizeEvent } from "../../../src/context-adapters/normalization.js";
 import {
@@ -25,11 +24,6 @@ import {
 import { projectLogicalTurns } from "../../../src/normalize/logical-turns.js";
 import type { CaptureEvent, EventId } from "../../../src/storage/interface.js";
 import { allEvents, TestStorage } from "../../fixtures/storage.js";
-import {
-  resetAllowlist,
-  restoreFsPaths,
-  snapshotFsPaths,
-} from "../../fixtures/allowlist.js";
 import {
   appendJsonl,
   tmpDir,
@@ -2682,11 +2676,9 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
   let path: string;
   let storage: TestStorage;
   let handle: CodexExtractorHandle | null = null;
-  let originalFsPaths: string[];
   let captured: ReturnType<typeof captureStdout>;
 
   beforeEach(() => {
-    originalFsPaths = snapshotFsPaths();
     dir = tmpDir("echo-codex-");
     sessionsPrefix = `${dir}/.codex/sessions/`;
     mkdirSync(`${sessionsPrefix}2026/05/01`, { recursive: true });
@@ -2696,7 +2688,6 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     );
     storage = new TestStorage();
     captured = captureStdout();
-    (CAPTURED_SOURCES.fs_paths as unknown as string[]).push(sessionsPrefix);
   });
 
   afterEach(async () => {
@@ -2705,15 +2696,10 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
       handle = null;
     }
     captured.restore();
-    resetAllowlist();
-    restoreFsPaths(originalFsPaths);
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("accepts its configured custom sessions root without widening the global fs allowlist", async () => {
-    resetAllowlist();
-    restoreFsPaths(originalFsPaths);
-    expect(CAPTURED_SOURCES.fs_paths).not.toContain(sessionsPrefix);
+  it("accepts its configured custom sessions root", async () => {
     writeJsonl(path, [
       sessionMeta(),
       userMsg("custom-root-q"),
@@ -4345,11 +4331,5 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
     appendJsonl(path, [assistantMsg("a2"), userMsg("q3")]);
     await new Promise((r) => setTimeout(r, 300));
     expect(await storage.count()).toBe(before);
-  });
-});
-
-describe("CAPTURED_SOURCES allowlist update for codex sessions", () => {
-  it("declares ~/.codex/sessions/ under fs_paths", () => {
-    expect(CAPTURED_SOURCES.fs_paths).toContain("~/.codex/sessions/");
   });
 });

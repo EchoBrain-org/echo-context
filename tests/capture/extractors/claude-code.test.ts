@@ -9,7 +9,6 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { CAPTURED_SOURCES } from "../../../src/capture/sources.js";
 import {
   extractClaudeCodeTurns,
   startClaudeCodeExtractor,
@@ -23,11 +22,6 @@ import {
 } from "../../../src/capture/extractors/_shared.js";
 import type { CaptureEvent, EventId } from "../../../src/storage/interface.js";
 import { allEvents, TestStorage } from "../../fixtures/storage.js";
-import {
-  resetAllowlist,
-  restoreFsPaths,
-  snapshotFsPaths,
-} from "../../fixtures/allowlist.js";
 import {
   appendJsonl,
   tmpDir,
@@ -1515,18 +1509,15 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
   let projDir: string;
   let storage: TestStorage;
   let handle: ClaudeCodeExtractorHandle | null = null;
-  let originalFsPaths: string[];
   let captured: ReturnType<typeof captureStdout>;
 
   beforeEach(() => {
-    originalFsPaths = snapshotFsPaths();
     dir = tmpDir("echo-cc-int-");
     projectsPrefix = `${dir}/projects/`;
     projDir = join(projectsPrefix, "my-proj");
     mkdirSync(projDir, { recursive: true });
     storage = new TestStorage();
     captured = captureStdout();
-    (CAPTURED_SOURCES.fs_paths as unknown as string[]).push(`${dir}/`);
   });
 
   afterEach(async () => {
@@ -1535,15 +1526,10 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
       handle = null;
     }
     captured.restore();
-    resetAllowlist();
-    restoreFsPaths(originalFsPaths);
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("accepts its configured custom projects root without widening the global fs allowlist", async () => {
-    resetAllowlist();
-    restoreFsPaths(originalFsPaths);
-    expect(CAPTURED_SOURCES.fs_paths).not.toContain(`${dir}/`);
+  it("accepts its configured custom projects root", async () => {
     const path = join(projDir, "custom-root.jsonl");
     writeJsonlFresh(path, [
       userText("custom", "u1", "Q1"),

@@ -174,6 +174,14 @@ export const GUARANTEES = [
     tests: ['tests/mcp/host-header.test.ts'],
     proof: 'under a Host that is not this loopback endpoint',
   },
+  {
+    id: 'routes-three-only',
+    rule: 'Only /healthz, /mcp and /mcp/recent-calls are routed: any other path is refused, whatever it sends.',
+    where: 'Owner decision 1: "`/v1` may go … Keep MCP and the health endpoints"',
+    violation: [text(SERVER, "      if (url.pathname !== '/mcp') {", "      if (url.pathname === '/favicon.ico') {")],
+    tests: ['tests/mcp/host-header.test.ts'],
+    proof: 'from a loopback client with 404',
+  },
 
   // Logs and the record of recent calls.
   {
@@ -224,40 +232,32 @@ export const GUARANTEES = [
     proof: 'captures both providers',
   },
   {
-    id: 'logs-capture-route',
-    rule: 'The capture route never logs an event it is sent.',
-    where: AGENTS_LOGS,
-    violation: [atStart('src/capture/gate.ts', 'gate', "log.info('seen', { event: $0 });")],
-    tests: [LOGS],
-    proof: 'accepts an event on the capture route',
-  },
-  {
     id: 'logs-refused-source',
     rule: 'A refused capture event is logged by the kind of its source, not by its source.',
     where: AGENTS_LOGS,
     violation: [
       text(
-        'src/capture/gate.ts',
-        "log.warn('rejected', { reason, kind: parsed.kind });",
-        "log.warn('rejected', { reason, source });",
+        'src/capture/pipeline-core.ts',
+        "log.warn('rejected', { reason: 'invalid_timestamp', kind: sourceKind(shaped.event.source) });",
+        "log.warn('rejected', { reason: 'invalid_timestamp', source: shaped.event.source });",
       ),
     ],
-    tests: [LOGS],
-    proof: 'refuses an event on the capture route',
+    tests: ['tests/capture/pipeline.test.ts'],
+    proof: 'logs a warn line naming the rejection reason and the kind of source',
   },
   {
-    id: 'logs-service-route-body',
-    rule: 'The service routes never log a request body.',
+    id: 'logs-unrouted-body',
+    rule: 'A request to a path that is not routed is refused without its body being read or logged.',
     where: AGENTS_LOGS,
     violation: [
-      atStart(
-        'src/mcp/service-api.ts',
-        'readServiceBody',
-        `${ALWAYS} { const chunks: Buffer[] = []; for await (const chunk of $0) chunks.push(chunk as Buffer); const body = Buffer.concat(chunks).toString('utf8'); process.stdout.write(body + '\\n'); return JSON.parse(body) as unknown; }`,
+      text(
+        SERVER,
+        "      if (url.pathname !== '/mcp') {",
+        "      if (url.pathname !== '/mcp') { process.stdout.write(`${JSON.stringify(await readJsonBody(req))}\n`);",
       ),
     ],
     tests: [LOGS],
-    proof: 'serves the other service routes',
+    proof: 'refuses an unrouted or malformed request',
   },
   {
     id: 'logs-tool-arguments',

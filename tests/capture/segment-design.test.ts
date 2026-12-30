@@ -14,17 +14,11 @@ import {
   JSONL_QUIET_MS,
   MAX_SEGMENT_TEXT_CHARS,
 } from "../../src/capture/extractors/_shared.js";
-import { CAPTURED_SOURCES } from "../../src/capture/sources.js";
 import { normalizeEvent } from "../../src/context-adapters/normalization.js";
 import { waitForNewTurns } from "../../src/mcp/tools/wait-for-new-turns.js";
 import { projectLogicalTurns } from "../../src/normalize/logical-turns.js";
 import type { CaptureEvent, EventId } from "../../src/storage/interface.js";
 import { allEvents, TestStorage } from "../fixtures/storage.js";
-import {
-  resetAllowlist,
-  restoreFsPaths,
-  snapshotFsPaths,
-} from "../fixtures/allowlist.js";
 import { tmpDir } from "../fixtures/jsonl.js";
 import { captureStdout } from "../fixtures/stdout.js";
 
@@ -438,20 +432,15 @@ const codexTranscripts: Record<string, Transcript> = {
 
 describe("the segment design", () => {
   let dir: string;
-  let originalFsPaths: string[];
   let captured: ReturnType<typeof captureStdout>;
 
   beforeEach(() => {
-    originalFsPaths = snapshotFsPaths();
     dir = tmpDir("echo-segments-");
     captured = captureStdout();
-    (CAPTURED_SOURCES.fs_paths as unknown as string[]).push(`${dir}/`);
   });
 
   afterEach(() => {
     captured.restore();
-    resetAllowlist();
-    restoreFsPaths(originalFsPaths);
     rmSync(dir, { recursive: true, force: true });
   });
 

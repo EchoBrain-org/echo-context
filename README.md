@@ -22,7 +22,7 @@ Defaults:
 - database: `~/.echo-context/data/context.db`
 - MCP: `http://127.0.0.1:38478/mcp`
 - health: `http://127.0.0.1:38478/healthz`
-- bounded service API: `http://127.0.0.1:38478/v1/*`
+- record of recent tool calls: `http://127.0.0.1:38478/mcp/recent-calls`
 - live capture: Codex and Claude Code only
 - historical compatibility: migrated Cursor events remain queryable and normalized
 
@@ -348,9 +348,9 @@ fresh hosted runners:
 
 | Runner       | Architecture | Portable proof                                                                            |
 | ------------ | ------------ | ----------------------------------------------------------------------------------------- |
-| Ubuntu 24.04 | x64          | tarball install, loopback daemon, Codex + Claude live capture, service API, MCP retrieval |
-| Windows 2025 | x64          | tarball install, loopback daemon, Codex + Claude live capture, service API, MCP retrieval |
-| macOS 15     | arm64        | tarball install, loopback daemon, Codex + Claude live capture, service API, MCP retrieval |
+| Ubuntu 24.04 | x64          | tarball install, loopback daemon, Codex + Claude live capture, MCP retrieval |
+| Windows 2025 | x64          | tarball install, loopback daemon, Codex + Claude live capture, MCP retrieval |
+| macOS 15     | arm64        | tarball install, loopback daemon, Codex + Claude live capture, MCP retrieval |
 
 Each lane packs once, installs that disposable tarball into an isolated local
 consumer, starts the installed `dist/cli.js` against scratch state, writes new
@@ -504,7 +504,7 @@ FOUNDER_HOME="$HOME/.echo-context-founder-live"
 "$EXACT_CLI" status --port 39479
 ```
 
-Exercise health, the service API, all six MCP tools, capture catch-up, bounded
+Exercise health, all six MCP tools, capture catch-up, bounded
 queries, and memory use. After founder acceptance, unload only the candidate;
 preserve its database and test evidence:
 

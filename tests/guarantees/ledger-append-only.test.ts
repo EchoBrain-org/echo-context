@@ -123,7 +123,7 @@ describe('a running daemon only ever adds to the ledger', () => {
     daemon = await startScratchRuntime(scratch);
   }
 
-  it('keeps every stored row unchanged through restarts, a touch, a rewritten turn, lost checkpoints and replayed events', async () => {
+  it('keeps every stored row unchanged through restarts, a touch, a rewritten turn and lost checkpoints', async () => {
     const codex = { id: '019f5f43-20f0-7000-8000-0000000000e1' };
     const claude = { id: '019f5f43-20f0-7000-8000-0000000000e2' };
     const codexPath = seedCodexSession(scratch.codexSessionsDir, {
@@ -143,20 +143,8 @@ describe('a running daemon only ever adds to the ledger', () => {
       (await daemon!.search(text)).some((match) => match.content.includes(text));
     await captured(() => stored('codex ledger answer'));
     await captured(() => stored('claude ledger answer'));
-    const posted = {
-      source: 'api:granola',
-      timestamp: '2026-07-20T00:00:01.000Z',
-      content: 'posted ledger note',
-    };
-    const post = (): Promise<Response> =>
-      fetch(`${daemon!.baseUrl}/v1/capture`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(posted),
-      });
-    expect((await post()).status).toBe(200);
     const snapshots = [ledger()];
-    expect(snapshots[0]!.size).toBeGreaterThanOrEqual(3);
+    expect(snapshots[0]!.size).toBeGreaterThanOrEqual(2);
 
     const unchangedSince = (): void => {
       const now = ledger();
@@ -173,8 +161,7 @@ describe('a running daemon only ever adds to the ledger', () => {
     await restart();
     unchangedSince();
 
-    // The same event posted again, and a turn rewritten in place.
-    expect((await post()).status).toBe(200);
+    // A turn rewritten in place, and a turn added.
     seedCodexSession(scratch.codexSessionsDir, {
       ...codex,
       turns: [{ user: 'codex ledger question', assistant: 'codex ledger answer, rewritten' }],

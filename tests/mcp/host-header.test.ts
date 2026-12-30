@@ -20,32 +20,22 @@ const ROUTES: Route[] = [
     body: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
     ok: 200,
   },
-  { method: 'GET', path: '/v1/ping', ok: 200 },
+  // Nothing else is routed, whatever the method or body.
+  { method: 'GET', path: '/v1/ping', ok: 404 },
+  { method: 'POST', path: '/v1/search', body: { query: 'service' }, ok: 404 },
   {
     method: 'POST',
     path: '/v1/capture',
     body: {
       source: 'api:granola',
       timestamp: '2026-07-20T12:00:00.000Z',
-      content: 'written through the service API',
+      content: 'written through a route that does not exist',
     },
-    ok: 200,
+    ok: 404,
   },
-  { method: 'POST', path: '/v1/search', body: { query: 'service' }, ok: 200 },
-  { method: 'POST', path: '/v1/clusters', body: {}, ok: 200 },
-  { method: 'POST', path: '/v1/atoms', body: { atom_ids: ['missing'] }, ok: 200 },
-  {
-    method: 'POST',
-    path: '/v1/wait',
-    body: {
-      sources: ['api:granola'],
-      since: '2026-07-20T12:00:00.000Z',
-      timeout: 0,
-    },
-    ok: 200,
-  },
-  // An unknown path is refused like any other before it is routed.
-  { method: 'GET', path: '/anything-else', ok: 405 },
+  { method: 'POST', path: '/', body: { jsonrpc: '2.0', id: 1, method: 'tools/list' }, ok: 404 },
+  { method: 'POST', path: '/mcp/', body: { jsonrpc: '2.0', id: 1, method: 'tools/list' }, ok: 404 },
+  { method: 'GET', path: '/anything-else', ok: 404 },
 ];
 
 describe('Host header validation', () => {
@@ -112,7 +102,7 @@ describe('Host header validation', () => {
     },
   );
 
-  it.each(ROUTES)('serves $method $path to a loopback client', async (route) => {
+  it.each(ROUTES)('answers $method $path from a loopback client with $ok', async (route) => {
     for (const host of [
       `127.0.0.1:${handle.port}`,
       `localhost:${handle.port}`,
@@ -121,5 +111,6 @@ describe('Host header validation', () => {
       const response = await send(route, host);
       expect([host, response.status]).toEqual([host, route.ok]);
     }
+    expect(await storage.count()).toBe(0);
   });
 });

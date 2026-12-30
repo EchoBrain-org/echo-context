@@ -16,7 +16,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { PACKAGE_SMOKE_CAPTURE } from './package-smoke-fixture.mjs';
+import { PACKAGE_SMOKE_MARKER, PACKAGE_SMOKE_SESSION } from './package-smoke-fixture.mjs';
 
 const artifactArg = process.argv[2];
 if (artifactArg === undefined || artifactArg.startsWith('--')) {
@@ -124,7 +124,6 @@ try {
   for (const required of [
     'package/npm-shrinkwrap.json',
     'package/context-tools.v2.json',
-    'package/schemas/service-api.v1.json',
     'package/skills/using-echo-mcp/SKILL.md',
     'package/skills/using-echo-mcp/agents/openai.yaml',
     'package/tools/dogfooding/journal-client.mjs',
@@ -226,6 +225,9 @@ try {
     );
   }
   const port = await freePort();
+  const claudeRoot = join(runtimeHome, 'smoke-claude-projects');
+  const claudeProject = join(claudeRoot, 'smoke-project');
+  mkdirSync(claudeProject, { recursive: true });
   const smokeEnvironment = { ...process.env };
   delete smokeEnvironment.ECHO_CONTEXT_INSTANCE_NONCE;
   delete smokeEnvironment.ECHO_CONTEXT_ARTIFACT_DIGEST;
@@ -243,7 +245,9 @@ try {
       '--port',
       String(port),
       '--no-capture-codex',
-      '--no-capture-claude',
+      '--capture-claude',
+      '--claude-projects-dir',
+      claudeRoot,
     ],
     {
       // This is a pre-promotion smoke. Exact identity is enabled only after
@@ -268,54 +272,11 @@ try {
     databaseDigest: null,
   });
 
-  const pingResponse = await fetch(`${url}/v1/ping`, {
-    signal: AbortSignal.timeout(5_000),
-  });
-  if (!pingResponse.ok || (await pingResponse.json()).pong !== true) {
-    throw new Error('installed service API ping failed');
-  }
-  const captureResponse = await fetch(`${url}/v1/capture`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(PACKAGE_SMOKE_CAPTURE),
-    signal: AbortSignal.timeout(5_000),
-  });
-  const captured = await captureResponse.json();
-  if (!captureResponse.ok || typeof captured.id !== 'string') {
-    throw new Error(`installed service capture failed: ${JSON.stringify(captured)}`);
-  }
-  const searchResponse = await fetch(`${url}/v1/search`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ query: PACKAGE_SMOKE_CAPTURE.content, limit: 10 }),
-    signal: AbortSignal.timeout(5_000),
-  });
-  const serviceSearch = await searchResponse.json();
-  if (
-    !searchResponse.ok ||
-    !serviceSearch.matches?.some((match) => match.id === captured.id)
-  ) {
-    throw new Error(`installed service search failed: ${JSON.stringify(serviceSearch)}`);
-  }
-  const clustersResponse = await fetch(`${url}/v1/clusters`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      since: '2026-07-19T00:00:00.000Z',
-      until: '2026-07-21T00:00:00.000Z',
-      format: 'skeleton',
-    }),
-    signal: AbortSignal.timeout(5_000),
-  });
-  const serviceClusters = await clustersResponse.json();
-  if (
-    !clustersResponse.ok ||
-    serviceClusters.schema_version !== 1 ||
-    serviceClusters.tool !== 'get_recent_work_context' ||
-    !Array.isArray(serviceClusters.clusters)
-  ) {
-    throw new Error(`installed service clusters failed: ${JSON.stringify(serviceClusters)}`);
-  }
+  // Written after health is green, so a hit proves live capture into the migrated database.
+  writeFileSync(
+    join(claudeProject, 'smoke.jsonl'),
+    `${PACKAGE_SMOKE_SESSION.map((line) => JSON.stringify(line)).join('\n')}\n`,
+  );
   const initialize = await rpc(url, 'initialize', {
     protocolVersion: '2024-11-05',
     capabilities: {},
@@ -340,12 +301,23 @@ try {
   if (!JSON.stringify(ping).includes('exact-artifact-smoke')) {
     throw new Error('echo_ping tool call failed');
   }
-  const mcpSearch = await rpc(url, 'tools/call', {
-    name: 'search_memories',
-    arguments: { query: PACKAGE_SMOKE_CAPTURE.content, limit: 10 },
-  });
-  if (!JSON.stringify(mcpSearch).includes(captured.id)) {
-    throw new Error('service-captured record was not retrievable through MCP');
+  const captureDeadline = Date.now() + 30_000;
+  for (;;) {
+    const mcpSearch = await rpc(url, 'tools/call', {
+      name: 'search_memories',
+      arguments: { query: PACKAGE_SMOKE_MARKER, limit: 10 },
+    });
+    if (
+      mcpSearch.structuredContent?.matches?.some((match) =>
+        match.content.includes(PACKAGE_SMOKE_MARKER),
+      )
+    ) {
+      break;
+    }
+    if (Date.now() > captureDeadline) {
+      throw new Error('captured session turn was not retrievable through MCP');
+    }
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
   }
 
   await stopDaemon();
@@ -404,7 +376,9 @@ try {
       '--port',
       String(port),
       '--no-capture-codex',
-      '--no-capture-claude',
+      '--capture-claude',
+      '--claude-projects-dir',
+      claudeRoot,
     ],
     {
       env: {

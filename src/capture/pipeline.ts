@@ -1,6 +1,5 @@
 import type { EventId, Storage } from '../storage/interface.js';
 import { createHash } from 'node:crypto';
-import { gate, type RejectionReason } from './gate.js';
 import { _isAllowedPathIn } from './sources.js';
 import {
   canonicalizeTimestamp,
@@ -8,9 +7,7 @@ import {
   type CaptureSourcePolicy,
 } from './pipeline-core.js';
 
-/** The gate only requires a non-empty timestamp string; an unparseable
- * instant is rejected here. */
-export type PipelineRejectionReason = RejectionReason | 'invalid_timestamp';
+export type PipelineRejectionReason = 'unknown_path' | 'malformed_event' | 'invalid_timestamp';
 
 export type PipelineResult =
   | { accepted: true; id: EventId }
@@ -23,11 +20,8 @@ export interface ExtractorFilesystemScope {
   roots?: readonly string[];
 }
 
-/**
- * Build a private fs-only source policy for one extractor instance. Runtime
- * path overrides must not mutate CAPTURED_SOURCES, which would widen every
- * other capture surface.
- */
+/** A private fs-only source policy for one extractor instance: only files
+ * under its own roots are accepted. */
 export function createExtractorFilesystemPolicy(
   scope: ExtractorFilesystemScope,
 ): CaptureSourcePolicy<'unknown_path'> {
@@ -62,14 +56,4 @@ export function captureDedupeKey(
     .update(JSON.stringify(parts))
     .digest('hex');
   return `${extractor}:${digest}`;
-}
-
-const GATE_ACCEPTED_POLICY: CaptureSourcePolicy<never> = Object.freeze({
-  validateSource: () => ({ accepted: true, reason: 'allowlisted' }) as const,
-});
-
-export async function processCandidate(event: unknown, storage: Storage): Promise<PipelineResult> {
-  const gated = gate(event);
-  if (!gated.accepted) return gated;
-  return processCandidateWithPolicy(event, storage, GATE_ACCEPTED_POLICY);
 }
