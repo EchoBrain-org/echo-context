@@ -1,34 +1,11 @@
 import type { NormalizedContextEvent } from './types.js';
 import { compareTimestampInstants } from '../util/timestamp.js';
-import { isValidLogicalTurnId } from './logical-turn-id.js';
+import { segmentKey, turnKey } from './turn-identity.js';
 
 export interface LogicalTurnProjection {
   atoms: NormalizedContextEvent[];
   raw_observation_count: number;
-  logical_turn_count: number;
   collapsed_observation_count: number;
-  inherited_only_count: number;
-}
-
-/** The identity under which observations collapse, or undefined when the
- * observation carries no trustworthy identity and stays a physical row. */
-export function logicalTurnKey(atom: NormalizedContextEvent): string | undefined {
-  const conversation = atom.conversation;
-  if (
-    conversation === undefined ||
-    !isValidLogicalTurnId(conversation.logical_turn_id) ||
-    (conversation.observation_kind !== 'original' &&
-      conversation.observation_kind !== 'inherited')
-  ) {
-    return undefined;
-  }
-  // One turn is stored as several segments. Originals are told apart by
-  // where they sit in their source, so only a re-read of the same bytes
-  // collapses. Copies in different fork files sit in different places, and
-  // rows older than positions have none: those collapse by content.
-  return `${conversation.provider}\u0000${conversation.logical_turn_id}\u0000${
-    atom.provenance.source_position_hash ?? atom.provenance.raw_payload_hash
-  }`;
 }
 
 function observationPriority(atom: NormalizedContextEvent): number {
@@ -62,7 +39,7 @@ function chooseRepresentative(
   })[0]!;
 }
 
-/** Collapse physical observations onto logical turns. The representative is
+/** Collapse stored rows onto the segments of their turns. The representative is
  * always one stored observation, so its raw event id can be hydrated. An
  * inherited-only group is retained: its original may be absent from this
  * ledger. */
@@ -72,7 +49,7 @@ export function projectLogicalTurns(
   const groups = new Map<string, NormalizedContextEvent[]>();
   const unkeyed: NormalizedContextEvent[] = [];
   for (const atom of observations) {
-    const key = logicalTurnKey(atom);
+    const key = segmentKey(atom);
     if (key === undefined) {
       unkeyed.push(atom);
       continue;
@@ -87,8 +64,7 @@ export function projectLogicalTurns(
   // adds a turn when an original of that turn is present in another source,
   // whatever its content. An original in the copy's own file is the turn
   // carrying on there: it holds none of what the copy says.
-  const turnOf = (atom: NormalizedContextEvent): string =>
-    `${atom.conversation?.provider}\u0000${atom.conversation?.logical_turn_id}`;
+  const turnOf = (atom: NormalizedContextEvent): string => turnKey(atom)!;
   const originalSources = new Map<string, Set<string>>();
   for (const group of groups.values()) {
     for (const atom of group) {
@@ -115,13 +91,9 @@ export function projectLogicalTurns(
   }
 
   const projected: NormalizedContextEvent[] = [...unkeyed];
-  let inheritedOnlyCount = 0;
   for (const group of groups.values()) {
     const turn = turnOf(group[0]!);
-    if (isCopy(group)) {
-      if (hasOriginalElsewhere(group[0]!)) continue;
-      inheritedOnlyCount += group.length;
-    }
+    if (isCopy(group) && hasOriginalElsewhere(group[0]!)) continue;
     const copies = suppressedCopies.get(turn) ?? 0;
     suppressedCopies.delete(turn);
     const representative = chooseRepresentative(group);
@@ -148,8 +120,6 @@ export function projectLogicalTurns(
   return {
     atoms: projected,
     raw_observation_count: observations.length,
-    logical_turn_count: projected.length,
     collapsed_observation_count: observations.length - projected.length,
-    inherited_only_count: inheritedOnlyCount,
   };
 }

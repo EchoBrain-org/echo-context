@@ -1,7 +1,7 @@
 // Cluster-discovery engine behind `find_clusters` and the service API's `/v1/clusters`.
 
 import { normalizeEvent } from '../../context-adapters/normalization.js';
-import { logicalTurnKey } from '../../normalize/logical-turns.js';
+import { isInheritedCopy, segmentKey } from '../../normalize/turn-identity.js';
 import type { NormalizedContextEvent } from '../../normalize/types.js';
 import {
   eventStoredBytes,
@@ -164,11 +164,9 @@ function inspectLogicalCandidate(
   }
   // Inherited rows cannot satisfy the early-stop target. Rows with no identity stay
   // distinct candidates.
-  const logicalKey = logicalTurnKey(atom);
+  const logicalKey = segmentKey(atom);
   if (logicalKey !== undefined) {
-    return atom.conversation?.observation_kind === 'inherited'
-      ? { inWindow: true }
-      : { inWindow: true, logicalKey };
+    return isInheritedCopy(event.metadata) ? { inWindow: true } : { inWindow: true, logicalKey };
   }
   return { inWindow: true, logicalKey: `raw\u0000${event.id}` };
 }

@@ -3,6 +3,7 @@
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
+import { isInheritedCopy } from '../../normalize/turn-identity.js';
 import type { CaptureEvent, QueryFilter, Storage } from '../../storage/interface.js';
 import {
   StorageBudgetExceededError,
@@ -49,12 +50,6 @@ function isSourceAppName(s: string): s is SourceApp {
   return SOURCE_APP_SET.has(s);
 }
 
-/** Only rows explicitly marked inherited are ineligible for MRU; missing, `unknown` and
- * malformed markers stay eligible. */
-function isMruEligibleObservation(event: CaptureEvent): boolean {
-  return event.metadata?.['observation_kind'] !== 'inherited';
-}
-
 async function hydrateFirstEligibleMatch(
   storage: Storage,
   ids: readonly string[],
@@ -62,7 +57,7 @@ async function hydrateFirstEligibleMatch(
   // One id at a time keeps each payload request byte-safe and preserves storage order.
   for (const id of ids) {
     const [row] = await storage.getByIds([id]);
-    if (row !== undefined && isMruEligibleObservation(row)) return row;
+    if (row !== undefined && !isInheritedCopy(row.metadata)) return row;
   }
   return null;
 }
@@ -108,7 +103,7 @@ async function newestMatching(
   for (;;) {
     try {
       const page = await queryMruCandidatePage(storage, filter, before);
-      const eligible = page.rows.find(isMruEligibleObservation);
+      const eligible = page.rows.find((row) => !isInheritedCopy(row.metadata));
       if (eligible !== undefined) return eligible;
       if (page.rows.length < page.rowLimit) return null;
       const last = page.rows[page.rows.length - 1];

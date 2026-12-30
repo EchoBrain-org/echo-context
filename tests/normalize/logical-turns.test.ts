@@ -53,7 +53,7 @@ describe('projectLogicalTurns', () => {
     ]);
 
     expect(projected.raw_observation_count).toBe(3);
-    expect(projected.logical_turn_count).toBe(1);
+    expect(projected.atoms).toHaveLength(1);
     expect(projected.collapsed_observation_count).toBe(2);
     expect(projected.atoms[0]!.id).toBe('original');
     expect(projected.atoms[0]!.time.occurred_at).toBe('2026-07-22T18:00:00.000Z');
@@ -98,7 +98,6 @@ describe('projectLogicalTurns', () => {
 
     expect(projected.atoms.map((atom) => atom.id).sort()).toEqual(['first-half', 'second-half']);
     expect(projected.collapsed_observation_count).toBe(1);
-    expect(projected.inherited_only_count).toBe(0);
     // The copy is still an observation: the retained segments account for all three.
     expect(
       projected.atoms.reduce((sum, atom) => sum + (atom.provenance.raw_observation_count ?? 0), 0),
@@ -113,7 +112,6 @@ describe('projectLogicalTurns', () => {
     expect(projected.atoms).toHaveLength(1);
     expect(projected.atoms[0]!.id).toBe('copy-a');
     expect(projected.collapsed_observation_count).toBe(1);
-    expect(projected.inherited_only_count).toBe(2);
   });
 
   it('never content-deduplicates different logical ids or missing ids', () => {
@@ -136,7 +134,7 @@ describe('projectLogicalTurns', () => {
         kind: 'original',
       }),
     ]);
-    expect(projected.logical_turn_count).toBe(2);
+    expect(projected.atoms).toHaveLength(2);
   });
 
   it('does not group blank, whitespace, control-bearing, or oversized ids', () => {
@@ -151,7 +149,7 @@ describe('projectLogicalTurns', () => {
       ),
     );
 
-    expect(projected.logical_turn_count).toBe(malformedIds.length);
+    expect(projected.atoms).toHaveLength(malformedIds.length);
     expect(projected.collapsed_observation_count).toBe(0);
   });
 

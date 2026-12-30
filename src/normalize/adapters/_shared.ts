@@ -24,8 +24,8 @@ export function sha256Hex(input: string): string {
 }
 
 /** A stored original is identified by where it ends in its source file, not
- * by what it says. The position stays out of the atom; only its hash is
- * carried. */
+ * by what it says and not by which read of the file stored it. The position
+ * stays out of the atom; only its hash is carried. */
 export function buildProvenance(
   event: CaptureEvent,
   extractorVersion: string,
@@ -33,7 +33,7 @@ export function buildProvenance(
   const meta = event.metadata;
   const position =
     meta?.['observation_kind'] === 'original' && typeof meta['byte_offset'] === 'number'
-      ? [event.source, meta['byte_offset'], meta['parts_after'] ?? 0, meta['source_generation'] ?? 0].join('\u0000')
+      ? [event.source, meta['byte_offset'], meta['parts_after'] ?? 0].join('\u0000')
       : undefined;
   return {
     source_event_id: event.id,

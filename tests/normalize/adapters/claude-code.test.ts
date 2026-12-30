@@ -159,16 +159,21 @@ describe('claude-code adapter: segments of one turn', () => {
       segment('later', empty, { byte_offset: 200 }),
       // One record stored as several events.
       segment('part', empty, { byte_offset: 200, parts_after: 1 }),
-      // The file rewritten: the same offset holds other bytes.
-      segment('rewritten', empty, { byte_offset: 200, source_generation: 1 }),
     ]);
-    expect(projected.atoms.map((atom) => atom.id).sort()).toEqual([
-      'first',
-      'later',
-      'part',
-      'rewritten',
-    ]);
+    expect(projected.atoms.map((atom) => atom.id).sort()).toEqual(['first', 'later', 'part']);
     expect(projected.collapsed_observation_count).toBe(1);
+  });
+
+  it('folds a turn read again by a later pass over the same file', () => {
+    const places = [100, 200, 300, 400];
+    const projected = projectLogicalTurns([
+      ...places.map((byte_offset) => segment(`first-read-${byte_offset}`, empty, { byte_offset })),
+      ...places.map((byte_offset) =>
+        segment(`re-read-${byte_offset}`, empty, { byte_offset, source_generation: 1 }),
+      ),
+    ]);
+    expect(projected.atoms).toHaveLength(4);
+    expect(projected.collapsed_observation_count).toBe(4);
   });
 
   it('falls back to content for rows stored without a position', () => {

@@ -4,6 +4,7 @@
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
+import { isInheritedCopy } from '../../normalize/turn-identity.js';
 import {
   StorageBudgetExceededError,
   StorageScanBudgetExceededError,
@@ -97,12 +98,6 @@ interface WaitCandidatePage {
   rowLimit: number;
 }
 
-/** Rows explicitly marked inherited do not wake a waiter; missing, `unknown` and
- * malformed markers stay eligible. */
-function isWakeEligibleObservation(event: CaptureEvent): boolean {
-  return event.metadata?.['observation_kind'] !== 'inherited';
-}
-
 function compactWakeRow(event: CaptureEvent): WaitRow {
   return { id: event.id, timestamp: event.timestamp };
 }
@@ -114,7 +109,7 @@ async function hydrateEligibleIdBatch(
   if (ids.length === 0) return [];
   try {
     return (await storage.getByIds(ids))
-      .filter(isWakeEligibleObservation)
+      .filter((event) => !isInheritedCopy(event.metadata))
       .map(compactWakeRow);
   } catch (error) {
     if (
@@ -202,7 +197,7 @@ async function queryPollSource(
       );
       byteSafePageRows = Math.min(byteSafePageRows, page.rowLimit);
       for (const candidate of page.rows) {
-        if (isWakeEligibleObservation(candidate)) rows.push(compactWakeRow(candidate));
+        if (!isInheritedCopy(candidate.metadata)) rows.push(compactWakeRow(candidate));
       }
       // A short raw page means the source is exhausted. A full page of inherited copies
       // does not: continue after its last row so a real turn behind them can still wake
