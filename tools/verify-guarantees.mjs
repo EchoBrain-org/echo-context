@@ -60,6 +60,11 @@ const SEARCH = 'src/mcp/tools/search-memories.ts';
 const WAIT = 'src/mcp/tools/wait-for-new-turns.ts';
 const MRU = 'src/mcp/tools/echo-resolve-mru.ts';
 const ENGINE = 'src/mcp/internal/cluster-engine.ts';
+const GROUPS = 'src/mcp/internal/discovery-groups.ts';
+const IDENTITY_RULES = 'src/normalize/identity.ts';
+const PROJECT = 'src/project-identity.ts';
+const SOURCE_APP = 'src/source-app.ts';
+const APP_MIGRATION = 'src/storage/migrations/0007_source_app.sql';
 
 const G = 'tests/guarantees/';
 const LOOPBACK = `${G}loopback-only.test.ts`;
@@ -71,6 +76,8 @@ const MEMORY = `${G}bounded-capture-memory.test.ts`;
 const LEDGER = `${G}ledger-append-only.test.ts`;
 const BUDGETS = 'tests/storage/sqlite-budgets.test.ts';
 const REREAD = 'tests/capture/extractors/reread.test.ts';
+const IDENTITY = `${G}identity.test.ts`;
+const PROJECT_RULE = 'tests/storage/project-rule-conformance.test.ts';
 const SEARCH_SCAN = 'tests/mcp/bounded-search.test.ts';
 const SCANS = 'tests/mcp/sparse-storage-consumers.test.ts';
 const MATCH = 'tests/mcp/wire-shape/match.test.ts';
@@ -93,6 +100,8 @@ const OWNER_HOST = 'Owner decision 1: "Fix Host validation"';
 const OWNER_SENSITIVE = 'Owner principle: "Protect credentials, payment card numbers, SSNs and similar"';
 const OWNER_EVIDENCE = 'Owner principle: "Preserve the original evidence and let the consuming agent decide its relevance"';
 const README_LEDGER = 'README: "The event ledger remains append-only"';
+const OWNER_IDENTITY = 'Owner decision 5: "a turn is one logical conversational turn even when stored as several segments … Repository identity must be the same in scoped and unscoped retrieval"';
+const OWNER_ONE_OWNER = 'Owner principle: "One owner for each responsibility and piece of state … provider-agnostic core with provider-specific adapters"';
 
 const atStart = (file, target, code) => ({ file, target, code });
 const text = (file, find, replace) => ({ file, find, replace });
@@ -638,8 +647,8 @@ export const GUARANTEES = [
     violation: [
       text(
         MRU,
-        '  for (const entry of uniqueSources) {\n    result[entry] = isSourceAppName(entry)\n      ? await resolveAppNameEntry(storage, entry, repoPath, signal)\n      : await resolveLiteralSourceEntry(storage, entry, repoPath, signal);\n  }',
-        '  await Promise.all(\n    uniqueSources.map(async (entry) => {\n      result[entry] = isSourceAppName(entry)\n        ? await resolveAppNameEntry(storage, entry, repoPath, signal)\n        : await resolveLiteralSourceEntry(storage, entry, repoPath, signal);\n    }),\n  );',
+        '  for (const entry of uniqueSources) {\n    result[entry] = SOURCE_APP_SET.has(entry)\n      ? await resolveAppNameEntry(storage, entry, repoPath, signal)\n      : await resolveLiteralSourceEntry(storage, entry, repoPath, signal);\n  }',
+        '  await Promise.all(\n    uniqueSources.map(async (entry) => {\n      result[entry] = SOURCE_APP_SET.has(entry)\n        ? await resolveAppNameEntry(storage, entry, repoPath, signal)\n        : await resolveLiteralSourceEntry(storage, entry, repoPath, signal);\n    }),\n  );',
       ),
     ],
     tests: [SCANS],
@@ -854,6 +863,164 @@ export const GUARANTEES = [
     violation: REREAD_STORES_AGAIN,
     tests: [REREAD],
     proof: 'when the device number has changed since the checkpoint',
+  },
+
+  // Identity: which app, project, thread and turn a row is.
+  {
+    id: 'identity-app-recorded-claude',
+    rule: 'Claude Code capture records its app on every row it stores, so the row is found by app wherever its file is.',
+    where: OWNER_ONE_OWNER,
+    violation: [text(CLAUDE, '[SOURCE_APP_FIELD]: CLAUDE_CODE_APP,', '[SOURCE_APP_FIELD]: undefined,')],
+    tests: [IDENTITY],
+    proof: 'are found by app name in every tool',
+  },
+  {
+    id: 'identity-app-recorded-codex',
+    rule: 'Codex capture records its app on every row it stores, so the row is found by app wherever its file is.',
+    where: OWNER_ONE_OWNER,
+    violation: [text(CODEX, '[SOURCE_APP_FIELD]: CODEX_APP,', '[SOURCE_APP_FIELD]: undefined,')],
+    tests: [IDENTITY],
+    proof: 'are found by app name in every tool',
+  },
+  {
+    id: 'identity-app-read-from-row',
+    rule: 'A reader takes a row\'s app from what capture recorded, not from the shape of its path.',
+    where: OWNER_ONE_OWNER,
+    violation: [atStart(SOURCE_APP, 'sourceAppOf', `${ALWAYS} return legacySourceApp($0.source);`)],
+    tests: [IDENTITY],
+    proof: 'are found by app name in every tool',
+  },
+  {
+    id: 'identity-app-column',
+    rule: 'Storage\'s app column and the reader\'s rule give every row the same app.',
+    where: OWNER_ONE_OWNER,
+    violation: [text(APP_MIGRATION, "'/.codex/sessions/') > 0", "'/.codex/') > 0")],
+    tests: ['tests/storage/sqlite.test.ts'],
+    proof: 'upgrades the ledger 0.1.0-beta.11 leaves to one app column and one index',
+  },
+  {
+    id: 'identity-app-indexed',
+    rule: 'Asking for one app reads that app\'s rows, however many rows other apps have stored since.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text(
+        SQLITE,
+        'clauses.push("source_app = @source_app");',
+        'postDescriptorSqlPredicates.push("e.source_app = @source_app");',
+      ),
+    ],
+    tests: [IDENTITY],
+    proof: 'reads only that app\'s rows',
+  },
+  {
+    id: 'identity-project-scoped-unscoped',
+    rule: 'A row is in the same project whether or not the query names a repository.',
+    where: OWNER_IDENTITY,
+    violation: [
+      text(
+        ENGINE,
+        'buildRecentWorkContext(withSessionStamps(events), query, asScanned, mode)',
+        'buildRecentWorkContext(withSessionStamps(events.map((event) => repoPath === null || event.metadata === undefined || "project_key" in event.metadata || "canonical_root" in event.metadata ? event : { ...event, metadata: { ...event.metadata, project_key: repoPath.project_key } })), query, asScanned, mode)',
+      ),
+    ],
+    tests: [IDENTITY],
+    proof: 'is the same whether or not the query names a repository',
+  },
+  {
+    id: 'identity-project-no-invented-workspace',
+    rule: 'A row that stored only the directory it was observed in never names a workspace.',
+    where: OWNER_IDENTITY,
+    violation: [
+      text(
+        PROJECT,
+        'key = `${OBSERVED_PROJECT_KEY_PREFIX}${observedRoot}`;',
+        'key = projectKeyForCanonicalRoot(observedRoot);',
+      ),
+    ],
+    tests: [PROJECT_RULE],
+    proof: 'a row that stored only a directory never names a workspace',
+  },
+  {
+    id: 'identity-project-sql-translation',
+    rule: 'The SQL project filter reaches exactly the rows the project rule says.',
+    where: OWNER_IDENTITY,
+    violation: [
+      text(
+        SQLITE,
+        "WHEN json_type(e.metadata, '$.canonical_root') IS NOT NULL",
+        "WHEN json_type(e.metadata, '$.canonical_root') = 'text'",
+      ),
+    ],
+    tests: [PROJECT_RULE],
+    proof: 'reaches the rows the rule says',
+  },
+  {
+    id: 'identity-session-stamps',
+    rule: 'Rows of one session group together whether or not each one is stamped.',
+    where: OWNER_IDENTITY,
+    violation: [atStart(IDENTITY_RULES, 'withSessionStamps', `${ALWAYS} return [...$0];`)],
+    tests: [IDENTITY],
+    proof: 'group together whether or not each one is stamped',
+  },
+  {
+    id: 'identity-thread-root-or-session',
+    rule: 'A root thread and a session with the same id are one thread.',
+    where: OWNER_IDENTITY,
+    violation: [atStart(IDENTITY_RULES, 'threadOwner', `${ALWAYS} return $0.root_thread_id;`)],
+    tests: [IDENTITY],
+    proof: 'are one thread when only the session id is known',
+  },
+  {
+    id: 'identity-session-broken-project',
+    rule: 'A row with an unusable project of its own takes none from its session.',
+    where: OWNER_IDENTITY,
+    violation: [
+      text(
+        IDENTITY_RULES,
+        '...(hasAny(event.metadata, PROJECT_FIELDS) ? {} : agreed(projects, session, PROJECT_FIELDS)),',
+        '...agreed(projects, session, PROJECT_FIELDS),',
+      ),
+    ],
+    tests: [IDENTITY],
+    proof: 'do not take a project from their session when they carry a broken one',
+  },
+  {
+    id: 'identity-turn-counted-once',
+    rule: 'A turn stored as several segments counts as one turn.',
+    where: OWNER_IDENTITY,
+    violation: [
+      text(
+        GROUPS,
+        'unique_turn_count: new Set(atoms.map((atom) => turnKey(atom) ?? atom.id)).size,',
+        'unique_turn_count: new Set(atoms.map((atom) => atom.id ?? turnKey(atom))).size,',
+      ),
+    ],
+    tests: [IDENTITY],
+    proof: 'counts a turn stored in three segments once',
+  },
+  {
+    id: 'identity-reread-folded',
+    rule: 'A turn that a later pass over its file stored again is one segment, not two.',
+    where: OWNER_REPLAY,
+    violation: [
+      text(
+        'src/normalize/adapters/_shared.ts',
+        "meta['parts_after'] ?? 0].join",
+        "meta['parts_after'] ?? 0, meta['source_generation'] ?? 0].join",
+      ),
+    ],
+    tests: [IDENTITY],
+    proof: 'folds a turn that a later pass over its file stored again',
+  },
+  {
+    id: 'timestamp-accepted-is-readable',
+    rule: 'A tool accepts only a timestamp the query can read.',
+    where: OWNER_EVIDENCE,
+    violation: [
+      atStart('src/mcp/util/iso8601.ts', 'isReadableWithOffset', `${ALWAYS} return ISO8601_TZ_REQUIRED_RE.test($0);`),
+    ],
+    tests: ['tests/mcp/util/iso8601.test.ts'],
+    proof: 'are exactly those the query can read',
   },
 
   // One daemon, one database.
