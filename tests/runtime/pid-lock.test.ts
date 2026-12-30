@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { acquirePidLock } from '../../src/runtime/pid-lock.js';
+import { acquirePidLock, processIdentity } from '../../src/runtime/pid-lock.js';
 
 // A filesystem without hard links, ExFAT for one, refuses `link` like this.
 const links = vi.hoisted(() => ({ supported: true }));
@@ -96,6 +96,20 @@ async function contend(
     return held === null ? [] : [[Number(held[1]), Number(held[2])] as [number, number]];
   });
 }
+
+describe('a process\'s identity', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it('is worded the same whatever the locale of the shell that asks', () => {
+    // A daemon under launchd has no locale; the operator's shell may have any.
+    vi.stubEnv('LC_ALL', 'C');
+    const plain = processIdentity(process.pid);
+    vi.stubEnv('LC_ALL', 'zh_CN.UTF-8');
+
+    expect(plain).toMatch(/^\w{3} \w{3} +\d+ [\d:]+ \d{4}$/);
+    expect(processIdentity(process.pid)).toBe(plain);
+  });
+});
 
 describe('the pid lock', () => {
   let dir: string;
