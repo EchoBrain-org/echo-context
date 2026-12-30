@@ -80,6 +80,15 @@ export interface JsonlPage<Turn, Open, Session> {
   };
 }
 
+/** What a provider must do:
+ * - Read a page only through `readJsonlPage`.
+ * - Parse the same page to the same turns every time; read no clock.
+ * - Hand back the `open` turn it was given when a page has no lines.
+ * - Name the turn's working directory `repo_root` in its metadata: the
+ *   turn's project is resolved from that field alone.
+ * - Add to `NOT_COMPARED` in `src/said.ts` any metadata it samples from the
+ *   disk or carries in from a header; otherwise a re-read stores every turn
+ *   again. */
 export interface JsonlProvider<
   Turn extends JsonlTurn<Open>,
   Open extends { at: string },
