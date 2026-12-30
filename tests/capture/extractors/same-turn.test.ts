@@ -318,12 +318,26 @@ describe("a re-read asks whether a turn is already stored", () => {
 
     it.each([
       ["the stored event", bare, WHOLE],
-      ["the turn", WHOLE, bare],
       ["both", bare, bare],
     ])("stores nothing when %s has no id and the times agree", async (_, stored, turn) => {
       await firstRead({ metadata: stored });
       await reread({ metadata: turn });
       expect(await rows()).toBe(1);
+    });
+
+    // Time stands in only for a stored event without an id. One that has an
+    // id is its own turn's, which finds it by the id.
+    it("stores a turn without an id when the only stored event has one, even at the same time", async () => {
+      await firstRead();
+      await reread({ metadata: bare });
+      expect(await rows()).toBe(2);
+    });
+
+    it("stores a turn without an id that repeats, within a second, the words of a turn that has one", async () => {
+      const previous = await firstRead();
+      await reread();
+      await reread({ metadata: further, timestamp: later(700) }, previous);
+      expect(await rows()).toBe(2);
     });
 
     it.each([
@@ -444,6 +458,24 @@ describe("a re-read asks whether a turn is already stored", () => {
       await firstRead({ metadata: bare });
       await reread({ metadata: bare }, later(3_600_000));
       expect(await rows()).toBe(1);
+    });
+
+    it("loses a turn without an id that follows a restart and a stored turn of the same words, when its own time is the earlier", async () => {
+      const previous = await firstRead({ metadata: bare, timestamp: later(7_200_000) });
+      await reread({ metadata: bare, timestamp: later(7_200_000) });
+      storage.close();
+      storage = new SqliteStorage(join(dir, "context.db"));
+      // Its stored time would follow the turn before it, so the stored event
+      // is within a second, and this run has not seen that event spoken for.
+      await reread({ metadata: further }, previous);
+      expect(await rows()).toBe(1);
+    });
+
+    it("stores that turn when there was no restart", async () => {
+      const previous = await firstRead({ metadata: bare, timestamp: later(7_200_000) });
+      await reread({ metadata: bare, timestamp: later(7_200_000) });
+      await reread({ metadata: further }, previous);
+      expect(await rows()).toBe(2);
     });
 
     it("stores nothing when a turn is tried again after its checkpoint failed", async () => {

@@ -52,11 +52,11 @@ A stored event is the same turn when both of these hold:
    `project_key`); and session state carried in from earlier records
    (`codex`, `history_mode`, `observation_kind`), which changes when Codex
    rewrites a file without its copied history.
-2. It is that turn. If the turn and the stored event both carry a provider
-   turn id, the ids must be equal and time plays no part. If either has no
-   id, the event must be stored within one second of the turn, and one stored
-   event stands for one turn only: a second turn that says the same within
-   that second has to find an event of its own, or is stored.
+2. It is that turn. If the stored event carries a provider turn id, the
+   turn's id must be equal and time plays no part. If the stored event has no
+   id, it must be stored within one second of the turn, and one stored event
+   stands for one turn only: a second turn that says the same within that
+   second has to find an event of its own, or is stored.
 
 The order of concern is: never lose a turn that is new or changed; then never
 report an unchanged turn as new; a turn stored once more is the lesser fault.
@@ -64,7 +64,8 @@ So whatever is not surely the same turn is stored, at its own time, which a
 waiter that has read the file is already past. These are stored once more on
 a re-read by design:
 
-- A turn whose provider turn id changed.
+- A turn whose provider turn id changed, or that was stored with one and no
+  longer has it.
 - A turn without a turn id whose time moved by more than a second, or whose
   stored time ran more than a second ahead of its own because thousands of
   events before it shared one timestamp and have since left the file.
@@ -79,6 +80,11 @@ a re-read by design:
 
 Known limits:
 
+- A new turn without a turn id is not stored when all of these hold: the
+  daemon restarted after the file's last re-read; the turn says the same as
+  a stored turn of the file that also has no id; and the turn's own time is
+  earlier than the turn before it, so that it would be stored within a second
+  of that stored turn.
 - Two segments of one turn that say exactly the same, with no tool call in
   either, are one stored event after a re-read.
 - If 0.1.0-beta.11 is killed part-way through a re-read and this version

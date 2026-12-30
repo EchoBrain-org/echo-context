@@ -239,8 +239,8 @@ function rememberTurn(
   turns.events += 1;
 }
 
-/** Where a turn id is missing on either side, a stored event is the same
- *  turn if it is stored within this long of the turn's time. A stored time
+/** A stored event without a turn id is the same turn if it is stored
+ *  within this long of the turn's time. A stored time
  *  is a millisecond past the event stored before it, so it can run ahead. */
 const SAME_TURN_MS = 1_000;
 
@@ -330,12 +330,12 @@ async function storedTurnsOf(
  *  turn already stored for the file is not stored again wherever it now
  *  sits, and any other turn is keyed by the turn itself.
  *
- *  A stored event is the same turn when it says the same and, if both carry
- *  a turn id, the ids are equal. If either lacks one, its time stands in: the
- *  event must be stored within a second of the turn, and it stands for one
- *  turn only, so not for a turn met earlier, in this run or one before it. A
- *  turn given another id, or one without an id moved by more than a second,
- *  is therefore stored once more.
+ *  A stored event is the same turn when it says the same and, if it carries
+ *  a turn id, the turn's id is equal. If it carries none, its time stands
+ *  in: the event must be stored within a second of the turn, and it stands
+ *  for one turn only, so not for a turn met earlier, in this run or one
+ *  before it. A turn given another id, one that lost its id, or one without
+ *  an id moved by more than a second, is therefore stored once more.
  *
  *  Never lose a changed turn, then never hand an unchanged one to a waiter;
  *  a repeat is the lesser fault, so a turn that may be new is stored.
@@ -404,7 +404,7 @@ export async function storeJsonlTurn(opts: {
   const standIn = rows
     .filter(
       (row) =>
-        (id === undefined || row.id === undefined) &&
+        row.id === undefined &&
         !spokenFor(row) &&
         near.some((time) => Math.abs(row.at - time) <= SAME_TURN_MS),
     )
