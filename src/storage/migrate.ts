@@ -45,11 +45,9 @@ export function loadMigrations(migrationsDir: string): Migration[] {
 }
 
 export function migrate(db: Database.Database, migrationsDir: string): number {
-  // Migration 0002 bootstraps checkpoints with a window rank over the legacy
-  // ledger. Force SQLite's temporary b-trees to file-backed storage before
-  // any migration runs so a large authority cannot balloon process/JS memory.
-  // `temp_store` is connection-local: this does not rewrite source database
-  // metadata or persist beyond the caller's connection.
+  // Keep SQLite's temporary b-trees on disk so migrating a large database does
+  // not grow process memory. `temp_store` is connection-local and does not
+  // change the database file.
   db.pragma('temp_store = FILE');
   const migrations = loadMigrations(migrationsDir);
   const compatibility = inspectSchemaCompatibility(db, migrations);
@@ -60,9 +58,8 @@ export function migrate(db: Database.Database, migrationsDir: string): number {
   }
   let applied = compatibility.current_version;
 
-  // Migration 0005 uses the exact same path normalization as runtime writes.
-  // Registration is connection-local and deterministic; no event payload is
-  // selected into JS during the one-time indexed-key backfill.
+  // Uses the same path normalization as runtime writes. No event payload is
+  // selected into JS during the backfill.
   db.function(
     'echo_normalize_path_like_source',
     { deterministic: true },
@@ -91,9 +88,8 @@ export function migrate(db: Database.Database, migrationsDir: string): number {
   return applied;
 }
 
-/** Read-only compatibility preflight shared by storage construction and
- * launch/runtime admission. Pass preloaded migrations to avoid a second
- * directory read when the caller is already applying them. */
+/** Read-only compatibility preflight. Pass preloaded migrations to avoid a
+ * second directory read. */
 export function inspectSchemaCompatibility(
   db: Database.Database,
   migrationsOrDir: readonly Migration[] | string,
@@ -111,12 +107,8 @@ export function inspectSchemaCompatibility(
 
 const TZ_MARKER_RE = /Z$|[+-]\d{2}(?::?\d{2})?$/;
 
-// Rewrite legacy non-`Z` timestamps to canonical UTC `Z` form. Done in Node,
-// not pure SQL: SQLite's `datetime()` parser truncates sub-second precision
-// (`2026-05-08T00:18:26.123-07:00` → `2026-05-08T07:18:26.000Z`), but
-// `Date.prototype.toISOString()` preserves full millisecond precision.
-// Idempotent — `WHERE timestamp NOT LIKE '%Z'` excludes already-canonicalized
-// rows on a re-run.
+// Rewrite non-`Z` timestamps to canonical UTC `Z` form. Done in Node because
+// SQLite's `datetime()` truncates sub-second precision. Idempotent.
 export function canonicalizeTimestamps(db: Database.Database): { converted: number } {
   const pageSize = 256;
   const firstPage = db.prepare(

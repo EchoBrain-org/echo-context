@@ -1,14 +1,5 @@
-// 057a AC3 (storage seam parity) — iterateCoordAtomsByAppendOrder + getCurrentCoordSequence
-// across SqliteStorage + MemoryStorage. AC8 entry per spec line 184:
-//   - same-timestamp atoms replay in append order
-//   - sinceSeq half-open returns expected subset
-//   - out-of-order emitted_at does NOT affect iteration order
-//   - getCurrentCoordSequence parity (both backends agree after N appends;
-//     value is 0 when no coord atoms have been appended)
-//   - boundary safety: after watermarking at getCurrentCoordSequence(),
-//     appending one more atom and re-iterating from
-//     last_full_replay_watermark + 1 returns exactly that new atom (r4
-//     codex F1 MED)
+// iterateCoordAtomsByAppendOrder and getCurrentCoordSequence parity across
+// SqliteStorage and MemoryStorage.
 
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -72,9 +63,7 @@ for (const backend of backends()) {
     it('iterates coord atoms in append order; ignores non-coord rows', async () => {
       const s = backend.make();
       try {
-        // Interleave coord + non-coord appends to verify the seam filters
-        // by source LIKE 'coord:%' AND that non-coord rows don't take up
-        // sequence_id slots in iteration output.
+        // Interleave coord and non-coord appends.
         const idCoordA = await s.append({
           source: 'coord:codex',
           timestamp: TS,
@@ -94,7 +83,6 @@ for (const backend of backends()) {
 
         const all = await s.iterateCoordAtomsByAppendOrder();
         expect(all.map((r) => r.id)).toEqual([idCoordA, idCoordB, idCoordC]);
-        // sequence_ids monotonic increasing
         expect(all[0]!.sequence_id).toBeLessThan(all[1]!.sequence_id);
         expect(all[1]!.sequence_id).toBeLessThan(all[2]!.sequence_id);
       } finally {
@@ -119,7 +107,6 @@ for (const backend of backends()) {
         expect(all).toHaveLength(5);
         const thirdSeq = all[2]!.sequence_id;
         const fromThird = await s.iterateCoordAtomsByAppendOrder({ sinceSeq: thirdSeq });
-        // Half-open includes thirdSeq.
         expect(fromThird.map((r) => r.id)).toEqual(ids.slice(2));
       } finally {
         if ('close' in s) (s as { close: () => void }).close();
@@ -161,8 +148,8 @@ for (const backend of backends()) {
     it('out-of-order emitted_at does NOT affect iteration order (r2 codex F1 HIGH + r2 codex-ops F6 MED)', async () => {
       const s = backend.make();
       try {
-        // Append order: A(t=100), B(t=001), C(t=200). Iteration must be
-        // A, B, C — NOT the emitted_at order A, C, B.
+        // Append order is A(t=100), B(t=001), C(t=200); iteration must follow it,
+        // not emitted_at order.
         const a = await s.append({
           source: 'coord:codex',
           timestamp: '2026-05-16T08:00:00.100Z',
@@ -191,7 +178,6 @@ for (const backend of backends()) {
       try {
         expect(await s.getCurrentCoordSequence()).toBe(0);
         await s.append({ source: 'fs:/x', timestamp: TS, content: 'non-coord' });
-        // Non-coord row must NOT bump getCurrentCoordSequence.
         expect(await s.getCurrentCoordSequence()).toBe(0);
         await s.append({ source: 'coord:codex', timestamp: TS, content: 'c1' });
         await s.append({ source: 'coord:codex', timestamp: TS, content: 'c2' });
@@ -210,10 +196,7 @@ for (const backend of backends()) {
         await s.append({ source: 'coord:codex', timestamp: TS, content: 'b' });
         const watermark = await s.getCurrentCoordSequence();
         expect(watermark).toBeGreaterThan(0);
-        // Append one more atom after capturing the watermark.
         const cId = await s.append({ source: 'coord:codex', timestamp: TS, content: 'c' });
-        // Re-iterate from watermark + 1 — must return exactly `c`, no skip
-        // (forward boundary) and no re-deliver of a/b (backward boundary).
         const tail = await s.iterateCoordAtomsByAppendOrder({ sinceSeq: watermark + 1 });
         expect(tail).toHaveLength(1);
         expect(tail[0]!.id).toBe(cId);

@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import {
   resolveSources,
   waitForNewTurns,
-  WAIT_MAX_SOURCES,
   WAIT_PER_POLL_LIMIT_PER_SOURCE,
 } from '../../src/mcp/tools/wait-for-new-turns.js';
 import { MemoryStorage } from '../../src/storage/memory.js';
@@ -57,12 +56,25 @@ describe('wait_for_new_turns — validation', () => {
     ).rejects.toThrow(/non-empty/);
   });
 
-  it('rejects sources > WAIT_MAX_SOURCES', async () => {
+  it('watches as many sources as the caller names', async () => {
     const store = new MemoryStorage();
-    const sources = Array.from({ length: WAIT_MAX_SOURCES + 1 }, (_, i) => `fs:/x-${i}`);
-    await expect(
-      waitForNewTurns(store, { sources, since: '2026-05-09T00:00:00.000Z' }),
-    ).rejects.toThrow(/max/);
+    const sources = Array.from({ length: 12 }, (_, i) => `fs:/x-${i}`);
+    const ids: string[] = [];
+    for (const [i, source] of sources.entries()) {
+      ids.push(
+        await store.append({
+          source,
+          timestamp: `2026-05-09T00:00:${String(i + 1).padStart(2, '0')}.000Z`,
+          content: `turn ${i}`,
+        }),
+      );
+    }
+    const result = await waitForNewTurns(
+      store,
+      { sources, since: '2026-05-09T00:00:00.000Z', timeout: 0 },
+      { now: () => new Date('2026-05-09T01:00:00.000Z') },
+    );
+    expect(result.turn_ids).toEqual(ids);
   });
 
   it('rejects malformed since', async () => {
@@ -100,15 +112,12 @@ describe('wait_for_new_turns — validation', () => {
       { sources: ['fs:/nope'], since: '2026-05-09T00:00:00.000Z', timeout: 0 },
       { pollIntervalMs: 10 },
     );
-    // Cheap path: should return well under 1s — only the initial poll runs.
     expect(Date.now() - startMs).toBeLessThan(1_000);
     expect(r.timed_out).toBe(true);
   });
 
-  // Cap-at-WAIT_MAX_TIMEOUT_SECONDS is a 1-line clamp in the impl; we don't
-  // runtime-verify the 60s cap because the test would have to actually wait
-  // 60+ seconds to falsify a missing clamp. Lint + the impl is the contract;
-  // dogfooding catches any regression.
+  // The WAIT_MAX_TIMEOUT_SECONDS cap is not exercised: falsifying it would
+  // mean waiting over 60 seconds.
 });
 
 describe('wait_for_new_turns — happy path', () => {
@@ -168,15 +177,11 @@ describe('wait_for_new_turns — happy path', () => {
     );
     expect(r.turn_ids).toEqual([]);
     expect(r.timed_out).toBe(true);
-    // Fix ⑤ lossless chaining: on a timed-out-empty return, next_since
-    // echoes the canonicalized caller `since` back — NEVER a wall-clock
-    // read, which would permanently skip turns that ingest late.
     expect(r.next_since).toBe('2026-05-09T10:00:00.000Z');
   });
 
   it('wakes when content lands during the wait (poll loop)', async () => {
     const store = new MemoryStorage();
-    // Schedule an append after a short delay; the poll loop should wake.
     setTimeout(() => {
       void store.append(ev('fs:/A', '2026-05-09T10:01:00.000Z', 'late arrival'));
     }, 30);
@@ -192,12 +197,8 @@ describe('wait_for_new_turns — happy path', () => {
 
   it('source_app PREFIX match catches content under the app prefix (NOT just MRU exact-source)', async () => {
     const store = new MemoryStorage();
-    // Two stored historical Cursor sources; both match the compatibility
-    // prefix even though no live Cursor extractor remains.
     await store.append(
       ev(
-        // canonical cursor prefix is `fs:<HOME>/Library/Application Support/Cursor/...`
-        // see buildSourceAppMap; we rebuild a synthetic match here.
         `fs:${process.env['HOME'] ?? ''}/Library/Application Support/Cursor/sess-1.vscdb`,
         '2026-05-09T10:01:00.000Z',
         'cursor session 1',
@@ -366,10 +367,6 @@ describe('wait_for_new_turns — stateless (acceptance #3 — 3 parallel calls w
       waitForNewTurns(store, { sources: ['fs:/C'], since, timeout: 1 }, { pollIntervalMs: 30 }),
     ]);
 
-    // Each call sees only its own source — no cross-contamination from
-    // a shared subscriber registry or module-level mutable state. Item 038
-    // / AC4: bodies are no longer bundled; hydrate via storage.getByIds to
-    // verify the per-source slice.
     const [atomA] = await store.getByIds(rA.turn_ids);
     const [atomB] = await store.getByIds(rB.turn_ids);
     const [atomC] = await store.getByIds(rC.turn_ids);
@@ -396,7 +393,6 @@ describe('wait_for_new_turns — stateless (acceptance #3 — 3 parallel calls w
   });
 });
 
-// Item 037 / AC5 — repo_path filter.
 describe('wait_for_new_turns repo_path (item 037 / AC5)', () => {
   it('AC5: baseline (no repo_path) returns all matching turns', async () => {
     const store = new MemoryStorage();
@@ -481,13 +477,8 @@ describe('wait_for_new_turns repo_path (item 037 / AC5)', () => {
   });
 });
 
-// Item 038 / AC4 — IDs-only contract.
 describe('wait_for_new_turns — AC4 IDs-only response shape', () => {
   it('(a) returned `turn_ids` carries the matched atom ids in chronological (ASC) delivery order', async () => {
-    // Fix ⑤ lossless chaining: delivery order changed from newest-first
-    // (DESC) to oldest-first ASC (timestamp, id) so that the overflow page
-    // ("oldest cap-sized page") and the no-overflow page share one ordering
-    // contract. The id SET is unchanged from the AC4 contract.
     const store = new MemoryStorage();
     const idA = await store.append({
       source: 'fs:/A',
@@ -509,7 +500,6 @@ describe('wait_for_new_turns — AC4 IDs-only response shape', () => {
       { sources: ['fs:/A'], since: '2026-05-09T10:00:00.000Z', timeout: 0 },
       { pollIntervalMs: 30 },
     );
-    // Oldest-first order, all three captured.
     expect(r.turn_ids).toEqual([idA, idB, idC]);
   });
 
@@ -526,8 +516,6 @@ describe('wait_for_new_turns — AC4 IDs-only response shape', () => {
       { sources: ['fs:/A'], since: '2026-05-09T10:00:00.000Z', timeout: 0 },
       { pollIntervalMs: 30 },
     );
-    // Top-level shape carries only: schema_version, tool, turn_ids,
-    // next_since, timed_out, warnings.
     expect(Object.keys(r).sort()).toEqual([
       'next_since',
       'schema_version',
@@ -536,13 +524,9 @@ describe('wait_for_new_turns — AC4 IDs-only response shape', () => {
       'turn_ids',
       'warnings',
     ]);
-    // No accidental body fields exposed by structural type drift.
     expect((r as unknown as Record<string, unknown>)['turns']).toBeUndefined();
     expect((r as unknown as Record<string, unknown>)['content']).toBeUndefined();
     expect((r as unknown as Record<string, unknown>)['metadata']).toBeUndefined();
-    // The envelope is bounded by ~36 chars per UUID + ~80 chars envelope,
-    // even with a 130KB atom. Pre-AC4, the projected match body alone
-    // would have pushed JSON.stringify(r) toward the 25KB ceiling.
     expect(JSON.stringify(r).length).toBeLessThan(1_000);
   });
 
@@ -564,24 +548,12 @@ describe('wait_for_new_turns — AC4 IDs-only response shape', () => {
       { sources: ['fs:/A'], since: '2026-05-09T10:00:00.000Z', timeout: 0 },
       { pollIntervalMs: 30 },
     );
-    // Fix ⑤: delivery order is now chronological ASC (was [idB, idA]).
     expect(w.turn_ids).toEqual([idA, idB]);
-    // Compose the canonical wake → fetch pattern.
     const atoms = await store.getByIds(w.turn_ids);
     expect(atoms.map((a) => a.content)).toEqual(['pre-038 body A', 'pre-038 body B']);
   });
 });
 
-// Fix ⑤ — lossless chaining contract for `next_since` + overflow paging.
-//
-// The old contract lost turns two ways:
-//   (a) next_since = server wall clock at return. Event timestamps can predate
-//       late ingestion into storage. A turn that occurred before the return moment but
-//       ingested after the final poll was permanently invisible to every
-//       chained call (strict `> since` filter).
-//   (b) per-poll cap kept the NEWEST 20 — a burst of >20 silently dropped
-//       the oldest, with no truncation signal, and chaining skipped them
-//       forever.
 describe('wait_for_new_turns — Fix ⑤ lossless chaining (next_since + overflow paging)', () => {
   it('chaining-with-ingest-lag: a turn whose event-time predates the wall-clock return moment, appended after the response, is returned by the chained call', async () => {
     const store = new MemoryStorage();
@@ -594,15 +566,10 @@ describe('wait_for_new_turns — Fix ⑤ lossless chaining (next_since + overflo
       { pollIntervalMs: 10 },
     );
     expect(r1.turn_ids).toEqual([idA]);
-    // Contract: next_since = max timestamp among RETURNED turns — never a
-    // wall-clock read (the old code returned now(), i.e. real 2026-06 time,
-    // which is far ahead of every event timestamp below).
     expect(r1.next_since).toBe(tsA);
 
-    // Ingest lag: turn B occurred at 10:02 (before the wall-clock moment
-    // r1 returned — all test timestamps are in the past) but lands in
-    // storage only AFTER r1's response. Under the old wall-clock
-    // next_since, B was permanently invisible to every chained call.
+    // Turn B occurred before r1 returned but lands in storage only after r1's
+    // response.
     const idB = await store.append(ev('fs:/A', '2026-05-09T10:02:00.000Z', 'turn B late ingest'));
     const r2 = await waitForNewTurns(
       store,
@@ -626,13 +593,11 @@ describe('wait_for_new_turns — Fix ⑤ lossless chaining (next_since + overflo
       { sources: ['fs:/A'], since: '2026-05-09T10:00:00.000Z', timeout: 0 },
       { pollIntervalMs: 10 },
     );
-    // Oldest cap-sized page, ascending by (timestamp, id).
     expect(r1.turn_ids).toEqual(ids.slice(0, 20));
     expect(r1.warnings.some((w) => /more than 20 new turns/.test(w))).toBe(true);
     expect(r1.next_since).toBe('2026-05-09T10:00:20.000Z');
     expect(r1.timed_out).toBe(false);
 
-    // Chaining since=next_since pages through the backlog losslessly.
     const r2 = await waitForNewTurns(
       store,
       { sources: ['fs:/A'], since: r1.next_since, timeout: 0 },
@@ -652,23 +617,18 @@ describe('wait_for_new_turns — Fix ⑤ lossless chaining (next_since + overflo
     );
     expect(r.timed_out).toBe(true);
     expect(r.turn_ids).toEqual([]);
-    // Canonical Z form of the +0900 input — NOT today's wall clock. Nothing
-    // was delivered, so echoing `since` back can never re-deliver anything.
     expect(r.next_since).toBe('2026-05-09T14:00:00.000Z');
   });
 
   it('same-timestamp group at the page boundary is never split (page may exceed the cap by the tie count)', async () => {
     const store = new MemoryStorage();
     const ids: string[] = [];
-    // 19 distinct-timestamp turns…
     for (let i = 1; i <= 19; i++) {
       const ts = `2026-05-09T10:00:${String(i).padStart(2, '0')}.000Z`;
       ids.push(await store.append(ev('fs:/A', ts, `tie test turn ${i}`)));
     }
-    // …then 3 turns sharing the timestamp that lands at page index 19 (the
-    // cap boundary). With strict `> since` chaining, splitting this group
-    // would skip the unreturned members forever; the page must include all
-    // three (22 returned > cap 20).
+    // Three turns share the timestamp at the cap boundary. Splitting the group
+    // would skip its unreturned members, so the page includes all three.
     const tieTs = '2026-05-09T10:00:20.000Z';
     for (let i = 0; i < 3; i++) {
       ids.push(await store.append(ev('fs:/A', tieTs, `tie group member ${i}`)));
@@ -684,7 +644,6 @@ describe('wait_for_new_turns — Fix ⑤ lossless chaining (next_since + overflo
     expect(r1.warnings.some((w) => /more than 20 new turns/.test(w))).toBe(true);
     expect(r1.next_since).toBe(tieTs);
 
-    // Chained call: everything was delivered, so nothing remains.
     const r2 = await waitForNewTurns(
       store,
       { sources: ['fs:/A'], since: r1.next_since, timeout: 0 },
@@ -695,14 +654,9 @@ describe('wait_for_new_turns — Fix ⑤ lossless chaining (next_since + overflo
     expect(r2.next_since).toBe(tieTs);
   });
 
-  // 101-retro r3 codex MED: a boundary tie group TRUNCATED BY THE PER-SOURCE
-  // FETCH WINDOW must not be treated as complete. 19 older rows + a 30-row
-  // same-ms group = 49 rows; the 41-row window fetches only 22 of the group.
-  // Extending the page through the FETCHED ties and advancing next_since to
-  // the tie timestamp skipped the 8 unfetched members forever. Contract: a
-  // tie group that cannot be proven complete (the window-full fetch ends at
-  // its timestamp) is HELD BACK whole — the chained call re-fetches it with
-  // the full window.
+  // 19 older rows plus a 30-row same-ms group; the 41-row window fetches only
+  // 22 of the group. A tie group that cannot be proven complete is held back
+  // whole.
   it('window-truncated boundary tie group is held back whole; chaining delivers all 49 turns', async () => {
     const store = new MemoryStorage();
     const olderIds: string[] = [];
@@ -721,14 +675,10 @@ describe('wait_for_new_turns — Fix ⑤ lossless chaining (next_since + overflo
       { sources: ['fs:/A'], since: '2026-05-09T10:00:00.000Z', timeout: 0 },
       { pollIntervalMs: 10 },
     );
-    // Only the 19 provably-complete older rows; the unprovable tie group is
-    // held back entirely (NOT 22 of its 30 members).
     expect(r1.turn_ids).toEqual(olderIds);
     expect(r1.next_since).toBe('2026-05-09T10:00:19.000Z');
     expect(r1.warnings.some((w) => /chain immediately/.test(w))).toBe(true);
 
-    // The chained call has the whole window for the tie group (30 ≤ 41) and
-    // delivers it complete — zero loss across the chain.
     const r2 = await waitForNewTurns(
       store,
       { sources: ['fs:/A'], since: r1.next_since, timeout: 0 },
@@ -762,14 +712,6 @@ describe('wait_for_new_turns — Fix ⑤ lossless chaining (next_since + overflo
   });
 });
 
-// B3 (audit) — the timezone trap. Offset-less `since` parses as LOCAL time
-// with no warning, and on a machine behind UTC a stripped-Z UTC wall clock
-// lands in the future. The documented feed-back loop (`since = next_since`)
-// then perpetuates the future watermark: silent permanent blindness. Runtime
-// defense: offset-less `since` is rejected, plus a
-// clamp of any future next_since back to server now. (The MCP schema also
-// rejects offset-less `since` outright — covered by the boundary tests in
-// strict-input-boundary.test.ts; these exercise the in-process path.)
 describe('wait_for_new_turns — timezone trap (B3): offset required + next_since clamp', () => {
   it('offset-less `since` is rejected in-process too', async () => {
     const store = new MemoryStorage();

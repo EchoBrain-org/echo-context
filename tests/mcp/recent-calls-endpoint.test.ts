@@ -156,7 +156,6 @@ describe('GET /mcp/recent-calls', () => {
       method: 'tools/call',
       params: {
         name: 'search_memories',
-        // conflicting repo_path + metadata_match.repo_root is a documented isError path
         arguments: { query: 'x', repo_path: '/a', metadata_match: { repo_root: '/b' } },
       },
     });

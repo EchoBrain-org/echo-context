@@ -208,10 +208,8 @@ describe('processCandidate', () => {
     });
 
     it('rejects with invalid_timestamp instead of throwing; storage untouched', async () => {
-      // Gate only requires a non-empty string, so "n/a" passes the gate but
-      // cannot be canonicalized. Pre-fix this threw RangeError AFTER
-      // gate-accept, poisoning the extractor loops (Bug A) and the watcher
-      // emit paths (Bug C).
+      // The gate only requires a non-empty string, so "n/a" passes it but cannot
+      // be canonicalized.
       const result = await processCandidate(
         validEvent({ source: 'api:github', timestamp: 'n/a' }),
         storage,

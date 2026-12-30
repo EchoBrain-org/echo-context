@@ -1,11 +1,4 @@
-// Shared source / source_prefix matching semantics for both storage
-// adapters. Extracted verbatim from MemoryStorage (whose behavior is the
-// contract) so SqliteStorage can apply the SAME predicate over bounded
-// descriptor pages instead of raw `source = ?` / ASCII-case-insensitive
-// `LIKE` —
-// those diverged on backslash-stored Windows sources, component
-// boundaries (`fs:/a/b` vs `fs:/a/bc`), prefix case (`GIT:` vs `git:`),
-// and trailing-slash equality.
+// Source and source_prefix matching shared by both storage adapters.
 
 function stripTrailingSlash(value: string): string {
   let out = value;
@@ -64,10 +57,8 @@ export const SOURCE_FAMILY_VALUES = ['cursor', 'claude_code', 'codex', 'git', 'g
 
 export type SourceFamily = (typeof SOURCE_FAMILY_VALUES)[number];
 
-/** Stable bits persisted by migration 0006's generated source-family mask.
- * A mask, rather than one enum-valued column, is deliberate: a synthetic or
- * moved path can contain more than one app marker and must remain a candidate
- * for every matching family. */
+/** Stable bits persisted in the source-family mask. A mask, not an enum,
+ * because one path can contain more than one app marker. */
 export const SOURCE_FAMILY_BITS: Readonly<Record<SourceFamily, number>> = {
   cursor: 1,
   claude_code: 2,
@@ -82,12 +73,9 @@ export function isSourceFamily(value: unknown): value is SourceFamily {
   return typeof value === 'string' && SOURCE_FAMILY_SET.has(value);
 }
 
-/** Conservative, platform-invariant source-family membership. Filesystem
- * markers are separator-normalized and ASCII case-folded on every platform,
- * so the result is a superset of platform-specific `sourceHasPrefix` matches.
- * The authoritative prefix predicate still decides which candidates return.
- * Raw git and Granola families remain BINARY/case-sensitive, matching their
- * non-path source-prefix semantics. */
+/** Conservative source-family membership: a superset of `sourceHasPrefix`
+ * matches on every platform. The prefix predicate still decides which
+ * candidates return. */
 export function sourceFamilyMask(source: string): number {
   let mask = 0;
   const normalized = source.replace(/\\/g, '/').toLowerCase();

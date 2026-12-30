@@ -8,9 +8,8 @@ import {
   type CaptureSourcePolicy,
 } from './pipeline-core.js';
 
-/** Gate rejections plus the pipeline's own post-gate canonicalization
- *  rejection: the gate only requires a non-empty timestamp string, so an
- *  unparseable instant (e.g. "n/a") is detected here, not there. */
+/** The gate only requires a non-empty timestamp string; an unparseable
+ * instant is rejected here. */
 export type PipelineRejectionReason = RejectionReason | 'invalid_timestamp';
 
 export type PipelineResult =
@@ -27,12 +26,9 @@ export interface ExtractorFilesystemScope {
 }
 
 /**
- * Build a private fs-only source policy for one extractor instance.
- *
- * Runtime path overrides must not mutate CAPTURED_SOURCES: doing so would
- * silently widen POST /v1/capture and every unrelated capture surface. The
- * returned policy is instead closed over a snapshot of only that extractor's
- * configured roots/files and is passed directly to processCandidateWithPolicy.
+ * Build a private fs-only source policy for one extractor instance. Runtime
+ * path overrides must not mutate CAPTURED_SOURCES, which would widen every
+ * other capture surface.
  */
 export function createExtractorFilesystemPolicy(
   scope: ExtractorFilesystemScope,

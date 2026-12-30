@@ -34,7 +34,6 @@ export function matchesCursor(source: string): boolean {
 export const adaptCursor: Adapter = (
   event: CaptureEvent,
 ): NormalizedContextEvent | null => {
-  // Source-prefix dispatch is coarse — see claude-code adapter for context.
   const pair = tryParseTurnPair(event.content);
   if (pair === null) return null;
 

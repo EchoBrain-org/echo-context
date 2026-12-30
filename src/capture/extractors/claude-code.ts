@@ -18,6 +18,7 @@ import {
 import { CLAUDE_CODE_CHECKPOINT_NAMESPACE } from "../checkpoint-namespaces.js";
 import {
   consumeRecord,
+  dedupStrings,
   assertJsonlReadSnapshotCurrent,
   assertJsonlSourceSnapshotCurrent,
   classifyJsonlDiscontinuity,
@@ -44,11 +45,9 @@ import {
   type JsonlSourceInspection,
 } from "./_shared.js";
 import {
-  boundFiles,
   buildToolCall,
   FILE_INPUT_KEYS,
-  MAX_TOOL_CALLS_PER_TURN,
-  truncateThinking,
+  MAX_CARRIED_TOOL_CALLS,
   type GitState,
   type ToolCall,
 } from "./_turn_meta.js";
@@ -71,29 +70,16 @@ export interface ClaudeCodeTurn {
   byte_offset: number;
   /** Set on all but the last event of one record stored as several. */
   parts_after?: number;
-  /** The turn this segment leaves open, for the checkpoint at its end. */
   open?: ClaudeCodeOpenTurn;
   repo_root?: string;
   files_referenced?: string[];
   tool_calls?: ToolCall[];
-  /** Total raw tool_use blocks observed in the cluster, before any truncation
-   *  to MAX_TOOL_CALLS_PER_TURN. Lets consumers detect overflow without re-
-   *  parsing the JSONL. Omitted when zero. */
-  tool_call_total?: number;
-  /** True iff total > MAX_TOOL_CALLS_PER_TURN and tool_calls was truncated. */
-  tool_calls_truncated?: boolean;
   thinking?: string;
   git_state?: GitState;
-  /** Branch as the CC client recorded it on the JSONL line itself (per-turn,
-   *  written at turn time). Authoritative — strictly better than reading
-   *  .git/HEAD at extraction time. */
+  /** Branch as the CC client recorded it on the JSONL line at turn time. */
   git_branch_jsonl?: string;
-  /** CC session permissionMode (e.g. "auto", "default"). Sourced from the
-   *  user line's top-level field. */
   permission_mode?: string;
-  /** Claude Code CLI version (e.g. "2.1.119"). */
   cli_version?: string;
-  /** Model id from the assistant message (e.g. "claude-opus-4-7"). */
   model?: string;
   logical_turn_id?: string;
   occurred_at?: string;
@@ -107,11 +93,9 @@ export interface ClaudeCodeTurn {
 }
 
 export interface ExtractClaudeCodeResult {
-  /** Stored segments: a whole turn, or one readable part of a longer one. */
   turns: ClaudeCodeTurn[];
   newOffset: number;
   readSnapshot?: JsonlReadSnapshot;
-  /** The turn still open at `newOffset`, for the checkpoint to carry. */
   open?: ClaudeCodeOpenTurn;
   /** The page holds (part of) one record larger than a read window. */
   rawRecord?: { through: number; ended: boolean };
@@ -159,15 +143,11 @@ interface ParsedLine {
   role: "user" | "assistant";
   text: string;
   hasTool: boolean;
-  /** True for assistant messages with `stop_reason: end_turn` — signals the
-   *  assistant has finished and the cluster can be closed without waiting
-   *  for the next user line. */
+  /** `stop_reason: end_turn`: the cluster can close without waiting for the
+   * next user line. */
   isEndTurn: boolean;
   timestamp: string | undefined;
   cwd: string | undefined;
-  /** Per-line CC top-level fields. All optional — different line types
-   *  carry different subsets (e.g. permissionMode is only on user lines,
-   *  message.model is only on assistant lines). */
   gitBranch: string | undefined;
   permissionMode: string | undefined;
   version: string | undefined;
@@ -303,9 +283,8 @@ function parseLine(line: string, byteOffset: number): ParsedLine | null {
   }
   if (typeof raw !== "object" || raw === null) return null;
   const obj = raw as Record<string, unknown>;
-  // A transcript line names its own role as its top-level type. The one other
-  // prompt line is a queued human prompt; lines that merely embed a message
-  // (e.g. api-request-blob) are not turns.
+  // A transcript line names its role as its top-level type; lines that merely
+  // embed a message are not turns.
   const queued = queuedHumanPrompt(obj);
   const message = queued ?? obj["message"];
   if (typeof message !== "object" || message === null) return null;
@@ -430,9 +409,7 @@ export interface ClaudeCodeOpenTurn {
   agent_id?: string;
   thread_kind: ClaudeThreadKind;
   initiator: ContextInitiator;
-  /** When this segment starts: the prompt, or the previous segment's end. */
   at: string;
-  /** The turn has said something, in this segment or one before it. */
   answered?: boolean;
   /** The lines are another session's, replayed into this file on resume. */
   copied?: boolean;
@@ -445,7 +422,6 @@ export interface ClaudeCodeOpenTurn {
 }
 
 export interface ClaudeCodeResume {
-  /** The turn left open at `lastByteOffset` by an earlier segment. */
   open?: ClaudeCodeOpenTurn;
   /** Re-read exactly the page an interrupted pass was storing. */
   replayThrough?: number;
@@ -501,9 +477,7 @@ export async function extractClaudeCodeTurns(
   const turns: ClaudeCodeTurn[] = [];
   interface PendingCluster {
     turn: ClaudeCodeOpenTurn;
-    /** Empty for a segment that continues an already stored turn. */
     userText: string;
-    /** Prompt plus reply text so far, counted as it will be stored. */
     textChars: number;
     timestamp: string;
     assistantTexts: string[];
@@ -515,7 +489,6 @@ export async function extractClaudeCodeTurns(
     thinking: string[];
     model?: string;
   }
-  /** The cluster that carries on, from `offset`, the turn `open` left there. */
   const resumed = (open: ClaudeCodeOpenTurn, offset: number): PendingCluster => ({
     turn: { ...open },
     userText: "",
@@ -529,7 +502,6 @@ export async function extractClaudeCodeTurns(
     toolResults: [],
     thinking: [],
   });
-  // The open turn an unfinished continuation was resumed from.
   let resumedFrom = resume.open;
   let pending: PendingCluster | null =
     resumedFrom === undefined ? null : resumed(resumedFrom, lastByteOffset);
@@ -540,7 +512,6 @@ export async function extractClaudeCodeTurns(
   let currentCwd: string | undefined;
   let open: ClaudeCodeOpenTurn | undefined;
 
-  /** With no turn open, a line needs nothing more from a later pass. */
   function markSafeThrough(offset: number): void {
     if (pending === null) confirmedThroughOffset = offset;
   }
@@ -557,15 +528,12 @@ export async function extractClaudeCodeTurns(
         parsed,
       )
     ) {
-      // UUID identifies one physical record, so it is intentionally excluded
-      // from this comparison. Conflicting stable session evidence makes the
-      // whole turn's lineage unusable and must never be recovered by a later
-      // matching record in the same cluster.
+      // UUID identifies one physical record, so it is excluded from this
+      // comparison. Conflicting session evidence makes the turn's lineage unusable.
       pending.turn.thread_kind = "unknown";
     }
   }
 
-  /** Earlier segments' tool calls whose results arrived in this one. */
   function resolvedCarriedTools(p: PendingCluster): ParsedToolUse[] {
     return (p.turn.pending_tools ?? [])
       .filter((c) => p.toolResults.some((r) => r.tool_use_id === c.id))
@@ -580,10 +548,9 @@ export async function extractClaudeCodeTurns(
     );
   }
 
-  /** Store the open cluster as one segment ending at `endOffset`. */
   function emitPending(p: PendingCluster, endOffset: number): void {
     const t = p.turn;
-    const allFiles = boundFiles(p.files);
+    const allFiles = dedupStrings(p.files);
     const turn: ClaudeCodeTurn = {
       project,
       session_id,
@@ -622,19 +589,12 @@ export async function extractClaudeCodeTurns(
         : "unknown";
     if (t.repo_root !== undefined) turn.repo_root = t.repo_root;
     if (allFiles.length > 0) turn.files_referenced = allFiles;
-    const tc = matchToolCalls(
+    const calls = matchToolCalls(
       [...resolvedCarriedTools(p), ...p.toolUses],
       p.toolResults,
     );
-    if (tc.calls.length > 0) {
-      turn.tool_calls = tc.calls;
-      turn.tool_call_total = tc.total;
-      if (tc.truncated) turn.tool_calls_truncated = true;
-    }
-    if (p.thinking.length > 0) {
-      const thinking = truncateThinking(p.thinking.join("\n\n"));
-      turn.thinking = thinking.value;
-    }
+    if (calls.length > 0) turn.tool_calls = calls;
+    if (p.thinking.length > 0) turn.thinking = p.thinking.join("\n\n");
     if (t.git_branch !== undefined) turn.git_branch_jsonl = t.git_branch;
     if (t.permission_mode !== undefined)
       turn.permission_mode = t.permission_mode;
@@ -651,7 +611,7 @@ export async function extractClaudeCodeTurns(
     const resolved = new Set(p.toolResults.map((r) => r.tool_use_id));
     const waiting = [...(p.turn.pending_tools ?? []), ...p.toolUses]
       .filter((use) => !resolved.has(use.id))
-      .slice(-MAX_TOOL_CALLS_PER_TURN)
+      .slice(-MAX_CARRIED_TOOL_CALLS)
       .map(({ id, name }) => ({ id, name }));
     const open: ClaudeCodeOpenTurn = { ...p.turn, at: p.timestamp };
     if (waiting.length > 0) open.pending_tools = waiting;
@@ -682,8 +642,6 @@ export async function extractClaudeCodeTurns(
     }
 
     if (parsed.text === "") {
-      // Side-effects (tool_use, tool_result, thinking blocks) accumulate into
-      // the open cluster. With no turn open they belong to none.
       if (pending !== null) {
         reconcilePendingLineage(parsed);
         if (parsed.hasTool) {
@@ -784,13 +742,10 @@ export async function extractClaudeCodeTurns(
         turn.permission_mode = parsed.permissionMode;
       if (parsed.version !== undefined) turn.cli_version = parsed.version;
     } else {
-      // text-bearing assistant
       if (pending === null) {
         log.warn("orphan_assistant", { session_id });
         markSafeThrough(lineEndOffset);
       } else {
-        // A segment's text stays within one event's budget: cut before the
-        // record that would take it past, as a full window cuts.
         if (
           pending.textChars > 0 &&
           pending.textChars + parsed.text.length > MAX_SEGMENT_TEXT_CHARS
@@ -816,7 +771,6 @@ export async function extractClaudeCodeTurns(
         if (parsed.version !== undefined)
           pending.turn.cli_version ??= parsed.version;
         if (parsed.isEndTurn) {
-          // stop_reason=end_turn — assistant is done; close the cluster now.
           emitPending(pending, lineEndOffset);
           pending = null;
           markSafeThrough(lineEndOffset);
@@ -861,15 +815,11 @@ export async function extractClaudeCodeTurns(
 function matchToolCalls(
   uses: ParsedToolUse[],
   results: ParsedToolResult[],
-): { calls: ToolCall[]; total: number; truncated: boolean } {
+): ToolCall[] {
   const resultById = new Map<string, ParsedToolResult>();
   for (const r of results) resultById.set(r.tool_use_id, r);
-  const total = uses.length;
-  const truncated = total > MAX_TOOL_CALLS_PER_TURN;
-  const cap = truncated ? MAX_TOOL_CALLS_PER_TURN : total;
   const calls: ToolCall[] = [];
-  for (let i = 0; i < cap; i++) {
-    const u = uses[i]!;
+  for (const u of uses) {
     const r = resultById.get(u.id);
     let argsRaw: string | undefined;
     if (u.input != null) {
@@ -885,7 +835,7 @@ function matchToolCalls(
       }),
     );
   }
-  return { calls, total, truncated };
+  return calls;
 }
 
 export interface ClaudeCodeExtractorOptions {
@@ -900,7 +850,6 @@ interface ClaudeCodeOffsetEntry {
   page_start?: ClaudeCodePageStart;
   raw_fallback?: JsonlRawFallback;
   open_turn?: ClaudeCodeOpenTurn;
-  /** The timestamp of the last event stored from this file. */
   last_timestamp?: string;
 }
 
@@ -911,7 +860,6 @@ interface ClaudeCodePageStart {
   open_turn?: ClaudeCodeOpenTurn;
 }
 
-/** The parts of a checkpoint that describe what is open at its offset. */
 function openState(
   entry: ClaudeCodePageStart | undefined,
 ): Pick<ClaudeCodeOffsetEntry, "raw_fallback" | "open_turn"> {
@@ -1240,10 +1188,8 @@ export async function startClaudeCodeExtractor(
         durable_boundary: retryAtDurable,
       });
     }
-    // Keep the catch path aligned with the checkpoint that actually reached
-    // storage. A snapshot wrapper can reject during its post-operation check
-    // after saveCheckpoint has already committed, so `cur` is not necessarily
-    // the latest durable boundary by the time control reaches the catch.
+    // A snapshot wrapper can reject after saveCheckpoint has already committed,
+    // so `cur` is not necessarily the latest durable boundary in the catch.
     let latestDurableEntry = cur;
     let latestDurableInspection = sourceAtResume;
     // A checkpoint that still names an inflight page was interrupted while
@@ -1352,10 +1298,6 @@ export async function startClaudeCodeExtractor(
           metadata["files_referenced"] = turn.files_referenced;
         if (turn.tool_calls !== undefined)
           metadata["tool_calls"] = turn.tool_calls;
-        if (turn.tool_call_total !== undefined)
-          metadata["tool_call_total"] = turn.tool_call_total;
-        if (turn.tool_calls_truncated === true)
-          metadata["tool_calls_truncated"] = true;
         if (turn.thinking !== undefined) metadata["thinking"] = turn.thinking;
         if (turn.permission_mode !== undefined)
           metadata["permission_mode"] = turn.permission_mode;
@@ -1366,12 +1308,8 @@ export async function startClaudeCodeExtractor(
         if (gitState !== undefined) {
           metadata["git_state"] = gitState;
         } else if (turn.git_branch_jsonl !== undefined) {
-          // Stale (boot-scanned) turn: probe refused, but JSONL gitBranch is
-          // the branch the CC client recorded at turn time — strictly better
-          // provenance than nothing. Emit a partial GitState with fresh:false
-          // so consumers see a uniform shape with Codex's session_meta
-          // backfill. head_sha + dirty_count remain unrecoverable: CC JSONL
-          // doesn't record commit sha, and dirty status is point-in-time only.
+          // Stale turn: the probe refused, but the JSONL gitBranch was recorded at
+          // turn time. head_sha and dirty_count are unrecoverable.
           metadata["git_state"] = {
             captured_at: turn.timestamp,
             fresh: false,
@@ -1423,9 +1361,8 @@ export async function startClaudeCodeExtractor(
         } else {
           log.warn("candidate_rejected", { reason: result.reason, path });
         }
-        // Checkpoint each processed turn so a later mid-batch failure resumes
-        // after durable work instead of replaying the whole batch. A segment
-        // is durable once its last part is.
+        // Checkpoint each processed turn so a mid-batch failure resumes after
+        // durable work. A segment is durable once its last part is.
         if (turn.parts_after !== undefined) continue;
         const checkpoint: ClaudeCodeOffsetEntry = {
           offset: turn.byte_offset,

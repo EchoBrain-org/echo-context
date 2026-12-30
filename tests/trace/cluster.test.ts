@@ -82,7 +82,6 @@ describe('buildGraph + connectedComponents', () => {
     const g = buildGraph([a, b], 4);
     expect(g.edges).toEqual([]);
     const cs = connectedComponents(g);
-    // disjoint → 2 clusters
     expect(cs).toHaveLength(2);
   });
 
@@ -288,7 +287,7 @@ describe('filterRedundantEdges (V1.5 trace edge-filter)', () => {
     ]);
     const out = filterRedundantEdges([e]);
     expect(out).toHaveLength(1);
-    expect(out[0]!.artifact_ids).toEqual(e.artifact_ids); // full retention
+    expect(out[0]!.artifact_ids).toEqual(e.artifact_ids);
   });
 
   it('keeps edges whose artifact type is unknown — generalizability default', () => {

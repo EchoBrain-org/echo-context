@@ -45,10 +45,8 @@ export interface AtomicWriteOpts {
 let __testTempHook: ((tempPath: string) => void) | undefined;
 
 /**
- * Test-only: register a hook called with each temp filename atomicWrite uses
- * (before the rename). Production code MUST NOT call this. Pass undefined to
- * clear. The hook is invoked synchronously before rename(); any throw escapes
- * to the caller. Used by the unique-temp pin test in AC9.
+ * Test-only: hook called with each temp filename before the rename. Pass
+ * undefined to clear.
  */
 export function __setAtomicWriteTestHook(
   hook: ((tempPath: string) => void) | undefined,

@@ -1,12 +1,5 @@
-// 113 AC3 — generalized append-order seam (`iterateAtomsByAppendOrder` +
-// `getCurrentSequence`) backend parity for SqliteStorage + MemoryStorage:
-//   - sequence_id monotonicity across all sources
-//   - half-open sinceSeq boundary (includes k, excludes k-1)
-//   - sinceSeq omitted starts at 1
-//   - optional sourcePrefixes filter
-//   - generalized watermark (max over in-scope; 0 on empty store)
-//   - cursor durability across SQLite close+reopen (no rowid renumber)
-//   - SQLite and Memory yield identical sequences for the same append order
+// Parity of iterateAtomsByAppendOrder and getCurrentSequence across
+// SqliteStorage and MemoryStorage.
 
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -80,12 +73,12 @@ for (const backend of backends()) {
           ids.push(await s.append({ source: 'fs:/x', timestamp: TS, content: `atom-${i}` }));
         }
         const all = await s.iterateAtomsByAppendOrder();
-        expect(all.map((r) => r.id)).toEqual(ids); // omitted sinceSeq == from 1
+        expect(all.map((r) => r.id)).toEqual(ids);
         const thirdSeq = all[2]!.sequence_id;
         const fromThird = await s.iterateAtomsByAppendOrder({ sinceSeq: thirdSeq });
-        expect(fromThird.map((r) => r.id)).toEqual(ids.slice(2)); // includes k
+        expect(fromThird.map((r) => r.id)).toEqual(ids.slice(2));
         const afterThird = await s.iterateAtomsByAppendOrder({ sinceSeq: thirdSeq + 1 });
-        expect(afterThird.map((r) => r.id)).toEqual(ids.slice(3)); // excludes k
+        expect(afterThird.map((r) => r.id)).toEqual(ids.slice(3));
       } finally {
         close(s);
       }
@@ -125,10 +118,8 @@ for (const backend of backends()) {
         const all = await s.iterateAtomsByAppendOrder();
         const globalMax = all.reduce((acc, r) => Math.max(acc, r.sequence_id), 0);
         expect(await s.getCurrentSequence()).toBe(globalMax);
-        // Scoped watermark: max over just the derived atom (the last append).
         const derivedSeq = all.find((r) => r.id === derivedId)!.sequence_id;
         expect(await s.getCurrentSequence({ sourcePrefixes: ['derived:'] })).toBe(derivedSeq);
-        // A scope with no atoms → 0.
         expect(await s.getCurrentSequence({ sourcePrefixes: ['api:granola'] })).toBe(0);
       } finally {
         close(s);
@@ -169,10 +160,9 @@ describe('113 AC3 — SQLite/Memory produce identical sequences for the same app
       }
       const memRows = await mem.iterateAtomsByAppendOrder();
       const sqlRows = await sql.iterateAtomsByAppendOrder();
-      // Same content order (ids are random per-append, so compare by content).
+      // Ids are random per append, so compare by content.
       expect(memRows.map((r) => r.content)).toEqual(['a', 'b', 'c', 'd']);
       expect(sqlRows.map((r) => r.content)).toEqual(['a', 'b', 'c', 'd']);
-      // sequence_ids strictly increasing in the same positions on both backends.
       for (let i = 1; i < memRows.length; i++) {
         expect(memRows[i]!.sequence_id).toBeGreaterThan(memRows[i - 1]!.sequence_id);
         expect(sqlRows[i]!.sequence_id).toBeGreaterThan(sqlRows[i - 1]!.sequence_id);

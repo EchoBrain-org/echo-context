@@ -1,19 +1,5 @@
-// Item 037 / AC3-AC6: shared `repo_path` parameter validation + normalization
-// for the retrieval tools (`search_memories`, `find_clusters` /
-// `recent_work_context`, `wait_for_new_turns`, `echo_resolve_mru`).
-// Centralised here so a future tightening of the contract (e.g. symlink
-// resolution, Windows path canonicalisation, multi-root workspace handling)
-// touches one file instead of four.
-//
-// Two concerns separated:
-//   - validation: caller passed a non-absolute string → throw a clear
-//     `<tool>: repo_path must be absolute` Error. The MCP envelope handler
-//     converts this to `isError: true` per the consistent error-prefix
-//     pattern across retrieval tools.
-//   - resolution: preserve the normalized caller path for query echoes and
-//     legacy git-source fallback, while deriving metadata.project_key through
-//     the same realpath/case/project-root semantics used at capture time.
-//
+// Shared `repo_path` validation and resolution for the retrieval tools.
+
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute, normalize as pathNormalize } from 'node:path';
 import {
@@ -42,9 +28,8 @@ export interface ResolvedRepoPath {
   legacy_project_roots: readonly string[];
 }
 
-/** Resolve an existing project path exactly as capture does. Non-existent
- * paths retain the historical structural key so stored legacy/test fixtures
- * remain queryable without turning a missing path into an I/O failure. */
+/** Resolves an existing project path the way capture does. A path that does not exist
+ * keeps its structural key instead of failing. */
 export async function resolveRepoPath(p: string): Promise<ResolvedRepoPath> {
   const normalizedPath = normaliseRepoPath(p);
   let canonicalRoot = normalizedPath;
@@ -54,14 +39,12 @@ export async function resolveRepoPath(p: string): Promise<ResolvedRepoPath> {
       canonicalRoot = await resolveCanonicalRoot(normalizedPath);
     }
   } catch {
-    // A repo may be historical, offline, or represented by a synthetic test
-    // fixture. Preserve the old structural identity in that bounded fallback.
+    // Missing path: keep the structural identity.
   }
   let casePreservedRoot = canonicalRoot;
   try {
-    // canonicalRoot intentionally case-folds on case-insensitive filesystems.
-    // realpath recovers the directory spelling older repo_root/git:<path>
-    // rows may have stored before canonical identity existed.
+    // canonicalRoot case-folds on case-insensitive filesystems; realpath recovers the
+    // stored spelling.
     casePreservedRoot = normaliseRepoPath(await realpath(canonicalRoot));
   } catch {
     // Missing/offline paths retain their structural canonical identity.
@@ -78,12 +61,8 @@ export async function resolveRepoPath(p: string): Promise<ResolvedRepoPath> {
   };
 }
 
-/**
- * Throw a structured Error when `repo_path` is set but not absolute. The
- * message is prefixed with `<toolName>: ` so the existing MCP envelope
- * handlers recognise it and emit `isError: true` instead of a JSON-RPC
- * fault. `toolName` is the tool's snake_case identifier.
- */
+/** Throws when `repo_path` is not absolute. The `<toolName>: ` prefix is what the tool
+ * handlers match to return `isError`. */
 export function assertAbsoluteRepoPath(toolName: string, repo_path: string): void {
   if (!isAbsolute(repo_path)) {
     throw new Error(`${toolName}: repo_path must be absolute`);

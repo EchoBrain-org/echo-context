@@ -31,9 +31,9 @@ export function sha256Hex(input: string): string {
   return createHash('sha256').update(input, 'utf8').digest('hex');
 }
 
-/** A stored original is identified by where it ends in its source file (for
- * one record stored as several events, which of them it is; after a rewrite
- * of the file, which generation of it), whatever it says. The position stays out of the atom, so only its hash is carried. */
+/** A stored original is identified by where it ends in its source file, not
+ * by what it says. The position stays out of the atom; only its hash is
+ * carried. */
 export function buildProvenance(
   event: CaptureEvent,
   extractorVersion: string,
@@ -222,10 +222,6 @@ export function buildProjectRef(
   return project;
 }
 
-/** Caller passes `origin_url` extracted from its own metadata shape
- *  (claude-code: `meta.git_state.origin_url`; codex: `git.origin_url`).
- *  Centralizes the `repo_root === undefined → null` early return and the
- *  `repoArtifact` call so adapters don't reimplement either. */
 export function buildRepoArtifact(
   repo_root: string | undefined,
   origin_url: string | undefined,

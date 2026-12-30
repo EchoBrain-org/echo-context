@@ -45,19 +45,12 @@ import {
   preserveUndefinedProjectIdentityForJson,
 } from './project-filter.js';
 
-// 057a AC3 — monotonic insertion counter parallel to SQLite's rowid.
-// Stored alongside the event so iterateCoordAtomsByAppendOrder + the
-// MAX-watermark query both have a stable per-row sequence number that
-// survives reordering by query() (which sorts by timestamp DESC).
+// Insertion counter, the counterpart of SQLite's rowid.
 interface InternalEvent extends CaptureEvent {
   _seq: number;
 }
 
 function stripSeq(e: InternalEvent): CaptureEvent {
-  // Re-construct to drop `_seq` — the internal sequence counter is
-  // exposed only via iterateCoordAtomsByAppendOrder's typed
-  // CoordAtomIterationRecord shape. `query()` and `getByIds()` must
-  // return plain CaptureEvent so a deep-equal roundtrip test passes.
   const out: CaptureEvent = {
     id: e.id,
     source: e.source,
@@ -184,8 +177,6 @@ export class MemoryStorage implements Storage {
       filter?.exclude_metadata_surface !== undefined && filter.exclude_metadata_surface.length > 0
         ? new Set(filter.exclude_metadata_surface)
         : undefined;
-    // Parity with SqliteStorage: whitelist-validate at the entry of the
-    // function (throw before scanning events). Empty `{}` is a no-op.
     let metadataMatchEntries: Array<[string, string]> | undefined;
     if (filter?.metadata_match !== undefined) {
       const keys = Object.keys(filter.metadata_match);
@@ -203,11 +194,8 @@ export class MemoryStorage implements Storage {
       }
     }
 
-    // Filter first (full pass), then sort by (timestamp, id) in the requested
-    // order, then truncate. Sorting before truncation preserves "keep the
-    // newest N" semantics regardless of insertion order. Tie-break on `id`
-    // matches the sqlite adapter's `ORDER BY timestamp DESC, id DESC` (and
-    // ASC, ASC) — parallel directions, never mixed.
+    // Sort before truncating so a limit keeps the newest N. Ties break on `id`,
+    // matching the SQLite adapter's ordering.
     const filtered: InternalEvent[] = [];
     for (const event of this.events) {
       if (source !== undefined && !sourceEquals(event.source, source)) continue;
@@ -283,9 +271,6 @@ export class MemoryStorage implements Storage {
       throw new RangeError(`getByIds accepts at most ${STORAGE_GET_BY_IDS_MAX_IDS} ids`);
     }
     for (const id of ids) assertStorageDescriptorField('getByIds', 'id', id);
-    // Re-order by input `ids[]` so the order-preserving contract holds
-    // regardless of insertion order. Missing ids are silently dropped
-    // here; get_atoms surfaces them in atoms_missing_ids.
     const wanted = new Set(ids);
     const byId = new Map<EventId, InternalEvent>();
     for (const e of this.events) {
@@ -347,14 +332,7 @@ export class MemoryStorage implements Storage {
     };
   }
 
-  // 057a AC3 / 113 AC3 — durable append-order seam (parity with
-  // SqliteStorage). `_seq` is the insertion counter parallel to SQLite's
-  // rowid. The generic `iterateAtomsByAppendOrder` accepts an optional
-  // `sourcePrefixes` filter; the coord seam is `sourcePrefixes: ['coord:']`.
-
-  // Prefix match parallel to SqliteStorage's `source LIKE @prefix || '%'`.
-  // `undefined`/empty means "all sources". Empty-array parity matters: a
-  // caller passing `[]` matches nothing-specific → all, same as omitting it.
+  // Undefined or empty `prefixes` matches all sources.
   private matchesPrefixes(source: string, prefixes: readonly string[] | undefined): boolean {
     if (prefixes === undefined || prefixes.length === 0) return true;
     return prefixes.some((prefix) => source.startsWith(prefix));
@@ -373,13 +351,9 @@ export class MemoryStorage implements Storage {
       assertStorageDescriptorField('iterateAtomsByAppendOrder', 'source', prefix);
     }
     const out: AtomIterationRecord[] = [];
-    // Iterate in insertion order (this.events.push appends, so iteration
-    // order IS insertion order). Filter to matching sources with _seq >= sinceSeq.
     for (const e of this.events) {
       if (!this.matchesPrefixes(e.source, prefixes)) continue;
       if (e._seq < sinceSeq) continue;
-      // Strip the internal _seq from the surface CaptureEvent; re-expose
-      // as a top-level `sequence_id` field per the iteration contract.
       const publicEvent = stripSeq(e);
       out.push({ ...publicEvent, sequence_id: e._seq });
       if (out.length >= limit) break;

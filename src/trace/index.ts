@@ -64,14 +64,10 @@ export function buildRecentWorkContext(
 ): RecentWorkContextResponse {
   const sinceMs = Date.parse(query.since);
   const untilMs = Date.parse(query.until);
-  const limit = query.limit ?? 100;
   const windowHours = query.window_hours ?? DEFAULT_WINDOW_HOURS;
 
-  // 1. Normalize and filter to window
   const atoms: NormalizedContextEvent[] = [];
-  // Per-error-message counts; we dedupe and surface as warnings so a single bad
-  // event class (e.g., a malformed metadata field) doesn't spam thousands of
-  // identical warnings.
+  // Count per error message so one bad event class yields one warning.
   const errCounts = new Map<string, number>();
   for (const e of events) {
     let a: NormalizedContextEvent | null;
@@ -88,35 +84,26 @@ export function buildRecentWorkContext(
     if (t < sinceMs || t >= untilMs) continue;
     atoms.push(a);
   }
-  // Storage now defaults to DESC for "keep the newest N" semantics (item 021);
-  // the trace layer's window filtering and cluster determinism assume ascending
-  // order. Sort in-memory after normalization using compareByOccurredAt (the
-  // canonical sort defined below). Cost is bounded by the upstream overfetch
-  // cap (typically ≤ limit * STORAGE_OVERFETCH events).
+  // Storage returns newest first; window filtering and clustering assume
+  // ascending order.
   atoms.sort(compareByOccurredAt);
   const logicalProjection = projectLogicalTurns(atoms);
   const logicalAtoms = logicalProjection.atoms.sort(compareByOccurredAt);
   const atomsById = new Map(logicalAtoms.map((a) => [a.id, a]));
   const atomsTotalInWindow = logicalAtoms.length;
-  // Window-wide source_breakdown computed pre-truncate, so the consumer can
-  // see every source active in (since, until) even when limit drops the
-  // sibling cluster carrying that source. Cluster-level source_breakdown is
-  // unchanged. Item 029 — a Cursor-only sibling cluster was being dropped at
-  // default limit=20, hiding "cursor was active" from
-  // `cluster[rank=1].source_breakdown`.
+  // Computed before truncation, so the consumer sees every source active in
+  // the window even when its cluster is dropped by the limit.
   const windowSourceBreakdown = countByApp(logicalAtoms);
 
-  // 2. Graph + components over canonical logical turns.
   const graph = buildGraph(logicalAtoms, windowHours);
   const rawClusters = connectedComponents(graph);
 
-  // 3. Compute cluster fields. Hint resolution is thread-local: activity in
-  // another project/root thread cannot accidentally resolve this one.
+  // Hint resolution is thread-local: activity in another project or root
+  // thread cannot resolve this one.
   let clusters: Cluster[] = rawClusters.map((rc) =>
     deriveCluster(rc.atom_ids, rc.edges, atomsById),
   );
 
-  // 4. Filter by artifact_hint if provided
   if (query.artifact_hint !== undefined) {
     const hintKey = `${query.artifact_hint.provider}:${query.artifact_hint.type}:${query.artifact_hint.id}`;
     clusters = clusters.filter((c) => {
@@ -129,15 +116,14 @@ export function buildRecentWorkContext(
     });
   }
 
-  // 5-6. Rank, then truncate by atom limit (lowest-rank cluster atoms drop
-  // first). Grouped discovery pages the bounded storage window itself, so the
-  // ranked response limit is not applied there: it would make the groups it
-  // dropped unreachable.
+  // Grouped discovery pages the bounded storage window itself, so the ranked
+  // response limit is not applied there: it would make the groups it dropped
+  // unreachable.
   const clustersTotal = clusters.length;
   let returnedClusters = clusters;
   let didTruncate = false;
   if (mode === 'ranked') {
-    const page = truncate(rankAndAnnotate(clusters, atomsById, query), atomsById, limit);
+    const page = truncate(rankAndAnnotate(clusters, atomsById, query), atomsById, query.limit);
     didTruncate = page.didTruncate;
     // A partially retained cluster is a new membership set. Rebuild every
     // membership-derived field rather than leaving labels, hints, counts, time
@@ -153,7 +139,6 @@ export function buildRecentWorkContext(
       : page.clusters;
   }
 
-  // 7. Build atoms map (only those still referenced)
   const atomsMap: Record<string, NormalizedContextEvent> = {};
   for (const c of returnedClusters) {
     for (const id of c.atom_ids) {
@@ -164,11 +149,6 @@ export function buildRecentWorkContext(
   const atomsReturned = Object.keys(atomsMap).length;
 
   const warnings = buildWarnings(errCounts);
-  // Loud signal when truncation drops entire clusters — the structured
-  // `truncation.clusters_returned` vs `clusters_total` difference is easy for
-  // a consumer to miss, and the silently-lost cluster is exactly what the
-  // user was asking about more than half the time (see 2026-05-07 dogfooding
-  // 16:33 + Round 3 themes).
   const clustersDropped = clustersTotal - returnedClusters.length;
   if (clustersDropped > 0) {
     warnings.push(
@@ -339,17 +319,17 @@ interface TruncResult {
 function truncate(
   clusters: Cluster[],
   atomsById: Map<string, NormalizedContextEvent>,
-  limit: number,
+  limit: number | undefined,
 ): TruncResult {
   let total = 0;
   for (const c of clusters) total += c.atom_ids.length;
-  if (total <= limit) {
+  if (limit === undefined || total <= limit) {
     return { clusters, didTruncate: false };
   }
 
-  // Drop atoms from lowest-rank clusters first; if a cluster ends up empty, drop it.
-  // Within a cluster we drop by oldest atom first.
-  const reversed = [...clusters].reverse(); // lowest rank first
+  // Drop atoms from the lowest-ranked clusters first, oldest atom first; an
+  // emptied cluster is dropped.
+  const reversed = [...clusters].reverse();
   let toDrop = total - limit;
   const droppedFromCluster = new Map<string, Set<string>>();
   for (const c of reversed) {

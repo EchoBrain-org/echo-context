@@ -278,10 +278,8 @@ describe("extractClaudeCodeTurns (pure)", () => {
       true,
     );
     expect(turns.every((t) => t.byte_offset > 0)).toBe(true);
-    // Under cluster-pairing, newOffset = end of the last emitted turn's last
-    // contributing line, which is strictly less than fileSize because the
-    // trailing closing-user line is consumed but pending (no closing user
-    // after it).
+    // newOffset is the end of the last emitted turn's last line: the trailing
+    // user line is consumed but stays pending.
     const fixtureSize = readFileSync(fixturePath).length;
     expect(newOffset).toBeGreaterThan(0);
     expect(newOffset).toBeLessThan(fixtureSize);
@@ -295,7 +293,7 @@ describe("extractClaudeCodeTurns (pure)", () => {
       assistantText("s1", "a1", "thinking..."),
       assistantText("s1", "a2", "I see the issue"),
       assistantText("s1", "a3", "here is the fix"),
-      userText("s1", "u2", "thanks"), // closes the cluster
+      userText("s1", "u2", "thanks"),
     ]);
     const { turns } = await extractClaudeCodeTurns(path, 0);
     expect(turns).toHaveLength(1);
@@ -721,7 +719,7 @@ describe("extractClaudeCodeTurns (pure)", () => {
       assistantText("s1", "a1", "A1"),
       userText("s1", "u2", "Q2"),
       assistantText("s1", "a2", "A2"),
-      userText("s1", "u3", "Q3"), // closes the second cluster
+      userText("s1", "u3", "Q3"),
     ]);
 
     const { turns, newOffset } = await extractClaudeCodeTurns(path, 0);
@@ -735,7 +733,6 @@ describe("extractClaudeCodeTurns (pure)", () => {
 
   it("resumes from a prior newOffset and returns only newly-appended turns", async () => {
     const path = join(dir, "sess.jsonl");
-    // u2 closes cluster {u1, a1}; u2 stays pending until the next user arrives.
     writeJsonlFresh(path, [
       userText("s1", "u1", "Q1"),
       assistantText("s1", "a1", "A1"),
@@ -745,7 +742,6 @@ describe("extractClaudeCodeTurns (pure)", () => {
     expect(first.turns).toHaveLength(1);
     expect(first.turns[0]?.user_message).toBe("Q1");
 
-    // a2 attaches to pending u2; u3 closes that cluster.
     appendJsonl(path, [
       assistantText("s1", "a2", "A2"),
       userText("s1", "u3", "Q3"),
@@ -794,7 +790,7 @@ describe("extractClaudeCodeTurns (pure)", () => {
     writeJsonlFresh(path, [
       userText("s1", "u1", "Q1"),
       assistantText("s1", "a1", "A1"),
-      userText("s1", "u2", "Q2"), // closes {u1, a1}; u2 pending
+      userText("s1", "u2", "Q2"),
     ]);
     const first = await extractClaudeCodeTurns(path, 0);
     expect(first.turns).toHaveLength(1);
@@ -807,7 +803,6 @@ describe("extractClaudeCodeTurns (pure)", () => {
     expect(second.turns).toHaveLength(0);
     expect(second.newOffset).toBe(first.newOffset);
 
-    // Complete the partial line, then add a closing user.
     appendFileSync(path, "\n");
     appendFileSync(path, JSON.stringify(userText("s1", "u3", "Q3")) + "\n");
     const third = await extractClaudeCodeTurns(path, second.newOffset);
@@ -880,7 +875,6 @@ describe("extractClaudeCodeTurns (pure)", () => {
     });
     expect(first.newOffset).toBe(first.turns[0]!.byte_offset);
     expect(first.newOffset).toBe(first.readSnapshot!.through_offset);
-    // The open turn carried between passes is identity only, never text.
     expect(first.open).toMatchObject({ logical_turn_id: "u1" });
     const carried = JSON.stringify(first.open);
     expect(carried.length).toBeLessThan(1_000);
@@ -911,7 +905,6 @@ describe("extractClaudeCodeTurns (pure)", () => {
     const quietSince = new Date(Date.now() - 2 * JSONL_QUIET_MS);
     writeJsonlFresh(path, [userText("s1", "u1", "Q1")]);
     utimesSync(path, quietSince, quietSince);
-    // A prompt with no reply yet is not a segment, however quiet the file.
     expect(await extractClaudeCodeTurns(path, 0)).toMatchObject({
       turns: [],
       newOffset: 0,
@@ -921,7 +914,6 @@ describe("extractClaudeCodeTurns (pure)", () => {
       assistantText("s1", "a1", "first part"),
       assistantToolUse("s1", "a2"),
     ]);
-    // Fresh writes: the turn may still be growing, so nothing is stored.
     expect(await extractClaudeCodeTurns(path, 0)).toMatchObject({
       turns: [],
       newOffset: 0,
@@ -945,7 +937,6 @@ describe("extractClaudeCodeTurns (pure)", () => {
       pending_tools: [{ id: "t1", name: "Bash" }],
     });
 
-    // Nothing new: the stored segment is not stored again.
     expect(
       await extractClaudeCodeTurns(path, quiet.newOffset, {
         open: quiet.open!,
@@ -965,7 +956,6 @@ describe("extractClaudeCodeTurns (pure)", () => {
       assistant_message: "second part",
       logical_turn_id: "u1",
       repo_root: "/Users/x/proj",
-      // The result of the tool call the first segment stored.
       tool_calls: [{ name: "Bash", call_id: "t1", output: "ok" }],
     });
     expect(rest.open).toBeUndefined();
@@ -1117,7 +1107,7 @@ describe("extractClaudeCodeTurns (pure)", () => {
       assistantText("s1", "a1", "orphan"),
       userText("s1", "u1", "Q1"),
       assistantText("s1", "a2", "A1"),
-      userText("s1", "u2", "Q2"), // closes the cluster
+      userText("s1", "u2", "Q2"),
     ]);
     const { turns } = await extractClaudeCodeTurns(path, 0);
     expect(turns).toHaveLength(1);
@@ -1132,7 +1122,7 @@ describe("extractClaudeCodeTurns (pure)", () => {
       JSON.stringify(userText("s1", "u1", "Q1")),
       "{not valid json",
       JSON.stringify(assistantText("s1", "a1", "A1")),
-      JSON.stringify(userText("s1", "u2", "Q2")), // closes the cluster
+      JSON.stringify(userText("s1", "u2", "Q2")),
     ];
     writeFileSync(path, lines.join("\n") + "\n");
     const { turns } = await extractClaudeCodeTurns(path, 0);
@@ -1143,14 +1133,12 @@ describe("extractClaudeCodeTurns (pure)", () => {
 
   it("byte_offset on emitted turn equals the offset just past the last assistant line in the cluster", async () => {
     const path = join(dir, "sess.jsonl");
-    // Compute the offset that should match: end of the assistant line, before
-    // the closing user line is appended.
     writeJsonlFresh(path, [
       userText("s1", "u1", "Q1"),
       assistantText("s1", "a1", "A1"),
     ]);
     const offsetAtEndOfAssistant = readFileSync(path).length;
-    appendJsonl(path, [userText("s1", "u2", "Q2")]); // closes the cluster
+    appendJsonl(path, [userText("s1", "u2", "Q2")]);
     const { turns } = await extractClaudeCodeTurns(path, 0);
     expect(turns[0]?.byte_offset).toBe(offsetAtEndOfAssistant);
   });
@@ -1162,7 +1150,7 @@ describe("extractClaudeCodeTurns (pure)", () => {
       assistantToolUse("s1", "a1"),
       userToolResult("s1", "u2"),
       assistantText("s1", "a2", "tool-mediated answer"),
-      userText("s1", "u3", "Q3"), // closes the cluster
+      userText("s1", "u3", "Q3"),
     ]);
     const { turns } = await extractClaudeCodeTurns(path, 0);
     expect(turns).toHaveLength(1);
@@ -1191,8 +1179,6 @@ describe("extractClaudeCodeTurns (pure)", () => {
     expect(r.turns).toHaveLength(0);
     expect(r.newOffset).toBe(fileSize);
   });
-
-  // ─── Tier-3 metadata: tool_calls, thinking ────────────────────────────────
 
   it("extracts tool_calls with name + args + output, matching by tool_use_id", async () => {
     const path = join(dir, "sess.jsonl");
@@ -1385,8 +1371,6 @@ describe("extractClaudeCodeTurns (pure)", () => {
     expect(r.turns[0]?.thinking).toContain("pondering");
   });
 
-  // ─── Per-line CC metadata (gitBranch / permissionMode / version / model) ──
-
   it("surfaces gitBranch, permissionMode, version, and model from JSONL lines", async () => {
     const path = join(dir, "sess.jsonl");
     const ts = "2026-04-30T10:00:00Z";
@@ -1450,19 +1434,17 @@ describe("extractClaudeCodeTurns (pure)", () => {
     expect(r.turns[0]?.model).toBeUndefined();
   });
 
-  // ─── Tool-call overflow accounting ────────────────────────────────────────
-
-  it("emits tool_call_total + tool_calls_truncated when uses exceed MAX_TOOL_CALLS_PER_TURN", async () => {
+  it("keeps every tool call of a turn with its args and output whole", async () => {
     const path = join(dir, "sess.jsonl");
     const ts = "2026-04-30T10:00:00Z";
     const sessionId = "s1";
     const cwd = "/Users/x/proj";
-    // 60 tool_use blocks in one assistant message — over the 50 cap.
+    const output = "o".repeat(100_000);
     const toolUses = Array.from({ length: 60 }, (_, i) => ({
       type: "tool_use" as const,
       id: `tu_${i}`,
       name: "Bash",
-      input: { command: `echo ${i}` },
+      input: { command: `echo ${i} ${"a".repeat(10_000)}` },
     }));
     const lines = [
       {
@@ -1479,6 +1461,19 @@ describe("extractClaudeCodeTurns (pure)", () => {
         cwd,
         message: { role: "assistant", content: toolUses },
         uuid: "a1",
+        timestamp: ts,
+      },
+      {
+        type: "user",
+        sessionId,
+        cwd,
+        message: {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "tu_59", content: output },
+          ],
+        },
+        uuid: "r1",
         timestamp: ts,
       },
       {
@@ -1504,63 +1499,13 @@ describe("extractClaudeCodeTurns (pure)", () => {
     writeFileSync(path, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
     const r = await extractClaudeCodeTurns(path, 0);
     expect(r.turns).toHaveLength(1);
-    expect(r.turns[0]?.tool_calls).toHaveLength(50);
-    expect(r.turns[0]?.tool_call_total).toBe(60);
-    expect(r.turns[0]?.tool_calls_truncated).toBe(true);
-  });
-
-  it("emits tool_call_total without truncated flag when at or under the cap", async () => {
-    const path = join(dir, "sess.jsonl");
-    const ts = "2026-04-30T10:00:00Z";
-    const sessionId = "s1";
-    const cwd = "/Users/x/proj";
-    const toolUses = Array.from({ length: 3 }, (_, i) => ({
-      type: "tool_use" as const,
-      id: `tu_${i}`,
+    expect(r.turns[0]?.tool_calls).toHaveLength(60);
+    expect(r.turns[0]?.tool_calls?.[59]).toEqual({
       name: "Bash",
-      input: { command: `echo ${i}` },
-    }));
-    const lines = [
-      {
-        type: "user",
-        sessionId,
-        cwd,
-        message: { role: "user", content: "go" },
-        uuid: "u1",
-        timestamp: ts,
-      },
-      {
-        type: "assistant",
-        sessionId,
-        cwd,
-        message: { role: "assistant", content: toolUses },
-        uuid: "a1",
-        timestamp: ts,
-      },
-      {
-        type: "assistant",
-        sessionId,
-        cwd,
-        message: {
-          role: "assistant",
-          content: [{ type: "text", text: "done" }],
-        },
-        uuid: "a2",
-        timestamp: ts,
-      },
-      {
-        type: "user",
-        sessionId,
-        cwd,
-        message: { role: "user", content: "next" },
-        uuid: "u2",
-        timestamp: ts,
-      },
-    ];
-    writeFileSync(path, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
-    const r = await extractClaudeCodeTurns(path, 0);
-    expect(r.turns[0]?.tool_call_total).toBe(3);
-    expect(r.turns[0]?.tool_calls_truncated).toBeUndefined();
+      call_id: "tu_59",
+      args: JSON.stringify({ command: `echo 59 ${"a".repeat(10_000)}` }),
+      output,
+    });
   });
 });
 
@@ -1614,6 +1559,66 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     expect(events[0]!.source).toBe(`fs:${path}`);
   });
 
+  it("shortens only the longest tool args of a turn that storage's event budget would reject, and reads on", async () => {
+    const path = join(projDir, "heavy-args.jsonl");
+    // A quote takes two bytes in the session file and four in a stored
+    // event, so this record fits the read window and its event would not
+    // fit storage.
+    const heavy = '"'.repeat(1_500_000);
+    const output = "o".repeat(100_000);
+    writeJsonlFresh(path, [
+      userText("s1", "u1", "Q1", "2026-04-30T10:00:00Z"),
+      {
+        type: "assistant",
+        sessionId: "s1",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "t1", name: "Write", input: { content: heavy } },
+            { type: "tool_use", id: "t2", name: "Bash", input: { command: "ls" } },
+          ],
+        },
+        uuid: "a1",
+        timestamp: "2026-04-30T10:00:01Z",
+      },
+      {
+        type: "user",
+        sessionId: "s1",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "t2", content: output }],
+        },
+        uuid: "r1",
+        timestamp: "2026-04-30T10:00:02Z",
+      },
+      assistantEndTurn("s1", "a2", "A1", "2026-04-30T10:00:03Z"),
+      userText("s1", "u2", "Q2", "2026-04-30T10:00:04Z"),
+      assistantEndTurn("s1", "a3", "A2", "2026-04-30T10:00:05Z"),
+    ]);
+
+    handle = await startClaudeCodeExtractor(storage, { projectsPrefix });
+    await handle.initialCatchUp;
+
+    const events = await storage.query({ order: "asc" });
+    expect(events.map((event) => event.content)).toEqual([
+      "USER: Q1\n\nASSISTANT: A1",
+      "USER: Q2\n\nASSISTANT: A2",
+    ]);
+    const calls = events[0]!.metadata!["tool_calls"] as {
+      args: string;
+      output?: string;
+    }[];
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.args).toMatch(
+      /^\{"content":"(\\")+\\?\n\[…truncated; \d+ chars dropped\]$/,
+    );
+    expect(calls[0]!.args.length).toBeGreaterThan(2_000_000);
+    expect(calls[1]).toMatchObject({
+      args: JSON.stringify({ command: "ls" }),
+      output,
+    });
+  });
+
   it("stores a turn whose text nearly fills the read window as events storage accepts, exactly once across a crash between them", async () => {
     const path = join(projDir, "window-of-text.jsonl");
     const lines = (answer: string) =>
@@ -1629,7 +1634,6 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
       MAX_JSONL_READ_BYTES - 10 - Buffer.byteLength(lines("")),
     );
     writeFileSync(path, lines(answer));
-    // Storage's own order, by timestamp: the order a reader gets.
     const stored = () => flaky.query({ order: "asc", limit: 500 });
     const checkpointOf = () =>
       flaky.getCaptureCheckpoint({ extractor: "claude_code", resource: path });
@@ -1648,7 +1652,6 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
       "USER: q\n\nASSISTANT: ",
       "USER: \n\nASSISTANT: xxx",
     ]);
-    // The prompt's segment is durable; the reply's is not until its last part.
     expect((await checkpointOf())?.position).toBe(
       Buffer.byteLength(lines("").split("\n")[0]!) + 1,
     );
@@ -1749,7 +1752,6 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     const activeCheckpoint = await checkpointOf();
     expect(activeCheckpoint?.position).toBe(firstSegmentEnd);
     expect(activeCheckpoint?.state).not.toHaveProperty("jsonl_raw_fallback");
-    // The open turn rides in the checkpoint as identity, never as text.
     expect(activeCheckpoint?.state["jsonl_open_turn"]).toMatchObject({
       logical_turn_id: "u1",
     });
@@ -1954,7 +1956,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     writeJsonlFresh(path, [
       userText("s1", "u1", "Q1"),
       assistantText("s1", "a1", "A1"),
-      userText("s1", "u2", "Q2"), // closes the cluster
+      userText("s1", "u2", "Q2"),
     ]);
     await waitFor(async () => (await storage.count()) >= 1);
 
@@ -2505,8 +2507,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
 
     const events = await storage.query({ order: "asc" });
     expect(events).toHaveLength(3);
-    // Item 025: deterministic id-ASC tie-break on same-ms timestamps means we
-    // can no longer assume events[i] follows turn_index. Index by turn_index.
+    // Same-ms timestamps tie-break on id, so index by turn_index.
     const byTurn = new Map(
       events.map((e) => [
         (e.metadata as Record<string, unknown>)["turn_index"] as number,
@@ -2550,7 +2551,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     appendJsonl(path, [
       userText("s1", "u2", "Q2"),
       assistantText("s1", "a2", "A2"),
-      userText("s1", "u3", "Q3"), // closes the second cluster
+      userText("s1", "u3", "Q3"),
     ]);
     await waitFor(async () => (await storage.count()) >= 2);
 
@@ -2562,30 +2563,21 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
   });
 
   it("processes pre-existing JSONL files at boot (catches subagent files written before daemon start)", async () => {
-    // Create a subagent JSONL BEFORE the extractor starts. Subagent JSONLs
-    // are short-lived: written-then-closed by a transient run, so they often
-    // see zero `change` events after their initial write. With the
-    // ignoreInitial:true watcher and offset-map backfill that only knows
-    // about files already in storage, these files get silently skipped
-    // forever on daemon boot — empirically observed in echo.db (0 parsed
-    // turns from 69 distinct subagent files).
+    // Subagent JSONLs are written then closed by a transient run, so they often
+    // see no `change` event after their initial write.
     const subagentsDir = join(projDir, "session-abc", "subagents");
     mkdirSync(subagentsDir, { recursive: true });
     const subagentPath = join(subagentsDir, "agent-xyz.jsonl");
-    // Subagent JSONL with a closing user line — the cluster-pairing pattern
-    // requires the next user to close a pending cluster. Real subagent files
-    // ending on a final assistant text are a known followup gap.
+    // The closing user line is needed: the next user closes a pending cluster.
     writeJsonlFresh(subagentPath, [
       userText("subagent-xyz", "u1", "Q1"),
       assistantText("subagent-xyz", "a1", "A1"),
       userText("subagent-xyz", "u2", "Q2"),
     ]);
 
-    // Start the extractor AFTER the file already exists.
+    // Start the extractor after the file already exists.
     handle = await startClaudeCodeExtractor(storage, { projectsPrefix });
 
-    // Don't write any further changes — the file is frozen, like a finished
-    // subagent run.
     await waitFor(async () => (await storage.count()) >= 1);
 
     const events = await storage.query({ order: "asc" });
@@ -2597,18 +2589,12 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
   it("captures turns from subagent JSONLs created mid-session in a nested subdir", async () => {
     handle = await startClaudeCodeExtractor(storage, { projectsPrefix });
 
-    // Subagent layout per real Claude Code:
-    //   <project>/<session-id>/subagents/agent-<id>.jsonl
-    // The session dir + subagents dir are both created mid-session, AFTER the
-    // watcher started. This tests that chokidar's recursive watch picks up
-    // new subdirectories created after watcher start.
+    // Subagent layout: <project>/<session-id>/subagents/agent-<id>.jsonl. Both
+    // directories are created after the watcher started.
     const sessionDir = join(projDir, "session-abc");
     const subagentsDir = join(sessionDir, "subagents");
     mkdirSync(subagentsDir, { recursive: true });
 
-    // No grace period — write the file immediately after creating the dir,
-    // matching how Claude Code spawns a subagent and writes its first
-    // message in the same tick.
     const path = join(subagentsDir, "agent-xyz.jsonl");
     writeJsonlFresh(path, [
       userText("subagent-xyz", "u1", "Q1"),
@@ -2728,9 +2714,6 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
   });
 
   it("does not re-append already-stored turns when a mid-batch append throws (per-turn offset checkpoint)", async () => {
-    // Bug A: turns are appended one-by-one but the offset map was only
-    // persisted after the loop. A throw on turn 2 left the offset at the
-    // pre-batch position, so the next change event re-appended turn 1.
     const flaky = new MidBatchFailingStorage("ASSISTANT: A2");
     handle = await startClaudeCodeExtractor(flaky, { projectsPrefix });
     const path = join(projDir, "sess.jsonl");
@@ -2745,11 +2728,9 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
       userText("s1", "u3", "Q3"),
     ]);
 
-    // Turn 1 lands; turn 2 throws mid-batch and surfaces as handler_error.
     await waitFor(async () => (await flaky.count()) >= 1);
     await waitFor(() => captured.writes.join("").includes("handler_error"));
 
-    // A later append triggers the next handler run; appends now succeed.
     appendJsonl(path, [
       assistantText("s1", "a3", "A3"),
       userText("s1", "u4", "Q4"),

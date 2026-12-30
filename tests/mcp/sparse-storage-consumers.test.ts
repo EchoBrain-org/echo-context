@@ -1,9 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  CLUSTER_MAX_DELAYED_STORAGE_SCAN_WINDOWS,
   CLUSTER_MAX_RAW_OBSERVATIONS,
   CLUSTER_MAX_RAW_STORED_BYTES,
-  CLUSTER_MAX_STORAGE_SCAN_WINDOWS,
   getRecentWorkContext,
 } from '../../src/mcp/internal/cluster-engine.js';
 import { echoResolveMru } from '../../src/mcp/tools/echo-resolve-mru.js';
@@ -156,19 +154,39 @@ describe('bounded sparse-scan MCP consumers', () => {
 
     const result = await echoResolveMru(storage, { sources: [source] });
     expect(result.sources[source]?.source).toBe(source);
-    expect(result.warnings).toEqual([]);
     expect(storage.queryCalls).toBe(2);
   });
 
-  it('echo_resolve_mru returns a bounded warning when every continuation is sparse', async () => {
-    const storage = new SparseWindowStorage(99, {
-      timestamp: '2026-05-09T10:00:00.000Z',
+  it('echo_resolve_mru scans every sparse window to the end of the ledger', async () => {
+    const source = 'fs:/sessions/old.jsonl';
+    const storage = new SparseWindowStorage(20, {
+      timestamp: '2026-05-10T00:00:00.000Z',
       id: 'resume',
     });
-    const result = await echoResolveMru(storage, { sources: ['fs:/missing'] });
+    await storage.append({
+      source,
+      timestamp: '2026-05-09T10:00:00.000Z',
+      content: 'match behind twenty sparse windows',
+    });
+
+    const result = await echoResolveMru(storage, { sources: [source, 'fs:/missing'] });
+    expect(result.sources[source]?.source).toBe(source);
     expect(result.sources['fs:/missing']).toBeNull();
-    expect(result.warnings.join('\n')).toMatch(/bounded storage scan exhausted/);
-    expect(storage.queryCalls).toBe(4);
+    expect(result).not.toHaveProperty('warnings');
+  });
+
+  it('echo_resolve_mru stops between windows when the request is cancelled', async () => {
+    const storage = new SparseWindowStorage(20, {
+      timestamp: '2026-05-10T00:00:00.000Z',
+      id: 'resume',
+    });
+    const cancel = new AbortController();
+    cancel.abort(new Error('cancelled by client'));
+
+    await expect(
+      echoResolveMru(storage, { sources: ['fs:/missing'] }, cancel.signal),
+    ).rejects.toThrow('cancelled by client');
+    expect(storage.queryCalls).toBe(1);
   });
 
   it('wait_for_new_turns resumes ascending from the scan cursor without restarting since', async () => {
@@ -193,19 +211,26 @@ describe('bounded sparse-scan MCP consumers', () => {
     expect(storage.queryCalls).toBe(2);
   });
 
-  it('wait_for_new_turns stops after finite windows and returns an advisory', async () => {
-    const storage = new SparseWindowStorage(99, {
+  it('wait_for_new_turns scans every sparse window to the end of the ledger', async () => {
+    const source = 'fs:/session.jsonl';
+    const storage = new SparseWindowStorage(20, {
       timestamp: '2026-05-09T10:00:30.000Z',
       id: 'resume',
     });
-    const result = await waitForNewTurns(storage, {
-      sources: ['fs:/missing'],
-      since: '2026-05-09T10:00:00.000Z',
-      timeout: 30,
+    const id = await storage.append({
+      source,
+      timestamp: '2026-05-09T10:01:00.000Z',
+      content: 'match behind twenty sparse windows',
     });
-    expect(result.timed_out).toBe(true);
-    expect(result.warnings.join('\n')).toMatch(/bounded storage scan exhausted/);
-    expect(storage.queryCalls).toBe(4);
+
+    const result = await waitForNewTurns(storage, {
+      sources: [source],
+      since: '2026-05-09T10:00:00.000Z',
+      timeout: 0,
+    });
+    expect(result.turn_ids).toEqual([id]);
+    expect(result.warnings).toEqual([]);
+    expect(storage.queryCalls).toBe(21);
   });
 
   it('cluster discovery resumes descending sparse windows in-call', async () => {
@@ -223,23 +248,50 @@ describe('bounded sparse-scan MCP consumers', () => {
       since: '2026-05-09T00:00:00.000Z',
       until: '2026-05-11T00:00:00.000Z',
     });
-    expect(result.warnings.some((warning) => warning.includes('STORAGE_SCAN_BUDGET'))).toBe(false);
+    expect(result.truncation.truncated).toBe(false);
     // One sparse continuation + the successful on-time page + one empty
     // delayed-observation recovery page.
     expect(storage.queryCalls).toBe(3);
   });
 
-  it('cluster discovery returns partial shape plus a finite-scan warning', async () => {
-    const storage = new SparseWindowStorage(99, {
+  it('cluster discovery scans every sparse window to the end of the range', async () => {
+    const storage = new SparseWindowStorage(20, {
       timestamp: '2026-05-10T00:00:00.000Z',
       id: 'resume',
     });
+    const id = await storage.append(
+      codexTurn({ logicalId: 'behind-sparse-windows', timestamp: '2026-05-09T10:00:00.000Z' }),
+    );
+
     const result = await getRecentWorkContext(storage, {
       since: '2026-05-09T00:00:00.000Z',
       until: '2026-05-11T00:00:00.000Z',
     });
-    expect(result.warnings.join('\n')).toMatch(/STORAGE_SCAN_BUDGET/);
-    expect(storage.queryCalls).toBe(CLUSTER_MAX_STORAGE_SCAN_WINDOWS);
+    expect(Object.keys(result.atoms)).toEqual([id]);
+    expect(result.truncation.truncated).toBe(false);
+    expect(result.warnings).toEqual([]);
+    // Twenty sparse continuations, the on-time page, and one empty delayed page.
+    expect(storage.queryCalls).toBe(22);
+  });
+
+  it('cluster discovery stops between windows when the request is cancelled', async () => {
+    const storage = new SparseWindowStorage(20, {
+      timestamp: '2026-05-10T00:00:00.000Z',
+      id: 'resume',
+    });
+    const cancel = new AbortController();
+    cancel.abort(new Error('cancelled by client'));
+
+    await expect(
+      getRecentWorkContext(
+        storage,
+        { since: '2026-05-09T00:00:00.000Z', until: '2026-05-11T00:00:00.000Z' },
+        new Date(),
+        'ranked',
+        cancel.signal,
+      ),
+    ).rejects.toThrow('cancelled by client');
+    expect(storage.queryCalls).toBe(1);
   });
 
   it('compares logical occurrence bounds as instants when callers use timezone offsets', async () => {
@@ -373,7 +425,7 @@ describe('bounded sparse-scan MCP consumers', () => {
     );
     // Ten malformed rows fill the first page but cannot satisfy the logical
     // target; the valid older row requires a second indexed query. The final
-    // empty query is the bounded delayed-observation lane.
+    // empty query is the delayed-observation lane.
     expect(storage.queryCalls).toBe(3);
   });
 
@@ -526,12 +578,9 @@ describe('bounded sparse-scan MCP consumers', () => {
     expect(returnedIds.filter((id) => id === targetId)).toHaveLength(1);
     expect(result.result_caps.atoms_total_in_window).toBe(1);
     expect(result.result_caps.truncated).toBe(true);
-    expect(result.warnings.join('\n')).toMatch(
-      new RegExp(
-        `DELAYED_OBSERVATION_SCAN_BUDGET.*${CLUSTER_MAX_DELAYED_STORAGE_SCAN_WINDOWS} bounded storage windows`,
-      ),
-    );
-    expect(result.warnings.join('\n')).not.toMatch(/STORAGE_INPUT_BUDGET/);
+    expect(result.warnings).toEqual([
+      expect.stringMatching(/DELAYED_OBSERVATION_INPUT_BUDGET.*4 storage pages/),
+    ]);
   });
 
   it('rebases admitted legacy descendant roots onto the queried project partition', async () => {

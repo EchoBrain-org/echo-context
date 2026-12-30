@@ -1,8 +1,4 @@
-// Composite-cursor encode/decode helpers shared across MCP retrieval tools.
-// Single source of truth: callers accept the same {timestamp, id} shape so
-// `next_cursor` is portable across paginating tools. Extracted from
-// `search-memories.ts` per item 026 acceptance ("MUST extract them to a
-// shared module ... that refactor is part of 026's scope").
+// Composite {timestamp, id} cursor helpers shared by the paginating MCP tools.
 
 import type { CaptureEvent } from '../../storage/interface.js';
 
@@ -11,10 +7,6 @@ export interface DecodedCursor {
   id: string;
 }
 
-// Re-exported under the storage filter's name for ergonomic call sites:
-// `const before: BeforeFilter = decodeCursor(cursor)` then
-// `filter.before = before`. Kept identical to QueryFilter.before so the
-// types align without a structural cast.
 export type BeforeFilter = DecodedCursor;
 
 export class CursorDecodeError extends Error {
@@ -54,10 +46,7 @@ export function decodeCursor(raw: string): DecodedCursor {
   return { timestamp: obj.timestamp, id: obj.id };
 }
 
-/** Slice an overfetched (limit + 1) result list and emit a next_cursor when
- *  the extra row was present. Paginating callers pass `limit + 1` to storage
- *  so a non-null cursor comes from the LAST kept row rather than the dropped
- *  overflow row. */
+/** Slices an overfetched (limit + 1) list; next_cursor comes from the last kept row. */
 export function emitCursor(
   rows: CaptureEvent[],
   limitApplied: number,

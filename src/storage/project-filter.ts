@@ -28,9 +28,8 @@ function normalizeAbsoluteRoot(root: string): string {
     : normalized;
 }
 
-/** Normalize the finite legacy alias set at the storage boundary. The
- * canonical root encoded in a local workspace project key remains an implicit
- * alias for compatibility with existing direct QueryFilter callers. */
+/** The canonical root encoded in a local workspace project key is always
+ * included as an alias. */
 export function normalizeLegacyProjectRoots(
   projectKey: string,
   roots: readonly string[] | undefined,
@@ -59,12 +58,9 @@ export function normalizeLegacyProjectRoots(
   return normalized;
 }
 
-/** Preserve presence-based authority when metadata crosses JSON storage.
- * JSON.stringify normally drops an own property whose value is `undefined`,
- * which would turn an explicitly malformed project identity into an absent
- * field and incorrectly enable a weaker fallback. Encode only those three
- * authority fields as JSON null; unrelated undefined metadata keeps the
- * storage layer's historical serialization behavior. */
+/** JSON.stringify drops own properties whose value is `undefined`, which
+ * would turn an explicitly malformed project identity into an absent one
+ * and enable a weaker fallback. Encode those three fields as JSON null. */
 export function preserveUndefinedProjectIdentityForJson(
   metadata: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -96,9 +92,9 @@ export function pathEqualsOrDescendsFrom(path: string, root: string): boolean {
   return relative !== '..' && !relative.startsWith(`..${pathSeparator}`) && !isAbsolute(relative);
 }
 
-/** Whether an exact legacy Git source structurally names this project.
- * Callers must only use this for an exact-source query; a prefix query does
- * not prove that an identity-less row belongs to one project. */
+/** Whether an exact legacy Git source names this project. Only valid for an
+ * exact-source query; a prefix query does not prove that an identity-less
+ * row belongs to one project. */
 export function isLegacyGitSourceForProject(
   source: string,
   legacyRoots: readonly string[],
@@ -106,11 +102,10 @@ export function isLegacyGitSourceForProject(
   return legacyRoots.some((root) => sourceEquals(source, `git:${root}`));
 }
 
-/** MemoryStorage's reference implementation of authoritative project matching.
- * Presence, rather than type validity, controls precedence: malformed explicit
- * fields fail closed instead of widening into legacy repo_root matching.
- * Identity-less legacy Git rows may be admitted only when an exact source
- * filter has already proved that `git:<root>` names the requested project. */
+/** Presence, not type validity, controls precedence: a malformed explicit
+ * field fails closed instead of falling back to repo_root matching.
+ * Identity-less Git rows are admitted only when an exact source filter has
+ * already proved that `git:<root>` names the project. */
 export function metadataMatchesProject(
   metadata: Record<string, unknown> | undefined,
   projectKey: string,

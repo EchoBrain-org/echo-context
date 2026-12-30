@@ -39,7 +39,6 @@ export function getAtomsRequestDigest(input: {
   atom_ids: readonly string[];
   fields: readonly string[] | undefined;
   prefer: 'as_requested' | 'newest_first';
-  view: 'compact' | 'rich';
 }): string {
   return digest({
     atom_ids: input.atom_ids,
@@ -48,7 +47,6 @@ export function getAtomsRequestDigest(input: {
         ? null
         : [...new Set(input.fields)].sort((left, right) => left.localeCompare(right)),
     prefer: input.prefer,
-    view: input.view,
   });
 }
 
@@ -109,8 +107,7 @@ export function decodeGetAtomsCursor(raw: string): GetAtomsCursor {
     typeof obj.p !== 'string' ||
     !/^[0-9a-f]{64}$/.test(obj.p) ||
     !Number.isInteger(obj.o) ||
-    (obj.o ?? -1) < 1 ||
-    (obj.o ?? 51) > 50
+    (obj.o ?? -1) < 1
   ) {
     throw new GetAtomsCursorError('INVALID', 'cursor fields are invalid');
   }

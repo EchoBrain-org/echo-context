@@ -1,47 +1,5 @@
-// Shared clipping helpers for the wire-shape projectors. Two operations:
-//
-//  - clipJsonString: head + elision-marker + tail under a serialized-JSON
-//    budget; returns the byte count that was dropped.
-//
-//  - clipMetadataValues: per-KEY and whole-object caps for metadata. It
-//    replaces an oversized value with `{__elided: true, original_size: N}`,
-//    then retains a deterministic bounded key set. Tracks bytes dropped and
-//    aggregate omitted-key count. Surfaced by
-//    Bug A2 (2026-05-08 16:14 PDT): the codex extractor's `tool_calls`
-//    array is the dominant byte source on heavy turns, but small
-//    structured neighbours (git_state, session_id) should pass through
-//    verbatim — per-key beats total-metadata for that reason.
-
 import { jsonByteLength, utf8ByteLength } from './bytes.js';
 
-const METADATA_PRIORITY = new Map(
-  [
-    'surface',
-    'session_id',
-    'repo_root',
-    'cwd',
-    'turn_index',
-    'canonical_subject',
-    'signal_type',
-    'note_id',
-    'files_referenced',
-    'git_state',
-    'model',
-    'tool_calls',
-    'tool_calls_by_name',
-  ].map((key, index) => [key, index]),
-);
-
-function compareMetadataKeys(a: string, b: string): number {
-  const aPriority = METADATA_PRIORITY.get(a) ?? Number.POSITIVE_INFINITY;
-  const bPriority = METADATA_PRIORITY.get(b) ?? Number.POSITIVE_INFINITY;
-  if (aPriority !== bPriority) return aPriority - bPriority;
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-/** Standard elision marker. Recognisable to both human and programmatic
- *  readers; the `bytes_elided` field on the projected shape is the
- *  canonical machine reading. */
 function marker(elidedBytes: number): string {
   return `\n…[${elidedBytes} bytes elided]…\n`;
 }
@@ -78,9 +36,8 @@ function takeUtf8Suffix(value: string, byteBudget: number): string {
   return out;
 }
 
-/** Head + tail UTF-8 clip with an explicit elision marker. `cap` applies
- *  to retained source bytes; the small marker is additive. Code points are
- *  never split. Returns the original string verbatim when it fits. */
+/** Head + tail clip. `cap` applies to retained source bytes; the marker is additive.
+ *  Code points are never split. */
 function clipString(s: string, cap: number): ClipResult {
   const originalBytes = utf8ByteLength(s);
   if (originalBytes <= cap) return { value: s, bytes_elided: 0 };
@@ -90,10 +47,7 @@ function clipString(s: string, cap: number): ClipResult {
   return { value: head + marker(bytes_elided) + tail, bytes_elided };
 }
 
-/** Keep as much of a string as its serialized JSON budget holds. Escapes
- * (backslashes, control characters) and the marker cost wire bytes beyond the
- * retained source bytes, so the retained size shrinks by the measured
- * overshoot until the clipped value fits. */
+/** Clips to a serialized JSON budget; escapes and the marker count against it. */
 export function clipJsonString(value: string, jsonBudget: number): ClipResult {
   if (jsonByteLength(value) <= jsonBudget) return { value, bytes_elided: 0 };
   for (let retainedBytes = jsonBudget; ; ) {
@@ -104,61 +58,56 @@ export function clipJsonString(value: string, jsonBudget: number): ClipResult {
   }
 }
 
-export interface ClippedMetadata {
+export interface FittedMetadata {
   metadata: Record<string, unknown>;
-  /** Sum of per-key bytes dropped (after subtracting the placeholder size). */
+  /** Original bytes dropped. Zero when the input was within the budget. */
   bytes_elided: number;
-  /** Names of keys whose values exceeded the cap and were replaced. */
-  keys_elided: string[];
-  /** Number of keys omitted by the whole-object/key-count budget. Names are
-   *  deliberately not returned: an omitted-name list could recreate the
-   *  same unbounded response. */
-  keys_omitted: number;
 }
 
-/** Per-key plus whole-object clip. Keys are considered lexicographically so
- *  the retained subset is deterministic even if adapter insertion order
- *  changes. Values that fail to serialize are counted as omitted. */
-export function clipMetadataValues(
-  metadata: Record<string, unknown> | undefined,
-  valueCap: number,
-  totalCap: number,
-  keyCap: number,
-): ClippedMetadata {
-  if (metadata === undefined) {
-    return { metadata: {}, bytes_elided: 0, keys_elided: [], keys_omitted: 0 };
+/** Fits metadata to a serialized JSON budget. The largest strings anywhere inside it are
+ *  replaced by an elision marker first, so structure and small values survive; whole
+ *  top-level values become `{__elided: true, original_size: N}` only if that is not
+ *  enough. Empty when even the placeholders do not fit. */
+export function fitMetadata(
+  metadata: Record<string, unknown>,
+  jsonBudget: number,
+): FittedMetadata {
+  const originalBytes = jsonByteLength(metadata);
+  if (originalBytes <= jsonBudget) return { metadata, bytes_elided: 0 };
+  const out = structuredClone(metadata);
+  let bytes = originalBytes;
+
+  const strings: { holder: Record<string, unknown> | unknown[]; key: string | number; size: number }[] = [];
+  const collect = (holder: Record<string, unknown> | unknown[]): void => {
+    for (const [key, value] of Object.entries(holder)) {
+      if (typeof value === 'string') {
+        strings.push({ holder, key, size: jsonByteLength(value) });
+      } else if (typeof value === 'object' && value !== null) {
+        collect(value as Record<string, unknown> | unknown[]);
+      }
+    }
+  };
+  collect(out);
+  strings.sort((a, b) => b.size - a.size);
+  for (const { holder, key, size } of strings) {
+    const replacement = marker(size).trim();
+    const saved = size - jsonByteLength(replacement);
+    if (saved <= 0) break;
+    (holder as Record<string | number, unknown>)[key] = replacement;
+    bytes -= saved;
+    if (bytes <= jsonBudget) return { metadata: out, bytes_elided: originalBytes - bytes };
   }
-  const out: Record<string, unknown> = {};
-  let total_elided = 0;
-  const keys_elided: string[] = [];
-  let keys_omitted = 0;
-  for (const [k, v] of Object.entries(metadata).sort(([a], [b]) =>
-    compareMetadataKeys(a, b),
-  )) {
-    const serialized = JSON.stringify(v);
-    if (serialized === undefined) {
-      keys_omitted += 1;
-      continue;
-    }
-    const serializedBytes = utf8ByteLength(serialized);
-    let projectedValue = v;
-    let valueWasElided = false;
-    if (serializedBytes > valueCap) {
-      projectedValue = { __elided: true, original_size: serializedBytes };
-      valueWasElided = true;
-    }
-    const projectedBytes = jsonByteLength({ [k]: projectedValue }) - 2;
-    const candidate = { ...out, [k]: projectedValue };
-    if (Object.keys(out).length >= keyCap || jsonByteLength(candidate) > totalCap) {
-      keys_omitted += 1;
-      total_elided += Math.max(0, jsonByteLength({ [k]: v }) - 2);
-      continue;
-    }
-    out[k] = projectedValue;
-    if (valueWasElided) {
-      total_elided += Math.max(0, serializedBytes - projectedBytes);
-      keys_elided.push(k);
-    }
+
+  const bySize = Object.keys(out)
+    .map((key) => ({ key, size: utf8ByteLength(JSON.stringify(out[key]) ?? '') }))
+    .sort((a, b) => b.size - a.size || (a.key < b.key ? -1 : 1));
+  for (const { key, size } of bySize) {
+    const placeholder = { __elided: true, original_size: size };
+    const saved = size - jsonByteLength(placeholder);
+    if (saved <= 0) break;
+    out[key] = placeholder;
+    bytes -= saved;
+    if (bytes <= jsonBudget) return { metadata: out, bytes_elided: originalBytes - bytes };
   }
-  return { metadata: out, bytes_elided: total_elided, keys_elided, keys_omitted };
+  return { metadata: {}, bytes_elided: originalBytes };
 }

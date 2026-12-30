@@ -30,9 +30,8 @@ export interface DatabaseCopyOptions {
 }
 
 /**
- * Copy an existing ECHO ledger with SQLite's online-backup API, then apply the
- * echo-context additive migrations to the copy. The source is always opened
- * read-only and is never rewritten.
+ * Copy a ledger with SQLite's online-backup API, then apply migrations to
+ * the copy. The source is opened read-only and never rewritten.
  */
 export async function copyDatabaseForContext(
   sourcePath: string,

@@ -89,9 +89,8 @@ function validationError(validate: ValidateFunction): string {
   return ajv.errorsText(validate.errors, { separator: '; ' });
 }
 
-/** The service-v1 atom schema is frozen independently of the internal
- * normalization model. Keep this as an explicit allowlist projection so new
- * internal context fields cannot accidentally break the committed HTTP API. */
+/** service-v1 atoms are a frozen allowlist projection, so new internal fields cannot
+ * leak into the HTTP API. */
 function projectServiceV1Atom(atom: NormalizedContextEvent): NormalizedContextEvent {
   const projected: NormalizedContextEvent = {
     schema_version: atom.schema_version,
@@ -196,9 +195,7 @@ function projectServiceV1Clusters(
   return { ...response, atoms };
 }
 
-/** The MCP result can evolve additively, but service-v1 is a frozen external
- * contract. Keep continuation-only MCP fields out of the HTTP response until a
- * separately versioned service contract explicitly adopts them. */
+/** Continuation-only MCP fields stay out of the frozen service-v1 response. */
 function projectServiceV1GetAtoms({ result, unreturned_ids }: GetAtomsPage): unknown {
   return {
     schema_version: result.schema_version,
@@ -225,7 +222,6 @@ function sendContractResponse(
   sendJson(response, 200, value);
 }
 
-/** Handle the committed loopback service API on the same authority socket. */
 export async function handleServiceApi(
   request: IncomingMessage,
   response: ServerResponse,
@@ -247,9 +243,12 @@ export async function handleServiceApi(
     return true;
   }
 
+  // A scan still running at the deadline is stopped, not left to finish unobserved.
+  const scan = new AbortController();
   const deadline = setTimeout(() => {
     sendJson(response, 408, { error: 'request deadline exceeded' });
     request.destroy(new ServiceBodyDeadlineError('request deadline exceeded'));
+    scan.abort();
   }, API.limits.request_deadline_ms);
   deadline.unref();
   try {
@@ -303,7 +302,7 @@ export async function handleServiceApi(
       sendContractResponse(
         route,
         response,
-        await searchMemories(storage, input as unknown as SearchMemoriesParams),
+        await searchMemories(storage, input as unknown as SearchMemoriesParams, scan.signal),
       );
       return true;
     }
@@ -312,7 +311,13 @@ export async function handleServiceApi(
         route,
         response,
         projectServiceV1Clusters(
-          await getRecentWorkContext(storage, input as unknown as RecentWorkContextParams),
+          await getRecentWorkContext(
+            storage,
+            { limit: 20, ...input } as unknown as RecentWorkContextParams,
+            new Date(),
+            'ranked',
+            scan.signal,
+          ),
         ),
       );
       return true;
@@ -337,6 +342,7 @@ export async function handleServiceApi(
             ...input,
             timeout: input['timeout'] ?? API.limits.default_wait_seconds,
           } as unknown as WaitForNewTurnsParams,
+          { signal: scan.signal },
         ),
       );
       return true;

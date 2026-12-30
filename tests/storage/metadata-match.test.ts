@@ -106,7 +106,6 @@ describe.each(ADAPTERS)('QueryFilter.metadata_match parity ($name)', ({ create, 
         source: 'fs:cursor',
         timestamp: '2026-05-10T11:00:00.000Z',
         content: 'B',
-        // no metadata
       },
     ]);
     const baseline = await store.query({});
@@ -120,7 +119,6 @@ describe.each(ADAPTERS)('QueryFilter.metadata_match parity ($name)', ({ create, 
         source: 'fs:cursor',
         timestamp: '2026-05-10T10:00:00.000Z',
         content: 'no-md',
-        // no metadata at all
       },
       {
         source: 'fs:cursor',

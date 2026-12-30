@@ -31,11 +31,7 @@ export interface HealthComponentUpdate {
   details?: Record<string, HealthComponentDetail>;
 }
 
-/**
- * In-memory lifecycle state for the daemon and its independently observed
- * components. Callers own the transitions; snapshots are detached copies so
- * an HTTP consumer cannot mutate the tracked state.
- */
+/** Snapshots are detached copies, so a consumer cannot mutate tracked state. */
 export class HealthTracker {
   private readonly now: () => Date;
   private readonly startedAt: string;

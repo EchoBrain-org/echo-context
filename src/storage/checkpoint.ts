@@ -52,8 +52,7 @@ export class CaptureCheckpointFieldExceededError extends Error {
   }
 }
 
-/** Reject checkpoint values before they cross a storage boundary. SQLite
- * legacy-row reads enforce the same budgets with length-only projections. */
+/** Reject checkpoint values before they cross a storage boundary. */
 export function assertCaptureCheckpointField(
   field: CaptureCheckpointField,
   value: string,

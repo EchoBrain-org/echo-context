@@ -16,6 +16,7 @@ import {
   StorageBudgetExceededError,
   StorageScanBudgetExceededError,
 } from '../../storage/budgets.js';
+import { yieldToEventLoop } from '../util/event-loop.js';
 import { withFsExclusion } from '../util/fs-exclusion.js';
 import { assertIsoWithOffset, isoStringWithOffset } from '../util/iso8601.js';
 import {
@@ -25,32 +26,21 @@ import {
 } from '../util/repo-path.js';
 import { buildSourceAppMap, SOURCE_APP_VALUES, type SourceApp } from '../util/source-app.js';
 import { strictInputSchema } from '../util/strict-input.js';
-import { jsonByteLength } from '../wire-shape/bytes.js';
+import { jsonByteLength, largestFitting } from '../wire-shape/bytes.js';
 import { RESULT_BYTE_CEILING } from '../wire-shape/caps.js';
 import { clipJsonString } from '../wire-shape/clip.js';
 import { projectMatch, type ProjectedMatch } from '../wire-shape/match.js';
 import { CursorDecodeError, decodeCursor, emitCursor, encodeCursor } from './_cursor.js';
-// Re-export for any pre-existing callers / tests that imported the cursor
-// helpers from search-memories. New callers should import from `_cursor.ts`.
 export { CursorDecodeError, decodeCursor, encodeCursor, type DecodedCursor } from './_cursor.js';
 
 export const SEARCH_MEMORIES_DESCRIPTION =
   "Search the user's captured ECHO memories with case-insensitive literal substring matching; this is NOT a semantic search. Use exact phrases, paths, SHAs, IDs, or error text. Results are newest first.\n\n" +
   'Choose at most one source selector: `source` (one exact captured source), `source_prefix` (all sources beginning with a prefix), or `source_app` (`cursor`, `claude_code`, `codex`, `git`, `granola`). `cursor` covers historical Cursor records; this runtime does not capture new ones. `repo_path` and `metadata_match` add AND filters.\n\n' +
-  'Pass `next_cursor` back unchanged as `cursor`. A non-null cursor can mean more matches, a bounded scan continuation, or response-budget trimming; inspect coded `warnings`. `next_cursor: null` means the scanned window ended, but a manifest-cap warning can still make older Granola coverage incomplete. Per-match `truncations` and metadata omission fields are trust signals.';
+  'Each call scans back through the requested range until it has `limit` matches, the result is full, or the range ends. Pass `next_cursor` back unchanged as `cursor` for more; `next_cursor: null` means the range ended, but a manifest-cap warning can still make older Granola coverage incomplete. `limit` defaults to 10. Matches carry content and metadata as stored; a match larger than one result comes back as an ID with `truncations: ["content", "metadata"]` for `get_atoms`.';
 
 export const DEFAULT_LIMIT = 10;
-export const MAX_LIMIT = 50;
 export const SEARCH_QUERY_ECHO_BYTE_CEILING = 4_096;
-// Hard work budget for paths that need post-storage filtering (literal
-// substring search, array-valued metadata filters, and current-Granola-run
-// filtering). A request inspects at most PAGE_ROWS * MAX_PAGES rows and stops
-// early at MAX_BYTES. Continuing older history is explicit through the opaque
-// next_cursor; no request is allowed to materialise the whole ledger.
 export const SEARCH_SCAN_PAGE_ROWS = 128;
-export const SEARCH_SCAN_MAX_PAGES = 16;
-export const SEARCH_SCAN_MAX_ROWS = SEARCH_SCAN_PAGE_ROWS * SEARCH_SCAN_MAX_PAGES;
-export const SEARCH_SCAN_MAX_BYTES = 16 * 1024 * 1024;
 export const SEARCH_MANIFEST_PAGE_ROWS = 128;
 export const SEARCH_MANIFEST_MAX_PAGES = 8;
 export type MetadataMatchValue = string | string[];
@@ -67,38 +57,18 @@ const TOOL_METADATA_MATCH_KEYS: ReadonlySet<string> = new Set([
   'extraction_run_id',
 ]);
 
-// Resolved once at module load via os.homedir().
 const SOURCE_APP_MAP = buildSourceAppMap();
 
 export interface SearchMatch {
   id: string;
   source: string;
   timestamp: string;
-  /** Whole unless the turn could not fit a page by itself. */
+  /** As stored; empty on an identity-only stub. */
   content: string;
-  /** Present only when `content` was clipped. */
   bytes_elided?: number;
-  /** Per-KEY clipped: any single value whose JSON-stringified form exceeds
-   *  `WIRE_SHAPE_CAPS.metadata_value` is replaced by
-   *  `{__elided: true, original_size: N}`. Other keys pass through verbatim. */
   metadata?: Record<string, unknown>;
-  /** Sum of bytes dropped across (a) per-key elision placeholders and
-   *  (b) shape-aware projections (e.g. tool_calls → name trajectory). */
   metadata_bytes_elided?: number;
-  /** Keys whose value was REPLACED by `{__elided: true, original_size: N}`.
-   *  Original shape is opaque on the wire; consumers wanting depth must
-   *  hydrate via a follow-up call (deferred V1.6 deep-dive primitive). */
-  metadata_keys_elided?: string[];
-  /** Count of keys omitted by the per-match whole-metadata budget. */
-  metadata_keys_omitted?: number;
-  /** V1.5.6.1: keys whose value was RESHAPED to a smaller useful
-   *  representation (NOT opaqued). Today: `["tool_calls"]` when the
-   *  original ToolCall[] was projected to its name trajectory. The
-   *  consumer can read the projected value at face value — it carries
-   *  legitimate signal (workflow shape), not just a size hint. */
-  metadata_keys_projected?: string[];
-  /** V1.6 (item 030): additive trust signal — ALWAYS present (possibly
-   *  empty). See `ProjectedMatch.truncations` for the vocabulary. */
+  /** Always present. See `ProjectedMatch.truncations` for the vocabulary. */
   truncations: string[];
 }
 
@@ -116,19 +86,12 @@ export interface SearchResult {
     until: string | null;
     cursor: string | null;
     limit: number;
-    /** Item 037 / AC3: the normalised form (post `normaliseRepoPath`) of
-     *  the caller-supplied `repo_path` — `null` when not passed. Echoing
-     *  the normalised form lets the caller see what actually filtered
-     *  storage (e.g. a trailing-slash input vs. the stored shape). */
+    /** Normalized echo of the input; null when not passed. */
     repo_path: string | null;
-    /** Item 038 / AC0: the caller-supplied `metadata_match`, verbatim and
-     *  separate from repo_path's canonical project filter. Lets the caller
-     *  verify which exact metadata-equality keys were forwarded. */
+    /** The caller's `metadata_match`, verbatim. */
     metadata_match: Record<string, MetadataMatchValue> | null;
   };
-  /** Non-blocking coded advisories. Always present
-   *  (possibly empty) so consumers can do `r.warnings.length > 0` without
-   *  optional-chaining. */
+  /** Always present, possibly empty. */
   warnings: string[];
 }
 
@@ -138,30 +101,22 @@ export interface SearchMemoriesParams {
   query?: string;
   source_app?: SourceApp;
   source_prefix?: string;
-  /** Exact-source filter; at most one source selector per call. Used by
-   *  the descriptor-spread composition (`search_memories(source: desc.source,
-   *  ...desc.filter)`) where `echo_resolve_mru` returns an exact path. */
+  /** Exact-source filter; at most one source selector per call. */
   source?: string;
   since?: string;
   until?: string;
   cursor?: string;
   limit?: number;
-  /** Item 037 / AC3: canonical project scoping. Absolute project root path.
-   *  Joins AND with other filters while retaining nested adapter cwd values. */
+  /** Absolute project root; AND-joined with the other filters. */
   repo_path?: string;
-  /** Item 038 / AC0: arbitrary metadata-equality predicate. Each key/value
-   *  pair AND-joins as `metadata[key] === value`. Allowed keys are the
-   *  storage whitelist (`workspace_id`, `composer_id`, `session_id`,
-   *  `repo_root`); non-whitelisted keys → isError at the tool layer
-   *  (defense-in-depth on top of the storage-seam check). Conflicts on
-   *  `repo_root` with `repo_path` → isError. */
+  /** Metadata-equality predicates, AND-joined. A key outside the storage whitelist, or a
+   *  `repo_root` that conflicts with `repo_path`, is an error. */
   metadata_match?: Record<string, MetadataMatchValue>;
 }
 
 function clampLimit(input: number | undefined): number {
   if (input === undefined) return DEFAULT_LIMIT;
-  const floored = Math.floor(input);
-  return Math.min(Math.max(1, floored), MAX_LIMIT);
+  return Math.max(1, Math.floor(input));
 }
 
 function boundQueryEcho(full: SearchQueryEcho): { echo: SearchQueryEcho; capped: boolean } {
@@ -206,28 +161,21 @@ function responseCursorAfter(event: CaptureEvent): string {
 }
 
 function identityStub(event: CaptureEvent): ProjectedMatch {
-  const source = clipJsonString(event.source, 1_024).value;
-  const truncations = ['content', 'metadata'];
-  if (source !== event.source) truncations.unshift('source');
   return {
     id: event.id,
-    source,
+    source: event.source,
     timestamp: event.timestamp,
     content: '',
-    ...(event.content.length > 0
-      ? { bytes_elided: Buffer.byteLength(event.content, 'utf8') }
-      : {}),
+    bytes_elided: Buffer.byteLength(event.content, 'utf8'),
     ...(event.metadata !== undefined
-      ? { metadata_keys_omitted: Object.keys(event.metadata).length }
+      ? { metadata_bytes_elided: jsonByteLength(event.metadata) }
       : {}),
-    truncations,
+    truncations: ['content', 'metadata'],
   };
 }
 
 function sortDesc(events: CaptureEvent[]): CaptureEvent[] {
-  // Mirror the storage `ORDER BY timestamp DESC, id DESC` contract: ties on
-  // millisecond-equal timestamps break on id lex DESC for deterministic
-  // pagination. Same direction as timestamp — never mix asc/desc.
+  // Same order as storage: timestamp DESC, id DESC.
   return [...events].sort((a, b) => {
     if (a.timestamp < b.timestamp) return 1;
     if (a.timestamp > b.timestamp) return -1;
@@ -252,13 +200,9 @@ function eventBytes(event: CaptureEvent): number {
   return bytes;
 }
 
-interface BoundedScanResult {
+interface ScanResult {
   matches: CaptureEvent[];
   next_cursor: string | null;
-  budgetExhausted: boolean;
-  rowsScanned: number;
-  bytesScanned: number;
-  pagesScanned: number;
 }
 
 interface ManifestWindow {
@@ -317,10 +261,8 @@ async function hydrateSearchMatches(
   return rows;
 }
 
-/** Retry one keyset page at the same cursor with a smaller row limit when
- * SQLite's aggregate stored-byte budget rejects an otherwise count-safe
- * request. The caller advances only after a successful page, so adaptive
- * paging cannot skip rows. */
+/** Retries the same keyset page with a smaller row limit when the byte budget rejects it.
+ * The caller advances only after a successful page, so no row is skipped. */
 async function queryStoragePage(
   storage: Storage,
   filter: QueryFilter,
@@ -380,27 +322,25 @@ async function loadBoundedManifestWindow(storage: Storage): Promise<ManifestWind
   return { events, truncated: true };
 }
 
-async function scanFilteredPages(
+/** Scans keyset pages newest first until the result is full or the range ends. Only
+ * matching rows are retained: at most `limitApplied`, or one result's worth of bytes,
+ * plus the one further match that proves there is more. */
+async function scanPages(
   storage: Storage,
   baseFilter: QueryFilter,
   limitApplied: number,
+  pageRows: number,
   predicate: (event: CaptureEvent) => boolean,
-): Promise<BoundedScanResult> {
+  signal: AbortSignal | undefined,
+): Promise<ScanResult> {
   const matches: CaptureEvent[] = [];
+  let matchedBytes = 0;
+  let limit = limitApplied;
   let before = baseFilter.before;
-  let lastScanned: CaptureEvent | undefined;
-  let rowsScanned = 0;
-  let bytesScanned = 0;
-  let pagesScanned = 0;
-  let reachedEnd = false;
-  let byteSafePageRows = SEARCH_SCAN_PAGE_ROWS;
+  let byteSafePageRows = pageRows;
 
-  while (
-    pagesScanned < SEARCH_SCAN_MAX_PAGES &&
-    rowsScanned < SEARCH_SCAN_MAX_ROWS &&
-    bytesScanned < SEARCH_SCAN_MAX_BYTES
-  ) {
-    const storagePage = await queryStoragePage(
+  for (;;) {
+    const page = await queryStoragePage(
       storage,
       {
         ...baseFilter,
@@ -408,105 +348,29 @@ async function scanFilteredPages(
       },
       byteSafePageRows,
     );
-    byteSafePageRows = Math.min(byteSafePageRows, storagePage.rowLimit);
-    const rows = storagePage.rows;
-    pagesScanned += 1;
-    if (rows.length === 0) {
-      if (storagePage.scanBudgetExhausted) {
-        return {
-          matches,
-          next_cursor:
-            storagePage.resume === undefined ? null : encodeCursor(storagePage.resume),
-          budgetExhausted: true,
-          rowsScanned,
-          bytesScanned,
-          pagesScanned,
-        };
+    byteSafePageRows = Math.min(byteSafePageRows, page.rowLimit);
+    for (const row of page.rows) {
+      if (!predicate(row)) continue;
+      matches.push(row);
+      if (matches.length > limit) {
+        const { kept, next_cursor } = emitCursor(matches, limit);
+        return { matches: kept, next_cursor };
       }
-      reachedEnd = true;
-      break;
+      matchedBytes += eventBytes(row);
+      if (matchedBytes > RESULT_BYTE_CEILING) limit = matches.length;
     }
 
-    let rowsConsumedFromPage = 0;
-    for (const row of rows) {
-      const size = eventBytes(row);
-      // Always permit one row so a single large atom cannot pin the cursor
-      // forever. The SQLite adapter independently enforces its per-call byte
-      // ceiling before this layer receives rows.
-      if (rowsScanned > 0 && bytesScanned + size > SEARCH_SCAN_MAX_BYTES) {
-        break;
+    if (page.scanBudgetExhausted) {
+      before = page.resume;
+    } else {
+      const last = page.rows[page.rows.length - 1];
+      if (last === undefined || page.rows.length < page.rowLimit) {
+        return { matches, next_cursor: null };
       }
-      rowsScanned += 1;
-      bytesScanned += size;
-      lastScanned = row;
-      rowsConsumedFromPage += 1;
-      if (predicate(row)) matches.push(row);
-      if (matches.length > limitApplied) {
-        const { kept, next_cursor } = emitCursor(matches, limitApplied);
-        return {
-          matches: kept,
-          next_cursor,
-          budgetExhausted: false,
-          rowsScanned,
-          bytesScanned,
-          pagesScanned,
-        };
-      }
-      if (rowsScanned >= SEARCH_SCAN_MAX_ROWS || bytesScanned >= SEARCH_SCAN_MAX_BYTES) break;
+      before = { timestamp: last.timestamp, id: last.id };
     }
-
-    // A byte/row stop can happen in the middle of even a short final storage
-    // page. In that case the page length says nothing about end-of-history:
-    // the unconsumed suffix must remain reachable from `lastScanned` on the
-    // next request. The same rule takes precedence over a deeper storage-scan
-    // resume cursor, which may already be older than the hydrated page.
-    const pagePartiallyConsumed = rowsConsumedFromPage < rows.length;
-
-    if (storagePage.scanBudgetExhausted) {
-      const overflow = emitCursor(matches, limitApplied);
-      let continuationCursor = overflow.next_cursor;
-      if (matches.length <= limitApplied) {
-        if (pagePartiallyConsumed && lastScanned !== undefined) {
-          continuationCursor = encodeCursor({
-            timestamp: lastScanned.timestamp,
-            id: lastScanned.id,
-          });
-        } else if (storagePage.resume !== undefined) {
-          continuationCursor = encodeCursor(storagePage.resume);
-        }
-      }
-      return {
-        matches: overflow.kept,
-        next_cursor: continuationCursor,
-        budgetExhausted: true,
-        rowsScanned,
-        bytesScanned,
-        pagesScanned,
-      };
-    }
-
-    if (pagePartiallyConsumed) break;
-    if (rows.length < storagePage.rowLimit) {
-      reachedEnd = true;
-      break;
-    }
-    if (lastScanned === undefined) break;
-    before = { timestamp: lastScanned.timestamp, id: lastScanned.id };
+    await yieldToEventLoop(signal);
   }
-
-  const budgetExhausted = !reachedEnd && lastScanned !== undefined;
-  const nextCursor =
-    budgetExhausted && lastScanned !== undefined
-      ? encodeCursor({ timestamp: lastScanned.timestamp, id: lastScanned.id })
-      : null;
-  return {
-    matches,
-    next_cursor: nextCursor,
-    budgetExhausted,
-    rowsScanned,
-    bytesScanned,
-    pagesScanned,
-  };
 }
 
 function metadataMatchValuesContain(expected: MetadataMatchValue, actual: string): boolean {
@@ -517,16 +381,8 @@ function metadataValue(event: CaptureEvent, key: string): string | null {
   if (key === 'source') return event.source;
   const value = event.metadata?.[key];
   if (typeof value === 'string') return value;
-  // AC5 (item 112): legacy team-decision atoms predate `canonical_subject`
-  // and carry only `normalized_subject`. Fall back to `normalized_subject`
-  // so a `{canonical_subject}` filter (the drift/`loop` join path) still
-  // reaches them. Scoped strictly to team-decision atoms, identified by
-  // `metadata.decision_atom_type === 'team_decision'` (the source-equivalent
-  // discriminator the spec permits; using it keeps this tool layer from
-  // importing the ceo-slack-responder surface, which is not in the packed CLI
-  // closure). A signal atom or any other source carrying `normalized_subject`
-  // must NOT satisfy a `{canonical_subject}` filter via this fallback. New
-  // decision atoms carry `canonical_subject` directly and never reach here.
+  // Legacy team-decision atoms carry only `normalized_subject`. The fallback is limited to
+  // them: other atoms with `normalized_subject` must not match a `canonical_subject` filter.
   if (key === 'canonical_subject' && event.metadata?.['decision_atom_type'] === 'team_decision') {
     const fallback = event.metadata['normalized_subject'];
     return typeof fallback === 'string' ? fallback : null;
@@ -588,6 +444,7 @@ function storageMetadataMatchFrom(
 export async function searchMemories(
   storage: Storage,
   params: SearchMemoriesParams,
+  signal?: AbortSignal,
 ): Promise<SearchResult> {
   const {
     query,
@@ -605,9 +462,6 @@ export async function searchMemories(
   assertIsoWithOffset('search_memories', 'since', since);
   assertIsoWithOffset('search_memories', 'until', until);
 
-  // Item 037 / AC3: validate + normalise repo_path before any storage call.
-  // Throwing here surfaces through the MCP envelope handler as `isError`
-  // (same pattern as the historical `search_memories: ` error prefix).
   let normalisedRepoPath: string | null = null;
   let resolvedRepoPath: ResolvedRepoPath | null = null;
   if (repo_path !== undefined) {
@@ -622,16 +476,10 @@ export async function searchMemories(
   const effectivePrefix =
     source_prefix ?? (source_app !== undefined ? SOURCE_APP_MAP[source_app] : undefined);
 
-  // Item 038 / AC0: validate + merge `metadata_match`. The storage seam ALSO
-  // enforces the whitelist (defense-in-depth — see `METADATA_MATCH_KEY_WHITELIST`
-  // in storage/interface.ts); the tool-layer check produces a clean, source-
-  // attributed isError envelope instead of letting the storage error bubble up.
   let storageMetadataMatch = storageMetadataMatchFrom(metadata_match);
   if (metadata_match !== undefined) {
     for (const [key, value] of Object.entries(metadata_match)) {
       if (!TOOL_METADATA_MATCH_KEYS.has(key)) {
-        // Dynamic whitelist interpolation (R2 #7): the error message can never
-        // drift behind the constant if the whitelist is extended.
         throw new Error(
           `search_memories: metadata_match contains non-whitelisted key '${key}'; allowed: ${Array.from(
             TOOL_METADATA_MATCH_KEYS,
@@ -644,8 +492,7 @@ export async function searchMemories(
     }
   }
   if (normalisedRepoPath !== null) {
-    // An explicit repo_root equality predicate must agree with the broader
-    // canonical-project filter. Equal values remain an idempotent AND.
+    // An explicit repo_root must agree with repo_path.
     const requestedRepoRoot = metadata_match?.['repo_root'];
     if (
       requestedRepoRoot !== undefined &&
@@ -655,8 +502,6 @@ export async function searchMemories(
         'search_memories: metadata_match.repo_root conflicts with repo_path; pass one or the other',
       );
     }
-    // Canonical project scoping is applied separately below. Keep an explicit
-    // metadata_match.repo_root only when the caller intentionally supplied it.
   }
 
   let before: { timestamp: string; id: string } | undefined;
@@ -664,20 +509,11 @@ export async function searchMemories(
     before = decodeCursor(cursor);
   }
 
-  // Keep migrated raw filesystem notifications out of semantic results. The
-  // shared helper prevents retrieval tools from drifting on this filter.
   const filter: QueryFilter = withFsExclusion({});
   if (source !== undefined) filter.source = source;
   if (effectivePrefix !== undefined) filter.source_prefix = effectivePrefix;
   if (source_app !== undefined) filter.source_family = source_app;
-  // 057a AC1 non-pollution: search_memories() with no filter MUST NOT
-  // return coord atoms by default — they're substrate plumbing, not
-  // user-facing knowledge. The dedicated exclusion lives here (NOT in
-  // the shared withFsExclusion helper — that would also block
-  // wait_for_new_turns(source_prefix="coord:") per AC4). The opt-in is
-  // an explicit source_prefix starting with "coord:" (forensic
-  // retrieval); a coord-targeted exact source filter or source_prefix
-  // also opts in.
+  // Coord atoms are excluded unless the caller asks for a `coord:` source or source_prefix.
   const coordExplicitlyRequested =
     (source !== undefined && source.startsWith('coord:')) ||
     (effectivePrefix !== undefined && effectivePrefix.startsWith('coord:'));
@@ -702,73 +538,42 @@ export async function searchMemories(
     metadata_match,
   );
 
-  // Two bounded paths through the result list:
-  //   (A) recency-only requests overfetch exactly one row in SQLite.
-  //   (B) requests needing a JS predicate scan fixed-size keyset pages until
-  //       limit+1 matches, end-of-window, or a hard rows/bytes/pages budget.
-  //       A budget stop returns a cursor at the last INSPECTED row, allowing
-  //       the caller to continue without reloading or skipping history.
-  const requiresFullWindowFilter =
-    query !== undefined || metadata_match !== undefined || restrictToCurrentGranolaSignals;
-  let kept: CaptureEvent[];
-  let next_cursor: string | null;
-  let scanBudgetExhausted = false;
+  let currentGranolaSignalIds: Set<string> | null = null;
   let manifestWindowTruncated = false;
-
-  if (!requiresFullWindowFilter) {
-    const requestedRowLimit = limitApplied + 1;
-    filter.limit = requestedRowLimit;
-    const storagePage = await queryStoragePage(storage, filter);
-    ({ kept, next_cursor } = emitCursor(storagePage.rows, limitApplied));
-    if (
-      next_cursor === null &&
-      storagePage.scanBudgetExhausted &&
-      storagePage.resume !== undefined
-    ) {
-      next_cursor = encodeCursor(storagePage.resume);
-    } else if (
-      next_cursor === null &&
-      !storagePage.scanBudgetExhausted &&
-      storagePage.rowLimit < requestedRowLimit &&
-      storagePage.rows.length === storagePage.rowLimit
-    ) {
-      const last = storagePage.rows[storagePage.rows.length - 1];
-      if (last !== undefined) next_cursor = responseCursorAfter(last);
+  if (restrictToCurrentGranolaSignals) {
+    const window = await loadBoundedManifestWindow(storage);
+    manifestWindowTruncated = window.truncated;
+    currentGranolaSignalIds = new Set<string>();
+    for (const manifest of resolveCurrentGranolaSignalRuns(window.events).values()) {
+      for (const id of manifest.signal_atom_ids) currentGranolaSignalIds.add(id);
     }
-    scanBudgetExhausted = storagePage.scanBudgetExhausted;
-  } else {
-    let currentGranolaSignalIds: Set<string> | null = null;
-    if (restrictToCurrentGranolaSignals) {
-      const window = await loadBoundedManifestWindow(storage);
-      manifestWindowTruncated = window.truncated;
-      currentGranolaSignalIds = new Set<string>();
-      for (const manifest of resolveCurrentGranolaSignalRuns(window.events).values()) {
-        for (const id of manifest.signal_atom_ids) currentGranolaSignalIds.add(id);
-      }
-    }
-    const scan = await scanFilteredPages(storage, filter, limitApplied, (event) => {
+  }
+  // A recency-only request needs no predicate, so its page is sized to the limit plus one.
+  const filtersAfterStorage =
+    query !== undefined || metadata_match !== undefined || restrictToCurrentGranolaSignals;
+  const { matches: kept, next_cursor } = await scanPages(
+    storage,
+    filter,
+    limitApplied,
+    filtersAfterStorage
+      ? SEARCH_SCAN_PAGE_ROWS
+      : Math.min(limitApplied + 1, SEARCH_SCAN_PAGE_ROWS),
+    (event) => {
       if (query !== undefined && !queryMatches(event, query)) return false;
       if (metadata_match !== undefined && !matchesMetadata(event, metadata_match)) return false;
       if (
-        restrictToCurrentGranolaSignals &&
+        currentGranolaSignalIds !== null &&
         event.source === GRANOLA_SIGNAL_SOURCE &&
-        !currentGranolaSignalIds!.has(event.id)
+        !currentGranolaSignalIds.has(event.id)
       ) {
         return false;
       }
       return true;
-    });
-    kept = scan.matches;
-    next_cursor = scan.next_cursor;
-    scanBudgetExhausted = scan.budgetExhausted;
-  }
+    },
+    signal,
+  );
 
   const warnings: string[] = [];
-  if (scanBudgetExhausted) {
-    warnings.push(
-      `[SEARCH_SCAN_BUDGET] scan budget reached: ${SEARCH_SCAN_MAX_ROWS} rows / ${SEARCH_SCAN_MAX_BYTES} bytes / ${SEARCH_SCAN_MAX_PAGES} pages maximum; pass next_cursor to continue`,
-    );
-  }
   if (manifestWindowTruncated) {
     warnings.push(
       `[SEARCH_MANIFEST_CAP] Granola manifest lookup reached its bounded ${SEARCH_MANIFEST_PAGE_ROWS * SEARCH_MANIFEST_MAX_PAGES}-row window; older-note coverage may be incomplete`,
@@ -805,71 +610,42 @@ export async function searchMemories(
     limit_applied: limitApplied,
     next_cursor: cursorOut,
     query_echo: boundedEcho.echo,
-    warnings: [
-      ...warnings,
-      ...(matches.some((match) => (match.metadata_keys_omitted ?? 0) > 0)
-        ? [
-            '[SEARCH_METADATA_CAP] one or more matches omitted metadata keys; inspect metadata_keys_omitted; read the captured source when exact metadata is required',
-          ]
-        : []),
-      ...extraWarnings,
-    ],
+    warnings: [...warnings, ...extraWarnings],
   });
 
-  let returned = [...projected];
-  let result = buildResult(returned, next_cursor);
-  if (jsonByteLength(result) > RESULT_BYTE_CEILING && kept.length > 0) {
-    while (returned.length > 0) {
-      const lastRaw = kept[returned.length - 1]!;
-      const responseWarning =
-        `[SEARCH_RESPONSE_CAP] returned newest ${returned.length} of ${projected.length} candidate matches; ` +
-        'next_cursor resumes after the last returned match';
-      result = buildResult(returned, responseCursorAfter(lastRaw), [responseWarning]);
-      if (jsonByteLength(result) <= RESULT_BYTE_CEILING) break;
-      returned = returned.slice(0, -1);
-    }
-    if (returned.length === 0) {
-      const stub = identityStub(kept[0]!);
-      result = buildResult([stub], responseCursorAfter(kept[0]!), [
-        '[SEARCH_RESPONSE_CAP] newest match required an identity-only stub; call get_atoms with that ID for its content',
-      ]);
-    }
-  }
-  return result;
+  const result = buildResult(projected, next_cursor);
+  if (jsonByteLength(result) <= RESULT_BYTE_CEILING || kept.length === 0) return result;
+
+  const prefix = (count: number): SearchResult =>
+    buildResult(projected.slice(0, count), responseCursorAfter(kept[count - 1]!), [
+      `[SEARCH_RESPONSE_CAP] returned newest ${count} of ${projected.length} candidate matches; ` +
+        'next_cursor resumes after the last returned match',
+    ]);
+  const count = largestFitting(
+    projected.length,
+    (n) => jsonByteLength(prefix(n)) <= RESULT_BYTE_CEILING,
+  );
+  if (count > 0) return prefix(count);
+  return buildResult(
+    [identityStub(kept[0]!)],
+    kept.length > 1 ? responseCursorAfter(kept[0]!) : next_cursor,
+    [
+      '[SEARCH_RESPONSE_CAP] newest match is larger than one result and is returned as an identity-only stub; call get_atoms with that ID for its content',
+    ],
+  );
 }
 
-// Single source-of-truth Zod shape for a captured atom in MCP tool responses.
-// Exported so any future retrieval tool can reuse the exact same atom shape —
-// keeps consumers stable when ECHO adds a tool.
 export const searchMatchSchema = z.object({
   id: z.string(),
   source: z.string(),
   timestamp: z.string(),
   content: z.string(),
-  // Optional — set by the wire-shape projector when content was clipped.
   bytes_elided: z.number().int().nonnegative().optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
-  // Optional — set by the wire-shape projector when one or more metadata
-  // values exceeded the per-key cap and were replaced by elision placeholders.
   metadata_bytes_elided: z.number().int().nonnegative().optional(),
-  metadata_keys_elided: z.array(z.string()).optional(),
-  metadata_keys_omitted: z.number().int().nonnegative().optional(),
-  // V1.5.6.1 — optional, set when one or more metadata values were
-  // RESHAPED to a smaller useful representation (e.g. tool_calls → name
-  // trajectory). Distinct semantics from metadata_keys_elided.
-  metadata_keys_projected: z.array(z.string()).optional(),
-  // V1.6 (item 030) — additive trust signal that unifies BOTH per-field
-  // caps AND projector reshapes in one place. ALWAYS present (possibly
-  // []). Vocabulary: "source" (serialized source cap fired), "content"
-  // (content cap fired), "metadata.<k>" (per-key cap fired — value
-  // opaqued), "metadata.<k>:projected" (projector reshaped — value
-  // reformatted, not clipped).
   truncations: z.array(z.string()),
 });
 
-// outputSchema for `tools/list` advertisement and structured-content
-// validation by the SDK. Mirrors SearchResult; matches use `z.unknown()` for
-// the optional metadata bag (its shape varies per source).
 const searchMemoriesOutputSchema = {
   matches: z.array(searchMatchSchema),
   total_returned: z.number(),
@@ -889,7 +665,6 @@ const searchMemoriesOutputSchema = {
       .record(z.string(), z.union([z.string(), z.array(z.string()).nonempty()]))
       .nullable(),
   }),
-  // V1.5.7 (Gap 6): non-blocking advisories. Always present (possibly empty).
   warnings: z.array(z.string()),
 };
 
@@ -912,7 +687,7 @@ export function registerSearchMemories(server: McpServer, storage: Storage): voi
         since: isoStringWithOffset.optional(),
         until: isoStringWithOffset.optional(),
         cursor: z.string().max(4096).optional(),
-        limit: z.number().int().min(1).max(MAX_LIMIT).optional(),
+        limit: z.number().int().min(1).optional(),
         repo_path: z
           .string()
           .max(4096)
@@ -936,25 +711,18 @@ export function registerSearchMemories(server: McpServer, storage: Storage): voi
       outputSchema: searchMemoriesOutputSchema,
       annotations: { readOnlyHint: true },
     },
-    async (input) => {
+    async (input, extra) => {
       let result: SearchResult;
       try {
-        result = await searchMemories(storage, input as SearchMemoriesParams);
+        result = await searchMemories(storage, input as SearchMemoriesParams, extra.signal);
       } catch (err) {
         if (err instanceof CursorDecodeError) {
-          // MCP semantics: tool errors are signalled by isError:true on the
-          // result envelope — NOT by a JSON-RPC validation rejection. We
-          // deliberately omit `structuredContent` because the success
-          // outputSchema's `next_cursor: nullable string` cannot represent
-          // the error variant.
+          // No structuredContent: the success outputSchema cannot represent the error variant.
           return {
             isError: true,
             content: [{ type: 'text', text: err.message }],
           };
         }
-        // Item 037 / AC3: repo_path validation errors surface through the
-        // same `isError` envelope (one consistent pattern across retrieval
-        // tools — see `src/mcp/util/repo-path.ts`).
         if (err instanceof Error && err.message.startsWith('search_memories: ')) {
           return {
             isError: true,

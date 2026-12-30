@@ -191,9 +191,7 @@ export async function startMcpServer(
 
   let boundPort = requestedPort;
 
-  // Stateless: per-request McpServer + StreamableHTTPServerTransport.
-  // Storage is shared (process-scoped); only the MCP protocol/session wrapper
-  // is request-scoped, so daemon restart no longer invalidates client sessions.
+  // Stateless: each request gets its own McpServer and transport; storage is process-scoped.
   async function handlePost(
     req: import('node:http').IncomingMessage,
     res: import('node:http').ServerResponse,

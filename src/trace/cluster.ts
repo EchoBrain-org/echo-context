@@ -123,9 +123,7 @@ export function artifactKey(a: ArtifactRef): ArtifactKey {
   return `${a.provider}:${a.type}:${a.id}`;
 }
 
-// An ArtifactKey is `${provider}:${type}:${id}`. The id itself may contain
-// colons (e.g. `local_fs:file:r::a.ts`), so split into at most three parts and
-// return the second token as the artifact type.
+// The id may itself contain colons, so split into at most three parts.
 function typeFromArtifactKey(key: ArtifactKey): string {
   const first = key.indexOf(':');
   if (first < 0) return '';
@@ -134,10 +132,8 @@ function typeFromArtifactKey(key: ArtifactKey): string {
   return key.slice(first + 1, second);
 }
 
-// Drop edges whose every artifact_id resolves to a role in {scope, session}.
-// Keep edges that include at least one work-role or unknown-role artifact —
-// `unknown: keep` is the V1.5 generalizability default. Edge artifact_ids are
-// not trimmed; either an edge is retained whole or dropped whole.
+// Drop edges whose every artifact resolves to a scope or session role; keep
+// edges with at least one work or unknown-role artifact.
 export function filterRedundantEdges(edges: Edge[]): Edge[] {
   return edges.filter((e) => {
     if (e.artifact_ids.length === 0) return true;
@@ -267,7 +263,6 @@ export function buildGraph(
     }
   }
 
-  // stable order for determinism
   edges.sort((x, y) => {
     if (x.from < y.from) return -1;
     if (x.from > y.from) return 1;
@@ -327,7 +322,6 @@ export function connectedComponents(graph: Graph): RawCluster[] {
     const clusterEdges = edgesByRoot.get(find(sortedIds[0]!)) ?? [];
     result.push({ atom_ids: sortedIds, edges: clusterEdges });
   }
-  // deterministic ordering: by min atom_id
   result.sort((a, b) => {
     const aMin = a.atom_ids[0] ?? '';
     const bMin = b.atom_ids[0] ?? '';

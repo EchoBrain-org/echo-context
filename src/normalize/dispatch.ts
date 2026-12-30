@@ -9,8 +9,7 @@ export interface Normalizer {
   normalizeEvents(events: readonly CaptureEvent[]): NormalizedContextEvent[];
 }
 
-/** Build a provider-neutral normalizer from registrations supplied by the
- * outer composition layer. Core normalization never imports bundled adapters. */
+/** Core normalization never imports bundled adapters. */
 export function createNormalizer(
   registry: readonly AdapterRegistration[],
 ): Normalizer {

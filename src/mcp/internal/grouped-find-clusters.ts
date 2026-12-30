@@ -7,26 +7,21 @@ import {
   decodeDiscoveryCursor,
   DiscoveryCursorError,
   discoveryGroupSetDigest,
-  FIND_CLUSTERS_GROUP_PAGE_DEFAULT,
-  FIND_CLUSTERS_GROUP_PAGE_MAX,
   FIND_CLUSTERS_REPRESENTATIVE_DEFAULT,
-  FIND_CLUSTERS_REPRESENTATIVE_MAX,
   type DiscoveryCursor,
   type DiscoveryGroup,
   type DiscoveryGroupBy,
   type DiscoveryGroupModel,
 } from './discovery-groups.js';
-import { getRecentWorkContext, MAX_LIMIT } from './cluster-engine.js';
-import { jsonByteLength } from '../wire-shape/bytes.js';
+import { getRecentWorkContext } from './cluster-engine.js';
+import { jsonByteLength, largestFitting } from '../wire-shape/bytes.js';
 
 export interface GroupedFindClustersParams {
   since?: string;
   until?: string;
   window_hours?: number;
-  view?: 'compact' | 'rich';
   repo_path?: string;
   group_by?: DiscoveryGroupBy;
-  page_size?: number;
   representative_limit?: number;
   cursor?: string;
 }
@@ -48,7 +43,6 @@ export interface GroupedFindClustersResult {
     format: 'skeleton';
     repo_path: string | null;
     group_by: DiscoveryGroupBy;
-    page_size: number;
     representative_limit: number;
   };
   clusters: [];
@@ -72,29 +66,14 @@ export interface GroupedFindClustersResult {
   warnings: string[];
 }
 
-function boundedInteger(
-  value: number | undefined,
-  fallback: number,
-  field: string,
-  max: number,
-): number {
-  if (value === undefined) return fallback;
-  if (!Number.isInteger(value) || value < 1 || value > max) {
-    throw new Error(`find_clusters: ${field} must be an integer from 1 to ${max}`);
-  }
-  return value;
-}
-
 function assertCursorOnly(params: GroupedFindClustersParams): void {
   const conflicting = (
     [
       'since',
       'until',
       'window_hours',
-      'view',
       'repo_path',
       'group_by',
-      'page_size',
       'representative_limit',
     ] as const
   ).filter((key) => params[key] !== undefined);
@@ -105,38 +84,29 @@ function assertCursorOnly(params: GroupedFindClustersParams): void {
   }
 }
 
-function validateView(view: GroupedFindClustersParams['view']): void {
-  if (view === undefined || view === 'compact' || view === 'rich') return;
-  throw new Error('find_clusters: view must be one of "compact" or "rich"');
-}
-
 function groupedRecentWorkParams(
   params: GroupedFindClustersParams,
   cursor: DiscoveryCursor | undefined,
 ): {
   group_by: DiscoveryGroupBy;
-  page_size: number;
   representative_limit: number;
   recent: {
     since?: string;
     until?: string;
     window_hours?: number;
     repo_path?: string;
-    limit: number;
     format: 'skeleton';
   };
 } {
   if (cursor !== undefined) {
     return {
       group_by: cursor.group_by,
-      page_size: cursor.page_size,
       representative_limit: cursor.representative_limit,
       recent: {
         since: cursor.since,
         until: cursor.until,
         window_hours: cursor.window_hours,
         ...(cursor.repo_path !== null ? { repo_path: cursor.repo_path } : {}),
-        limit: MAX_LIMIT,
         format: 'skeleton',
       },
     };
@@ -144,26 +114,19 @@ function groupedRecentWorkParams(
   if (params.group_by === undefined) {
     throw new Error('find_clusters: group_by is required for grouped discovery');
   }
+  const representativeLimit =
+    params.representative_limit ?? FIND_CLUSTERS_REPRESENTATIVE_DEFAULT;
+  if (!Number.isSafeInteger(representativeLimit) || representativeLimit < 1) {
+    throw new Error('find_clusters: representative_limit must be a positive integer');
+  }
   return {
     group_by: params.group_by,
-    page_size: boundedInteger(
-      params.page_size,
-      FIND_CLUSTERS_GROUP_PAGE_DEFAULT,
-      'page_size',
-      FIND_CLUSTERS_GROUP_PAGE_MAX,
-    ),
-    representative_limit: boundedInteger(
-      params.representative_limit,
-      FIND_CLUSTERS_REPRESENTATIVE_DEFAULT,
-      'representative_limit',
-      FIND_CLUSTERS_REPRESENTATIVE_MAX,
-    ),
+    representative_limit: representativeLimit,
     recent: {
       ...(params.since !== undefined ? { since: params.since } : {}),
       ...(params.until !== undefined ? { until: params.until } : {}),
       ...(params.window_hours !== undefined ? { window_hours: params.window_hours } : {}),
       ...(params.repo_path !== undefined ? { repo_path: params.repo_path } : {}),
-      limit: MAX_LIMIT,
       format: 'skeleton',
     },
   };
@@ -195,14 +158,12 @@ function groupedResult(input: {
   response: RecentWorkContextResponse;
   models: readonly DiscoveryGroupModel[];
   group_by: DiscoveryGroupBy;
-  page_size: number;
   representative_limit: number;
   mode: 'groups' | 'members';
   groups: DiscoveryGroup[];
   atomIdsOnWire: readonly string[];
   next_cursor: string | null;
   membership_page?: GroupedFindClustersMembershipPage;
-  extraWarnings?: readonly string[];
 }): GroupedFindClustersResult {
   const uniqueTurns = input.models.reduce(
     (sum, group) => sum + group.wire.unique_turn_count,
@@ -222,7 +183,6 @@ function groupedResult(input: {
       format: 'skeleton',
       repo_path: input.response.query.repo_path,
       group_by: input.group_by,
-      page_size: input.page_size,
       representative_limit: input.representative_limit,
     },
     clusters: [],
@@ -242,7 +202,7 @@ function groupedResult(input: {
       raw_observations_total: rawObservations,
       counts_complete: !input.response.truncation.truncated,
     },
-    warnings: [...input.response.warnings, ...(input.extraWarnings ?? [])],
+    warnings: input.response.warnings,
   };
   if (input.membership_page !== undefined) {
     result.membership_page = input.membership_page;
@@ -268,7 +228,6 @@ function buildGroupPage(input: {
   models: readonly DiscoveryGroupModel[];
   group_by: DiscoveryGroupBy;
   offset: number;
-  requestedPageSize: number;
   representative_limit: number;
   snapshot_digest: string;
   responseByteCeiling: number;
@@ -277,61 +236,48 @@ function buildGroupPage(input: {
     throw new DiscoveryCursorError('STALE', 'group offset is beyond the current result set');
   }
   const available = input.models.length - input.offset;
-  let returnedCount = Math.min(input.requestedPageSize, available);
-  let shapedForBudget = false;
-
-  while (true) {
-    const pageModels = input.models.slice(
-      input.offset,
-      input.offset + returnedCount,
-    );
-    const groups = pageModels.map((model) =>
-      groupWithMembershipCursor(
-        input.response,
-        input.group_by,
-        input.representative_limit,
-        model,
-      ),
-    );
-    const nextOffset = input.offset + returnedCount;
-    const nextCursor =
-      nextOffset < input.models.length
-        ? cursorForGroupPage({
-            response: input.response,
-            group_by: input.group_by,
-            offset: nextOffset,
-            page_size: input.requestedPageSize,
-            representative_limit: input.representative_limit,
-            snapshot_digest: input.snapshot_digest,
-          })
-        : null;
-    const result = groupedResult({
+  const page = (count: number): GroupedFindClustersResult => {
+    const groups = input.models
+      .slice(input.offset, input.offset + count)
+      .map((model) =>
+        groupWithMembershipCursor(
+          input.response,
+          input.group_by,
+          input.representative_limit,
+          model,
+        ),
+      );
+    const nextOffset = input.offset + count;
+    return groupedResult({
       response: input.response,
       models: input.models,
       group_by: input.group_by,
-      page_size: input.requestedPageSize,
       representative_limit: input.representative_limit,
       mode: 'groups',
       groups,
       atomIdsOnWire: groups.flatMap((group) => group.representative_atom_ids),
-      next_cursor: nextCursor,
-      ...(shapedForBudget
-        ? {
-            extraWarnings: [
-              `[FIND_CLUSTERS_GROUP_PAGE_BUDGET] returned ${returnedCount} group headers instead of the requested ${input.requestedPageSize}; pass next_cursor to continue`,
-            ],
-          }
-        : {}),
+      next_cursor:
+        nextOffset < input.models.length
+          ? cursorForGroupPage({
+              response: input.response,
+              group_by: input.group_by,
+              offset: nextOffset,
+              representative_limit: input.representative_limit,
+              snapshot_digest: input.snapshot_digest,
+            })
+          : null,
     });
-    if (jsonByteLength(result) <= input.responseByteCeiling) return result;
-    if (returnedCount <= 1) {
-      throw new Error(
-        `find_clusters: one grouped header exceeds the ${input.responseByteCeiling}-byte response ceiling`,
-      );
-    }
-    returnedCount -= 1;
-    shapedForBudget = true;
+  };
+  const count = largestFitting(
+    available,
+    (n) => jsonByteLength(page(n)) <= input.responseByteCeiling,
+  );
+  if (count === 0 && available > 0) {
+    throw new Error(
+      `find_clusters: one grouped header exceeds the ${input.responseByteCeiling}-byte response ceiling; lower representative_limit`,
+    );
   }
+  return page(count);
 }
 
 function buildMemberPage(input: {
@@ -340,70 +286,51 @@ function buildMemberPage(input: {
   group: DiscoveryGroupModel;
   group_by: DiscoveryGroupBy;
   offset: number;
-  requestedPageSize: number;
   representative_limit: number;
   responseByteCeiling: number;
 }): GroupedFindClustersResult {
   if (input.offset >= input.group.member_order.length) {
     throw new DiscoveryCursorError('STALE', 'member offset is beyond the current group');
   }
-  const available = input.group.member_order.length - input.offset;
-  let returnedCount = Math.min(input.requestedPageSize, available);
-  let shapedForBudget = false;
-
-  while (true) {
-    const atomIds = input.group.member_order.slice(
-      input.offset,
-      input.offset + returnedCount,
-    );
-    const nextOffset = input.offset + returnedCount;
-    const nextCursor =
-      nextOffset < input.group.member_order.length
-        ? cursorForMemberPage({
-            response: input.response,
-            group_by: input.group_by,
-            group: input.group,
-            offset: nextOffset,
-            representative_limit: input.representative_limit,
-          })
-        : null;
-    const group: DiscoveryGroup = {
-      ...input.group.wire,
-      membership_cursor: null,
-    };
-    const result = groupedResult({
+  const page = (count: number): GroupedFindClustersResult => {
+    const atomIds = input.group.member_order.slice(input.offset, input.offset + count);
+    const nextOffset = input.offset + count;
+    return groupedResult({
       response: input.response,
       models: input.models,
       group_by: input.group_by,
-      page_size: input.requestedPageSize,
       representative_limit: input.representative_limit,
       mode: 'members',
-      groups: [group],
+      groups: [{ ...input.group.wire, membership_cursor: null }],
       atomIdsOnWire: atomIds,
-      next_cursor: nextCursor,
+      next_cursor:
+        nextOffset < input.group.member_order.length
+          ? cursorForMemberPage({
+              response: input.response,
+              group_by: input.group_by,
+              group: input.group,
+              offset: nextOffset,
+              representative_limit: input.representative_limit,
+            })
+          : null,
       membership_page: {
         group_id: input.group.wire.group_id,
         atom_ids: atomIds,
         atoms_returned: atomIds.length,
         atoms_total: input.group.member_order.length,
       },
-      ...(shapedForBudget
-        ? {
-            extraWarnings: [
-              `[FIND_CLUSTERS_MEMBER_PAGE_BUDGET] returned ${returnedCount} member IDs instead of ${input.requestedPageSize}; pass next_cursor to continue`,
-            ],
-          }
-        : {}),
     });
-    if (jsonByteLength(result) <= input.responseByteCeiling) return result;
-    if (returnedCount <= 1) {
-      throw new Error(
-        `find_clusters: one member ID exceeds the ${input.responseByteCeiling}-byte response ceiling`,
-      );
-    }
-    returnedCount -= 1;
-    shapedForBudget = true;
+  };
+  const count = largestFitting(
+    input.group.member_order.length - input.offset,
+    (n) => jsonByteLength(page(n)) <= input.responseByteCeiling,
+  );
+  if (count === 0) {
+    throw new Error(
+      `find_clusters: one member ID exceeds the ${input.responseByteCeiling}-byte response ceiling`,
+    );
   }
+  return page(count);
 }
 
 export async function findGroupedClusters(
@@ -411,19 +338,16 @@ export async function findGroupedClusters(
   params: GroupedFindClustersParams,
   now: Date,
   responseByteCeiling: number,
+  signal?: AbortSignal,
 ): Promise<GroupedFindClustersResult> {
   let cursor: DiscoveryCursor | undefined;
   if (params.cursor !== undefined) {
     assertCursorOnly(params);
     cursor = decodeDiscoveryCursor(params.cursor);
-  } else {
-    // Preserve the established validation error for an invalid view even
-    // though grouped headers intentionally have one fixed lean projection.
-    validateView(params.view);
   }
 
   const request = groupedRecentWorkParams(params, cursor);
-  const response = await getRecentWorkContext(storage, request.recent, now, 'grouped');
+  const response = await getRecentWorkContext(storage, request.recent, now, 'grouped', signal);
   const models = buildDiscoveryGroups(
     response,
     request.group_by,
@@ -445,7 +369,6 @@ export async function findGroupedClusters(
       group,
       group_by: request.group_by,
       offset: cursor.offset,
-      requestedPageSize: cursor.page_size,
       representative_limit: request.representative_limit,
       responseByteCeiling,
     });
@@ -460,7 +383,6 @@ export async function findGroupedClusters(
     models,
     group_by: request.group_by,
     offset: cursor?.offset ?? 0,
-    requestedPageSize: request.page_size,
     representative_limit: request.representative_limit,
     snapshot_digest: snapshotDigest,
     responseByteCeiling,

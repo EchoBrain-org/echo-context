@@ -42,9 +42,9 @@ async function settleStop(name: string, stop: () => Promise<void>): Promise<void
 }
 
 /**
- * Start the lean context-only process. The MCP socket is opened while health
- * is still `starting`; each capture adapter is then started and caught up in
- * sequence so cold-start work cannot multiply memory pressure across agents.
+ * The MCP socket opens while health is still `starting`; capture adapters
+ * are then started and caught up one at a time so cold-start work does not
+ * multiply memory pressure.
  */
 export async function startContextRuntime(
   config: ContextRuntimeConfig,

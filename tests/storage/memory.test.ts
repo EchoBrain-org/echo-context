@@ -255,9 +255,6 @@ describe('MemoryStorage', () => {
     it('does not expose mutation on retrieved events affecting later queries', async () => {
       await store.append(eventInput({ content: 'original' }));
       const first = await store.query();
-      // Even if a caller mutates the returned object, future queries see the
-      // original (this is documented behavior — copies are not enforced, but
-      // the internal array is never spliced/replaced).
       const after = await store.query();
       expect(after).toHaveLength(1);
       expect(first).toHaveLength(1);

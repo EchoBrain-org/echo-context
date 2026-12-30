@@ -36,7 +36,6 @@ export interface StorageSelectPageObservation {
 }
 
 export interface SqliteStorageOptions {
-  /** Optional diagnostics seam used by bounded-query tests and operators. */
   onSelectPage?: (observation: StorageSelectPageObservation) => void;
 }
 
@@ -97,9 +96,7 @@ export class StorageDescriptorFieldExceededError extends Error {
   }
 }
 
-/** Reject caller-provided descriptor values before they reach SQLite (or a
- * full-memory adapter scan). Legacy database rows use the same budgets via
- * length-only SQL projections in SqliteStorage. */
+/** Reject caller-provided descriptor values before they reach storage. */
 export function assertStorageDescriptorField(
   operation: StoragePayloadOperation,
   field: StorageDescriptorField,

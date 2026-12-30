@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { RESULT_BYTE_CEILING } from '../../src/mcp/wire-shape/caps.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const NODE = process.execPath;
@@ -408,8 +409,8 @@ describe('AC8 — committed service contract and fail-closed child ceremony', ()
       format: 'minimal',
     });
 
-    // A 200 response proves the strict committed response schema accepted the
-    // projected atom. Assert the compatibility-sensitive nested shapes too.
+    // A 200 response proves the committed response schema accepted the
+    // projected atom.
     expect(clusters.status).toBe(200);
     const atom = (clusters.json.atoms as Record<string, Record<string, unknown>>)[codexId];
     expect(atom).toBeDefined();
@@ -490,22 +491,19 @@ describe('AC8 — committed service contract and fail-closed child ceremony', ()
     });
     expect(boundedSearch.status).toBe(200);
     expect(Buffer.byteLength(JSON.stringify(boundedSearch.json), 'utf8')).toBeLessThanOrEqual(
-      25_000,
-    );
-    expect(boundedSearch.json.warnings).toContainEqual(
-      expect.stringContaining('[SEARCH_METADATA_CAP]'),
+      RESULT_BYTE_CEILING,
     );
     const projected = await post('/v1/atoms', { atom_ids: ids, format: 'minimal' });
     expect(projected.status).toBe(200);
-    expect(projected.json).toMatchObject({ atoms_dropped: 0, atoms_dropped_ids: [] });
+    expect(Buffer.byteLength(JSON.stringify(projected.json), 'utf8')).toBeLessThanOrEqual(
+      RESULT_BYTE_CEILING,
+    );
     const projectedAtoms = projected.json.atoms;
-    expect(Array.isArray(projectedAtoms)).toBe(true);
     if (!Array.isArray(projectedAtoms)) throw new Error('projected atoms response is not an array');
-    expect(projectedAtoms).toHaveLength(6);
-    expect(projectedAtoms[0]).toMatchObject({
-      metadata_keys_omitted: expect.any(Number),
-      truncations: expect.arrayContaining(['metadata']),
-    });
+    expect(projectedAtoms.length).toBeGreaterThan(0);
+    expect(projectedAtoms.length + (projected.json.atoms_dropped as number)).toBe(6);
+    expect(Object.keys(projectedAtoms[0].metadata)).toHaveLength(55);
+    expect(projectedAtoms[0].truncations).toEqual([]);
   });
 
   it('fails a slow partial body at the committed 5s request deadline', async () => {

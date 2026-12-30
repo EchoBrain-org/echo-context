@@ -1,7 +1,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { RESULT_BYTE_CEILING, WIRE_SHAPE_CAPS } from '../../../src/mcp/wire-shape/caps.js';
+import { RESULT_BYTE_CEILING } from '../../../src/mcp/wire-shape/caps.js';
 import {
   SEARCH_SCAN_PAGE_ROWS,
   searchMemories,
@@ -98,7 +98,7 @@ describe('searchMemories (pure handler)', () => {
     expect(r.limit_applied).toBe(10);
     const ts = r.matches.map((m) => m.timestamp);
     expect(ts).toEqual([...ts].sort().reverse());
-    expect(ts[0]).toBe('2026-04-28T16:00:00.000Z'); // most recent first
+    expect(ts[0]).toBe('2026-04-28T16:00:00.000Z');
   });
 
   it('query substring filter narrows to a single matching event', async () => {
@@ -161,13 +161,12 @@ describe('searchMemories (pure handler)', () => {
     expect(r.total_returned).toBe(2);
     expect(r.matches.every((m) => m.source.startsWith('git:'))).toBe(true);
     expect(r.matches.every((m) => m.content.toLowerCase().includes('commit'))).toBe(true);
-    // most recent first
     expect(r.matches[0]!.timestamp).toBe('2026-04-28T16:00:00.000Z');
   });
 
-  it('clamps limit > 50 down to 50', async () => {
+  it('applies a limit above 50 as given', async () => {
     const r = await searchMemories(store, { limit: 100 });
-    expect(r.limit_applied).toBe(50);
+    expect(r.limit_applied).toBe(100);
   });
 
   it('clamps non-positive limit up to 1', async () => {
@@ -212,10 +211,8 @@ describe('searchMemories (pure handler)', () => {
 
   it('filter-before-slice: out-of-overfetch substring match is still returned (item 022 Bug D)', async () => {
     const fresh = new MemoryStorage();
-    // Seed 30 events; the i=5 (6th oldest = 25th-newest) carries a unique
-    // substring. Pre-fix: limit=5 produces overfetch=20, which slices to the
-    // newest 20 BEFORE applying the content filter, so the 25th-newest match
-    // is dropped. Post-fix: filter runs across all events first, then slice.
+    // 30 events; the 25th-newest carries a unique substring, so the content
+    // filter must run before the slice.
     for (let i = 0; i < 30; i++) {
       const ts = new Date(Date.UTC(2026, 0, 1, 0, i, 0)).toISOString();
       await fresh.append({
@@ -233,9 +230,6 @@ describe('searchMemories (pure handler)', () => {
   });
 
   it('description clarifies substring (not semantic) search (item 022 Bug E)', async () => {
-    // SEARCH_MEMORIES_DESCRIPTION is exported; the e2e test below also
-    // verifies it via tools/list, but a unit-level assertion makes the
-    // intent explicit.
     const { SEARCH_MEMORIES_DESCRIPTION } =
       await import('../../../src/mcp/tools/search-memories.js');
     expect(SEARCH_MEMORIES_DESCRIPTION).toMatch(/case-insensitive literal substring/);
@@ -244,7 +238,6 @@ describe('searchMemories (pure handler)', () => {
 
   it('recency-only path returns DESC top-N regardless of fixture size', async () => {
     const big = new MemoryStorage();
-    // 250 events spanning 250 minutes; the most-recent 50 should win for a limit=50 query.
     for (let i = 0; i < 250; i++) {
       const ts = new Date(Date.UTC(2026, 0, 1, 0, i, 0)).toISOString();
       await big.append({
@@ -255,27 +248,44 @@ describe('searchMemories (pure handler)', () => {
     }
     const r = await searchMemories(big, { limit: 50 });
     expect(r.total_returned).toBe(50);
-    // most recent should be commit-249
     expect(r.matches[0]!.content).toBe('commit-249');
     expect(r.matches[49]!.content).toBe('commit-200');
   });
+
+  it('a limit above 50 pages through every match with query and without', async () => {
+    const big = new MemoryStorage();
+    for (let i = 0; i < 250; i++) {
+      await big.append({
+        source: 'git:bulk',
+        timestamp: new Date(Date.UTC(2026, 0, 1, 0, i, 0)).toISOString(),
+        content: `commit-${i}`,
+      });
+    }
+    for (const query of [undefined, 'commit-']) {
+      const seen: string[] = [];
+      let cursor: string | undefined;
+      let pages = 0;
+      do {
+        const r = await searchMemories(big, {
+          limit: 1_000,
+          ...(query !== undefined ? { query } : {}),
+          ...(cursor !== undefined ? { cursor } : {}),
+        });
+        expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThanOrEqual(
+          RESULT_BYTE_CEILING,
+        );
+        seen.push(...r.matches.map((m) => m.content));
+        cursor = r.next_cursor ?? undefined;
+        pages += 1;
+      } while (cursor !== undefined);
+      expect(seen).toEqual(Array.from({ length: 250 }, (_, i) => `commit-${249 - i}`));
+      expect(pages).toBeLessThan(5);
+    }
+  });
 });
 
-// Bug A — per-match content envelope cap.
-//
-// Surfaced by the 2026-05-08 15:54 PDT post-026+027 dogfooding round:
-// `search_memories(query='JSON-RPC', source_app='codex')` returned only 3
-// matches but 318,574 chars total — single matches at 138k / 85k / 94k. A
-// real Codex turn JSONL atom is ~100KB, and the response had no per-match
-// content cap at all. Distinct from Bug 3 (cluster envelope in
-// get_recent_work_context).
-//
-// Contract: each match's `content` is capped at PER_MATCH_CONTENT_CAP chars
-// total. When elided, the content becomes head + elision marker + tail, and
-// `bytes_elided` carries the dropped UTF-8 byte count so the consumer can size the
-// remainder.
-describe('searchMemories Bug A — per-match content envelope cap', () => {
-  it('content under cap is returned verbatim with no bytes_elided field', async () => {
+describe('searchMemories — matches come back as stored', () => {
+  it('a short turn is returned verbatim with no bytes_elided field', async () => {
     const store = new MemoryStorage();
     await store.append({
       source: 'fs:tiny',
@@ -286,18 +296,12 @@ describe('searchMemories Bug A — per-match content envelope cap', () => {
     expect(r.matches).toHaveLength(1);
     expect(r.matches[0]!.content).toBe('short turn that fits well under the per-match cap');
     expect(r.matches[0]!.bytes_elided).toBeUndefined();
-    // V1.6 (item 030): truncations is always present (empty when nothing clipped).
     expect(r.matches[0]!.truncations).toEqual([]);
   });
 
-  it('content over cap is elided to head + marker + tail; bytes_elided reports dropped bytes', async () => {
+  it('a turn that fits one result is returned whole', async () => {
     const store = new MemoryStorage();
-    // 100 KB of repeating text — mirrors the 15:54 PDT real-world ~100KB
-    // Codex match shape that motivated this fix.
-    const head = 'HEAD_SENTINEL_' + 'a'.repeat(50_000);
-    const tail = 'b'.repeat(50_000) + '_TAIL_SENTINEL';
-    const big = head + tail;
-    expect(big.length).toBe(100_028);
+    const big = 'HEAD_SENTINEL_' + 'a'.repeat(70_000) + '_TAIL_SENTINEL';
     await store.append({
       source: 'fs:big.jsonl',
       timestamp: '2026-05-08T22:00:00.000Z',
@@ -307,38 +311,82 @@ describe('searchMemories Bug A — per-match content envelope cap', () => {
     const r = await searchMemories(store, {});
 
     expect(r.matches).toHaveLength(1);
-    const m = r.matches[0]!;
-    // Net match content is bounded by the cap + a small marker overhead, NOT
-    // the original 100KB. Cap is the load-bearing invariant; assert it here.
-    expect(Buffer.byteLength(JSON.stringify(m.content), 'utf8')).toBeLessThanOrEqual(
-      WIRE_SHAPE_CAPS.match_content,
-    );
-    // Both ends present — caller can identify the original by sentinel
-    // strings without reading the middle.
-    expect(m.content.startsWith('HEAD_SENTINEL_')).toBe(true);
-    expect(m.content.endsWith('_TAIL_SENTINEL')).toBe(true);
-    // Elision marker is present and references a positive byte count.
-    expect(m.content).toMatch(/\[\d+\s*bytes elided\]/);
-    // bytes_elided is exposed as a top-level field on the match for
-    // programmatic consumers, and its value plus retained content equals the
-    // original byte length.
-    expect(typeof m.bytes_elided).toBe('number');
-    expect(m.bytes_elided).toBeGreaterThan(0);
-    // V1.6 (item 030): content cap fired → truncations contains "content".
-    expect(m.truncations).toContain('content');
+    expect(r.matches[0]!.content).toBe(big);
+    expect(r.matches[0]!.bytes_elided).toBeUndefined();
+    expect(r.matches[0]!.truncations).toEqual([]);
+    expect(r.warnings).toEqual([]);
+  });
+
+  it('one match with a ~300 KB tool output in metadata.tool_calls comes back as a stub under the ceiling', async () => {
+    const store = new MemoryStorage();
+    const id = await store.append({
+      source: 'fs:build.jsonl',
+      timestamp: '2026-05-08T22:00:00.000Z',
+      content: 'ran the build',
+      metadata: {
+        session_id: 'abc',
+        tool_calls: [{ name: 'Bash', args: 'npm run build', output: 'o'.repeat(300_000) }],
+      },
+    });
+    await store.append({
+      source: 'fs:build.jsonl',
+      timestamp: '2026-05-08T21:00:00.000Z',
+      content: 'ran the build earlier',
+    });
+
+    const first = await searchMemories(store, { query: 'ran the build' });
+    expect(Buffer.byteLength(JSON.stringify(first), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+    expect(first.matches).toHaveLength(1);
+    expect(first.matches[0]).toMatchObject({
+      id,
+      content: '',
+      truncations: ['content', 'metadata'],
+    });
+    expect(first.matches[0]!.metadata).toBeUndefined();
+    expect(first.matches[0]!.metadata_bytes_elided).toBeGreaterThan(300_000);
+    expect(first.warnings).toEqual([expect.stringContaining('[SEARCH_RESPONSE_CAP]')]);
+
+    const second = await searchMemories(store, {
+      query: 'ran the build',
+      cursor: first.next_cursor!,
+    });
+    expect(second.matches.map((m) => m.content)).toEqual(['ran the build earlier']);
+    expect(second.next_cursor).toBeNull();
+  });
+
+  it('a turn larger than one result comes back as an identity stub that get_atoms can hydrate', async () => {
+    const store = new MemoryStorage();
+    const id = await store.append({
+      source: 'fs:big.jsonl',
+      timestamp: '2026-05-08T22:00:00.000Z',
+      content: 'x'.repeat(100_000),
+      metadata: { session_id: 'abc' },
+    });
+
+    const r = await searchMemories(store, {});
+
+    expect(r.matches).toEqual([
+      {
+        id,
+        source: 'fs:big.jsonl',
+        timestamp: '2026-05-08T22:00:00.000Z',
+        content: '',
+        bytes_elided: 100_000,
+        metadata_bytes_elided: 20,
+        truncations: ['content', 'metadata'],
+      },
+    ]);
+    expect(r.next_cursor).toBeNull();
+    expect(r.warnings).toEqual([expect.stringContaining('[SEARCH_RESPONSE_CAP]')]);
   });
 
   it('every page stays under the result ceiling on a 10× ~100KB-match fixture, and the cursor reaches all ten (the 15:54 PDT failure mode)', async () => {
     const store = new MemoryStorage();
-    // Reproduce the 15:54 PDT shape exactly: many large matches under the
-    // codex prefix, all matching a substring query. Pre-fix: 3 matches blew
-    // 318k chars. Each turn is too large for a page by itself, so each is
-    // clipped and the pages continue through the cursor.
     for (let i = 0; i < 10; i++) {
       await store.append({
         source: `fs:codex-${i}.jsonl`,
         timestamp: `2026-05-08T22:00:${i.toString().padStart(2, '0')}.000Z`,
-        content: `JSON-RPC turn ${i} ` + 'x'.repeat(100_000), // 100KB body, like the real Codex turns
+        content: `JSON-RPC turn ${i} ` + 'x'.repeat(100_000),
       });
     }
 
@@ -350,12 +398,8 @@ describe('searchMemories Bug A — per-match content envelope cap', () => {
         limit: 10,
         ...(cursor !== undefined ? { cursor } : {}),
       });
-      // Hard envelope ceiling — the load-bearing acceptance check.
       expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
       expect(r.total_returned).toBeGreaterThan(0);
-      // Every match contributes a bytes_elided field, since each original
-      // content was ~100KB.
-      expect(r.matches.every((m) => typeof m.bytes_elided === 'number')).toBe(true);
       sources.push(...r.matches.map((m) => m.source));
       cursor = r.next_cursor ?? undefined;
     } while (cursor !== undefined);
@@ -363,88 +407,50 @@ describe('searchMemories Bug A — per-match content envelope cap', () => {
     expect(new Set(sources).size).toBe(10);
   });
 
-  it('V1.5.6 — total envelope stays under 25k on a 10× ~100KB-METADATA-tool_calls fixture (the 16:14 PDT failure mode)', async () => {
-    // Reproduce the 16:14 PDT post-Bug-A1-merge failure: content was capped
-    // (correctly) but metadata.tool_calls was 120-130KB per atom, so the
-    // per-match envelope was still ~133KB. Three matches blew the budget by
-    // 12.2× even after Bug A1's content cap. The V1.5.6 wire-shape
-    // projector's per-KEY metadata cap is what closes this. Test fails on a
-    // manual revert of the metadata cap — proves it's load-bearing.
+  it('returns tool_calls and every metadata key as stored, paging by the result ceiling', async () => {
     const store = new MemoryStorage();
+    const toolCalls = Array.from({ length: 10 }, (_, j) => ({
+      name: 'exec_command',
+      args: 'a'.repeat(2_000),
+      output: 'b'.repeat(1_000),
+      call_id: `call_${j}`,
+    }));
     for (let i = 0; i < 10; i++) {
       await store.append({
         source: `fs:codex-${i}.jsonl`,
         timestamp: `2026-05-08T22:00:${i.toString().padStart(2, '0')}.000Z`,
         content: `JSON-RPC turn ${i} short body`,
         metadata: {
-          // Small structured neighbours that should pass through verbatim.
           session_id: `019e09${i}`,
-          turn_index: i,
-          byte_offset: 100_000 + i,
           git_state: { branch: 'main' },
-          // Variadic heavy field — the actual bloat source post-026/027.
-          tool_calls: Array.from({ length: 30 }, (_, j) => ({
-            name: 'exec_command',
-            args: 'a'.repeat(2_000),
-            output: 'b'.repeat(1_000),
-            call_id: `call_${j}`,
-          })), // ~95KB serialized per atom
+          tool_calls: toolCalls,
+          ...Object.fromEntries(Array.from({ length: 40 }, (_, k) => [`key_${k}`, k])),
         },
       });
     }
 
-    const r = await searchMemories(store, { query: 'JSON-RPC', limit: 10 });
-
-    expect(r.total_returned).toBe(10);
-    const envelopeBytes = JSON.stringify(r).length;
-    expect(envelopeBytes).toBeLessThan(25_000);
-    // V1.5.6.1: tool_calls is now PROJECTED to a name trajectory (workflow
-    // shape), not opaqued out. Distinct from the per-key elision path.
-    expect(r.matches.every((m) => m.metadata_keys_projected?.includes('tool_calls'))).toBe(true);
-    expect(r.matches.every((m) => typeof m.metadata_bytes_elided === 'number')).toBe(true);
-    // Trajectory survives — every match carries the 30-entry exec_command
-    // workflow as a string array and a sibling histogram.
-    expect(
-      r.matches.every(
-        (m) =>
-          Array.isArray(m.metadata?.['tool_calls']) &&
-          (m.metadata!['tool_calls'] as string[]).length === 30,
-      ),
-    ).toBe(true);
-    expect(r.matches.every((m) => m.metadata?.['tool_calls_by_name'] !== undefined)).toBe(true);
-    // Per-KEY semantics: small structured metadata neighbours pass verbatim.
-    expect(r.matches.every((m) => m.metadata?.['session_id'] !== undefined)).toBe(true);
-    expect(r.matches.every((m) => m.metadata?.['git_state'] !== undefined)).toBe(true);
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const r = await searchMemories(store, {
+        query: 'JSON-RPC',
+        limit: 10,
+        ...(cursor !== undefined ? { cursor } : {}),
+      });
+      expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+      for (const m of r.matches) {
+        expect(m.metadata!['tool_calls']).toEqual(toolCalls);
+        expect(Object.keys(m.metadata!)).toHaveLength(43);
+        expect(m.truncations).toEqual([]);
+      }
+      seen.push(...r.matches.map((m) => m.source));
+      cursor = r.next_cursor ?? undefined;
+    } while (cursor !== undefined);
+    expect(new Set(seen).size).toBe(10);
   });
 });
 
 describe('searchMemories — whole-response UTF-8 budget', () => {
-  it('bounds thousands of individually-small metadata keys and keeps the atom identity', async () => {
-    const store = new MemoryStorage();
-    const metadata: Record<string, unknown> = {};
-    for (let i = 0; i < 2_500; i += 1) {
-      metadata[`key_${i.toString().padStart(4, '0')}`] = 'x'.repeat(900);
-    }
-    const id = await store.append({
-      source: 'fs:/tmp/adversarial-metadata.jsonl',
-      timestamp: '2026-05-08T23:00:00.000Z',
-      content: 'bounded metadata regression',
-      metadata,
-    });
-
-    const result = await searchMemories(store, { limit: 1 });
-
-    expect(result.matches[0]?.id).toBe(id);
-    expect(result.matches[0]?.metadata_keys_omitted).toBeGreaterThan(2_400);
-    expect(result.matches[0]?.truncations).toContain('metadata');
-    expect(result.warnings.some((warning) => warning.startsWith('[SEARCH_METADATA_CAP]'))).toBe(
-      true,
-    );
-    expect(Buffer.byteLength(JSON.stringify(result), 'utf8')).toBeLessThanOrEqual(
-      RESULT_BYTE_CEILING,
-    );
-  });
-
   it('pages every emoji-heavy match exactly once when the response budget trims pages', async () => {
     const store = new MemoryStorage();
     const ids: string[] = [];
@@ -481,7 +487,7 @@ describe('searchMemories — whole-response UTF-8 budget', () => {
     expect(new Set(observed).size).toBe(50);
   });
 
-  it('returns a bounded projected match for an escape-heavy source', async () => {
+  it('returns an escape-heavy source whole and bounds the echo of it', async () => {
     const store = new MemoryStorage();
     const hugeSource = 'fs:/' + '\\"'.repeat(7_000);
     const id = await store.append({
@@ -492,7 +498,8 @@ describe('searchMemories — whole-response UTF-8 budget', () => {
 
     const first = await searchMemories(store, { source: hugeSource, limit: 1 });
     expect(first.matches[0]?.id).toBe(id);
-    expect(first.matches[0]?.truncations).toContain('source');
+    expect(first.matches[0]?.source).toBe(hugeSource);
+    expect(first.matches[0]?.truncations).toEqual([]);
     expect(first.matches[0]?.content).toBe('identity fallback');
     expect(first.warnings.some((warning) => warning.startsWith('[SEARCH_QUERY_ECHO_CAP]'))).toBe(
       true,
@@ -504,8 +511,6 @@ describe('searchMemories — whole-response UTF-8 budget', () => {
   });
 });
 
-// Stored historical raw filesystem notifications (`metadata.surface ===
-// 'fs'`) must not crowd semantic atoms out of bounded retrieval windows.
 describe('searchMemories — historical raw filesystem events are excluded', () => {
   it('source_app cursor returns stored semantic atoms, not legacy raw notifications', async () => {
     const store = new MemoryStorage();
@@ -539,7 +544,6 @@ describe('searchMemories — historical raw filesystem events are excluded', () 
 
     const r = await searchMemories(store, { source_app: 'cursor', limit: 10 });
 
-    // Only the two semantic atoms should survive the historical-noise filter.
     expect(r.total_returned).toBe(2);
     expect(r.matches.every((m) => m.content.startsWith('EXTRACTOR_TURN_'))).toBe(true);
     expect(r.matches.every((m) => (m.metadata as { surface?: string }).surface !== 'fs')).toBe(
@@ -564,8 +568,6 @@ describe('searchMemories — historical raw filesystem events are excluded', () 
 
     const r = await searchMemories(store, { query: 'change', limit: 10 });
 
-    // Both atoms have "change" in content, but the raw notification must be
-    // excluded. Only the conversation turn survives.
     expect(r.total_returned).toBe(1);
     expect(r.matches[0]!.content).toBe('real conversation about the change event');
   });
@@ -660,9 +662,7 @@ describe('search_memories (end-to-end via MCP server)', () => {
         arguments: { since: 'yesterday' },
       }),
     )) as CallToolResultLike;
-    // SDK wraps zod failure into an error response — server stays up, no crash.
     expect(result.isError).toBe(true);
-    // Sanity: server is still alive and responsive afterwards.
     const ok = (await withClient(handle.url, async (c) =>
       c.callTool({ name: 'search_memories', arguments: {} }),
     )) as CallToolResultLike;
@@ -742,7 +742,6 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
     expect(found).toBeDefined();
     expect(found?.outputSchema).toBeDefined();
     expect(found?.annotations?.readOnlyHint).toBe(true);
-    // source_app appears in the input schema with the pinned enum.
     const props = found?.inputSchema?.properties ?? {};
     expect(props['source_app']).toBeDefined();
     const sourceApp = props['source_app'] as { enum?: string[] };
@@ -768,7 +767,6 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
 
   it('source_app maps to the same matches as the equivalent FS source_prefix', async () => {
     handle = await startMcpServer(store, { port: 0 });
-    // Fresh fixture with FS-prefixed sources matching the source_app contract.
     const fresh = new MemoryStorage();
     const HOME = (await import('node:os')).homedir();
     const codexPrefix = `fs:${HOME}/.codex/sessions/`;
@@ -999,13 +997,11 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
         source: 'git:bulk',
         timestamp: ts,
         content: c,
-        // Use a stable id-shaped content to make assertions readable. The
-        // storage will assign random UUIDs; we identify by content instead.
+        // Storage assigns random UUIDs, so rows are identified by content.
       });
     }
     handle = await startMcpServer(fresh, { port: 0 });
 
-    // Page through 5 same-ms-tied rows in pages of 2; assert no skip / no dup.
     const seen: string[] = [];
     let cursor: string | null = null;
     for (let p = 0; p < 5; p++) {
@@ -1036,8 +1032,7 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
         content: isNeedle ? `event-${i} needle` : `event-${i}`,
       });
     }
-    // The 6 needle events end up most-recent-first as i=1, 5, 12, 18, 24, 28
-    // (see how the ts is computed: `30 - i` minutes — smaller i = later).
+    // Smaller i is later: the timestamp is `30 - i` minutes.
     handle = await startMcpServer(fresh, { port: 0 });
 
     const first = (await withClient(handle.url, async (c) =>
@@ -1062,7 +1057,6 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
     expect(p2.next_cursor).toBeNull();
     expect(p2.matches.every((m) => m.content.includes('needle'))).toBe(true);
 
-    // No duplicates across pages.
     const allIds = [...p1.matches, ...p2.matches].map((m) => m.id);
     expect(new Set(allIds).size).toBe(allIds.length);
   });
@@ -1114,7 +1108,6 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
       structuredContent?: unknown;
     }
 
-    // (a) not base64
     const r1 = (await withClient(handle.url, async (c) =>
       c.callTool({
         name: 'search_memories',
@@ -1125,7 +1118,6 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
     expect(r1.content?.[0]?.text).toMatch(/cursor|JSON|base64|object|field/i);
     expect(r1.structuredContent).toBeUndefined();
 
-    // (b) base64 of '{}' — valid base64, invalid shape
     const r2 = (await withClient(handle.url, async (c) =>
       c.callTool({
         name: 'search_memories',
@@ -1135,7 +1127,6 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
     expect(r2.isError).toBe(true);
     expect(r2.structuredContent).toBeUndefined();
 
-    // (c) base64 of '{"timestamp":"..."}' — missing id
     const r3 = (await withClient(handle.url, async (c) =>
       c.callTool({
         name: 'search_memories',
@@ -1161,7 +1152,6 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
     );
   });
 
-  // Item 037 / AC3 — repo_path filter.
   it('AC3: repo_path filters results to atoms whose metadata.repo_root matches', async () => {
     const store = new MemoryStorage();
     await store.append({
@@ -1265,7 +1255,6 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
   });
 
   it('substring-query path: every storage scan is row-bounded', async () => {
-    // Instrument a storage that records every filter passed to query().
     const calls: Array<Record<string, unknown>> = [];
     const inner = new MemoryStorage();
     for (let i = 0; i < 30; i++) {
@@ -1296,12 +1285,6 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
   });
 });
 
-// Item 038 / AC0: `source` (exact) + `metadata_match` expansion.
-//
-// Tests cover the 3-way precedence rule, the storage whitelist defense, the
-// repo_path/repo_root merge precedence + conflict, the next_cursor invariant
-// over the new exact filter, and backward compat (calls without the new
-// params behave identically to today).
 describe('searchMemories — AC0 source (exact) + metadata_match', () => {
   function seedSiblingSources(): Promise<MemoryStorage> {
     const store = new MemoryStorage();
@@ -1396,7 +1379,6 @@ describe('searchMemories — AC0 source (exact) + metadata_match', () => {
     expect(caught).not.toBeNull();
     expect(caught!.message).toContain('search_memories: ');
     expect(caught!.message).toContain('not_on_whitelist');
-    // Dynamic interpolation: each whitelist key surfaces in the message.
     expect(caught!.message).toContain('workspace_id');
     expect(caught!.message).toContain('composer_id');
     expect(caught!.message).toContain('session_id');
@@ -1477,7 +1459,6 @@ describe('searchMemories — AC0 source (exact) + metadata_match', () => {
 
   it('(j) next_cursor pagination works with `source` exact filter (source-agnostic)', async () => {
     const store = new MemoryStorage();
-    // 12 atoms in one source; paginate at limit=5 → 3 pages.
     for (let i = 0; i < 12; i++) {
       await store.append({
         source: 'fs:/x.jsonl',
@@ -1505,7 +1486,6 @@ describe('searchMemories — AC0 source (exact) + metadata_match', () => {
     });
     expect(p3.matches).toHaveLength(2);
     expect(p3.next_cursor).toBeNull();
-    // Coverage is the union of all three pages, no duplicates.
     const seen = new Set<string>([
       ...p1.matches.map((m) => m.id),
       ...p2.matches.map((m) => m.id),

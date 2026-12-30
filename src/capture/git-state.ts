@@ -1,9 +1,4 @@
-// Live git-state probe for Layer 2 ("cheap world state").
-//
-// Runs cheap git probes in a target cwd and returns a GitState snapshot.
-// Caches per-cwd for FRESH_TTL_MS so a burst of turn emissions in the same
-// repo doesn't fan out into N subprocesses. Failures are silent (returns
-// undefined) — non-git-repo cwds are common and not interesting.
+// Git-state probe, cached per cwd. Failures return undefined.
 
 import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
@@ -17,11 +12,9 @@ const execFileAsync = promisify(execFile);
 
 /** A sample is "fresh" iff captured_at - turn_timestamp ≤ FRESHNESS_WINDOW_MS. */
 export const FRESHNESS_WINDOW_MS = 30_000;
-/** Cached samples are reused inside this window — burst-safe. */
 const CACHE_TTL_MS = 5_000;
 
-// Bound for long-running serve-trace, where many distinct cwds may be touched.
-// Map preserves insertion order, so we evict the oldest entry when at cap.
+// Map preserves insertion order, so the oldest entry is evicted at the cap.
 const CACHE_MAX_ENTRIES = 256;
 
 function lruSet<K, V>(map: Map<K, V>, key: K, value: V): void {
@@ -74,9 +67,7 @@ export async function probeGitState(
   const now = Date.now();
   const turnMs = Date.parse(turnTimestampIso);
   const fresh = Number.isFinite(turnMs) && now - turnMs <= FRESHNESS_WINDOW_MS;
-  // Historical turns get nothing useful out of a current git probe — the
-  // sample reflects HEAD at extraction time, not at the turn's actual moment.
-  // Skip the subprocess fan-out entirely for them so boot-scan stays fast.
+  // A current git probe says nothing about a historical turn; skip it.
   if (!fresh) return undefined;
 
   const cached = cache.get(cwd);
@@ -125,10 +116,8 @@ export async function probeGitState(
   return { ...state, fresh };
 }
 
-// Branch is stable across most turn windows, so probing it is safe even for
-// stale (boot-scanned) turns where probeGitState would refuse — branch rarely
-// lies the way HEAD or dirty_count would. Reading .git/HEAD directly avoids a
-// subprocess and keeps boot scan cheap.
+// Reading .git/HEAD directly avoids a subprocess, so the branch is probed
+// even for stale turns.
 const BRANCH_CACHE_TTL_MS = 5_000;
 interface BranchCacheEntry {
   branch: string | null;
@@ -155,7 +144,6 @@ export async function readBranch(cwd: string | undefined): Promise<string | unde
   return branch ?? undefined;
 }
 
-/** For tests: clear the in-memory cache. */
 export function _resetGitStateCache(): void {
   cache.clear();
   branchCache.clear();

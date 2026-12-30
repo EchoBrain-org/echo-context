@@ -22,7 +22,7 @@ Stop when the evidence answers the question. For exhaustive coverage, continue t
 | `find_clusters` | Send only `cursor`. Use a group's `membership_cursor` for members after its representatives, or the top-level `next_cursor` for the next page. |
 | `search_memories`, `get_atoms` | Repeat the original arguments and add `cursor` set to the returned `next_cursor`. |
 
-A zero-match search with `[SEARCH_SCAN_BUDGET]` leaves older candidates unscanned. `atoms_missing_ids` do not exist; other unreturned IDs wait behind `next_cursor`. Cite the source and mention any clipping, missing coverage, or freshness limit that affects the answer.
+`atoms_missing_ids` do not exist; other unreturned IDs wait behind `next_cursor`. Cite the source and mention any clipping, missing coverage, or freshness limit that affects the answer.
 
 ## Founder-live journal
 

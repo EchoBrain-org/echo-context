@@ -32,9 +32,9 @@ export function matchesClaudeCode(source: string): boolean {
 }
 
 export const adaptClaudeCode: Adapter = (event: CaptureEvent): NormalizedContextEvent | null => {
-  // The source-prefix dispatch is intentionally coarse: a `fs:.../.claude/projects/.../*.jsonl`
-  // event might be a current turn pair or a migrated raw stat notification
-  // for the same path. Only the turn-pair envelope belongs to this adapter.
+  // Source-prefix dispatch is coarse: an event under this prefix may be a turn
+  // pair or a raw stat notification for the same path. Only the turn-pair
+  // envelope belongs to this adapter.
   const pair = tryParseTurnPair(event.content);
   if (pair === null) return null;
 

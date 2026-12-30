@@ -29,10 +29,9 @@ interface SnapshotTail {
 }
 
 /**
- * Record this copy's origin. The copy is a full backup of its source, so a
- * source that migrate itself produced already carries a lineage table. That
- * record describes the source's origin rather than this copy's; it is
- * replaced, with its digest carried forward so the chain stays recoverable.
+ * Record this copy's origin. A source that migrate itself produced already
+ * carries a lineage record describing its own origin; it is replaced, with
+ * its digest carried forward so the chain stays recoverable.
  */
 export function writeCopyLineage(
   db: Database.Database,

@@ -588,7 +588,6 @@ function assertRealPath(
   }
 }
 
-/** Verify the externally selected receipt and every object it binds. */
 export function verifyPromotionReceipt(input: {
   startPath: string;
   cliPath?: string;

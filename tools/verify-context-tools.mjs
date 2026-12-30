@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// AC3: launch raw-pinned source and accepted-target MCP registrars over stdio,
-// consume the sealed fixture, and compare full descriptors/results byte-wise.
+// Launch the pinned-source and target MCP registrars over stdio, feed the
+// sealed fixture, and compare descriptors and results byte-wise.
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -133,9 +133,8 @@ export function validateFixture(fixture) {
   return fixture;
 }
 
-// This exact scratch bootstrap is emitted unchanged for source and target and
-// hash-bound in provenance. The pinned server.ts is HTTP-only; the bootstrap
-// uses the actual registrar modules with the SDK's real stdio transport.
+// This scratch bootstrap is emitted unchanged for source and target and is
+// hash-bound in provenance.
 const HARNESS = String.raw`import { writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';

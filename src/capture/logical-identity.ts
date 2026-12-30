@@ -6,12 +6,9 @@ export function isValidCodexLogicalTurnId(value: unknown): value is string {
 }
 
 /** Recover the millisecond creation time encoded in a UUIDv7 identifier.
- *
- * Codex preserves its UUIDv7 turn id when it copies parent history into a
- * forked session, but rewrites the JSONL line timestamp to the fork time. The
- * identifier is therefore the only truthful occurrence clock carried by both
- * the original observation and every inherited copy.
- */
+ * Codex keeps the UUIDv7 turn id when it copies parent history into a fork
+ * but rewrites the line timestamp to the fork time, so the id is the only
+ * truthful occurrence clock shared by the original and its copies. */
 export function occurredAtFromUuidV7(id: string | undefined): string | undefined {
   if (!isValidCodexLogicalTurnId(id)) return undefined;
   const millis = Number.parseInt(id.replaceAll('-', '').slice(0, 12), 16);

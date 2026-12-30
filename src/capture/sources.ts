@@ -5,8 +5,7 @@ import { isNonEmptyString } from '../guards.js';
 import { ECHO_STATE_PATHS } from '../echo-home/state-paths.js';
 import { parseJson } from '../util/json.js';
 
-// Git capture is opt-in. A standalone context package must never assume that
-// a product repository exists at a developer-specific path.
+// Git capture is opt-in.
 export const DEFAULT_GIT_REPOS = [] as const;
 
 export const CAPTURED_SOURCES = {
@@ -20,14 +19,8 @@ export const CAPTURED_SOURCES = {
   git_repos: [...DEFAULT_GIT_REPOS],
 } as const;
 
-// ~/.echo-context/state/capture-sources.json schema:
-// {
-//   "schema_version": 1,
-//   "updated_at": "2026-05-28T00:00:00.000Z",
-//   "git_repos": ["/absolute/path/to/git/repo"]
-// }
-// The file stores user-managed capture repos. With an empty default, every
-// actively captured git repository must be named explicitly in this file.
+// ~/.echo-context/state/capture-sources.json lists the git repositories to
+// capture; none are captured by default.
 export interface CaptureSourcesConfig {
   schema_version: 1;
   updated_at: string;

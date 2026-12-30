@@ -51,7 +51,6 @@ export function heuristicLabel(
 
   if (dominant === undefined || dominant.count < 2) return undefined;
 
-  // Verb mode across atoms (action.verb || action.kind)
   const verbCount = new Map<string, number>();
   for (const atom of atoms) {
     const v = atom.action.verb ?? atom.action.kind;
@@ -86,7 +85,6 @@ function labelFromArtifact(art: ArtifactRef): string | undefined {
 }
 
 function idTail(id: string): string | undefined {
-  // After the last "::" or "/" or ":"
   const sepCandidates = ['::', '/', ':'];
   let tail = id;
   for (const sep of sepCandidates) {

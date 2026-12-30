@@ -5,8 +5,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { startMcpServer, type McpServerHandle } from '../../src/mcp/server.js';
 import { MemoryStorage } from '../../src/storage/memory.js';
 
-// The standalone echo-context MCP roster is exactly these six read-only
-// context tools — no coord/product/loop extras, and capture is service-only.
+// The MCP roster is exactly these six read-only context tools; capture is
+// service-only.
 const EXPECTED_TOOLS = [
   'echo_ping',
   'echo_resolve_mru',

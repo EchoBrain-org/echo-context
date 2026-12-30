@@ -2,21 +2,8 @@ import { renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
-// 067 — Graceful-shutdown forensic artifact contract.
-//
-// `flushRecentMcpCallLog(path, now?)` writes the current ring snapshot as
-// JSONL to `path` during daemon shutdown, rewriting any still-`pending`
-// entry in place to `killed_during_shutdown` with `duration_ms` measured
-// from the entry's `ts` to the flush time. The write is atomic via
-// tmp-then-rename (POSIX `rename(2)`): a consumer reading the path sees
-// either the prior complete file or the new complete file, never a
-// truncated mid-write artifact.
-//
-// Accepted contract gap: non-graceful death (SIGKILL, OOM, panic before
-// the hook runs, host power loss) provides no execution window for the
-// flush, so the dying ring is lost. A write-on-every-call shadow log is
-// the only mechanism that could close that gap; deferred until ops
-// evidence justifies the latency and surface area.
+// `flushRecentMcpCallLog` writes the ring snapshot as JSONL at shutdown, marking pending
+// entries `killed_during_shutdown`. A non-graceful death loses the ring.
 
 export type RecentMcpCallStatus = 'pending' | 'ok' | 'error' | 'killed_during_shutdown';
 
@@ -144,11 +131,8 @@ export function flushRecentMcpCallLog(path: string, now = Date.now()): void {
     calls.length === 0
       ? ''
       : calls.map((entry) => JSON.stringify(publicClone(entry))).join('\n') + '\n';
-  // writeFileSync is intentional: shutdown may drain the event loop the
-  // instant the hook returns, so an async write could be aborted mid-flight.
-  // Atomicity is via tmp-then-rename: POSIX rename(2) is atomic, so any
-  // consumer reading `path` sees either the prior complete file or the new
-  // complete file, never a truncated mid-write artifact.
+  // Synchronous because shutdown may drain the event loop as soon as the hook returns.
+  // tmp-then-rename is atomic: a reader sees the prior complete file or the new one.
   const tmp = path + '.tmp';
   try {
     writeFileSync(tmp, body);
@@ -157,9 +141,7 @@ export function flushRecentMcpCallLog(path: string, now = Date.now()): void {
     try {
       unlinkSync(tmp);
     } catch {
-      // Best-effort cleanup: leaking the tmp file is acceptable, destroying
-      // the prior breadcrumb is not. ENOENT here is expected when the
-      // failure happened before tmp was created.
+      // Best-effort cleanup of the tmp file.
     }
     throw err;
   }
@@ -207,7 +189,6 @@ function projectArgs(tool: string, args: unknown): Record<string, unknown> {
         window_hours: numberValue(obj['window_hours']),
         repo_path_present: isPresent(obj['repo_path']),
         group_by: stringValue(obj['group_by']),
-        page_size: numberValue(obj['page_size']),
         representative_limit: numberValue(obj['representative_limit']),
         cursor_present: isPresent(obj['cursor']),
       };

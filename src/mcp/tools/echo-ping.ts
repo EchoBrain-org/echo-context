@@ -2,9 +2,6 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { strictInputSchema } from '../util/strict-input.js';
 
-// Output schema mirrors the handler's return shape exactly. Small enough that
-// full mirroring (vs. the permissive z.record(z.unknown()) used for the deeply
-// nested cluster/atom bodies in get_recent_work_context) is the right call.
 const echoPingOutputSchema = {
   pong: z.boolean(),
   received: z.string().optional(),

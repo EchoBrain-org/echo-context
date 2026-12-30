@@ -126,7 +126,6 @@ describe('startMcpServer', () => {
         arguments: {
           since: '2026-05-20T09:00:00.000Z',
           until: '2026-05-20T11:00:00.000Z',
-          view: 'compact',
         },
       }),
     )) as CallToolResultLike & { structuredContent?: Record<string, unknown>; isError?: boolean };
@@ -205,7 +204,7 @@ describe('startMcpServer', () => {
     const result = (await withClient(handle.url, async (client) =>
       client.callTool({
         name: 'get_atoms',
-        arguments: { atom_ids: [id], view: 'compact' },
+        arguments: { atom_ids: [id] },
       }),
     )) as CallToolResultLike & { structuredContent?: Record<string, unknown>; isError?: boolean };
 
@@ -259,16 +258,8 @@ describe('startMcpServer', () => {
     }
   });
 
-  // --- Stateless transport regression tests (item 027) ----------------------
-  //
-  // These pin ECHO's MCP HTTP behavior to the documented stateless mode of
-  // StreamableHTTPServerTransport (sessionIdGenerator: undefined,
-  // enableJsonResponse: true). The motivating failure is Codex's RMCP client
-  // continuing to send a stale `Mcp-Session-Id` header after the ECHO daemon
-  // restarts. Pre-fix that produced HTTP 400 `no active session`, which Codex
-  // surfaced as `Deserialize error: data did not match any variant of untagged
-  // enum JsonRpcMessage`. Post-fix the server has no session memory at all,
-  // so a stale header is ignored and the request succeeds.
+  // The transport is stateless: a stale `Mcp-Session-Id` header from a client
+  // that outlived a daemon restart is ignored.
 
   async function rawPost(
     url: string,
@@ -288,10 +279,6 @@ describe('startMcpServer', () => {
   }
 
   it('tools/call echo_ping with a stale Mcp-Session-Id and no prior initialize succeeds (HTTP 200)', async () => {
-    // Root-cause regression test: simulates Codex's exact failure path after
-    // an ECHO daemon restart. The new process has no session map, so a stale
-    // session header from a long-lived client must NOT trigger the old
-    // "no active session" 400. With stateless transport the header is ignored.
     const storage = new MemoryStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
@@ -307,11 +294,8 @@ describe('startMcpServer', () => {
     );
 
     expect(resp.status).toBe(200);
-    // Stateless mode advertises no session header on responses.
     expect(resp.headers.get('mcp-session-id')).toBeNull();
 
-    // JSON response mode: content-type is application/json, body is a single
-    // JSON-RPC envelope (not an SSE stream).
     expect(resp.headers.get('content-type')).toMatch(/application\/json/);
     const env = JSON.parse(resp.text) as {
       jsonrpc: string;

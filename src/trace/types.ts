@@ -17,10 +17,7 @@ export interface Query {
   window_hours?: number;
   limit?: number;
   format?: ResponseFormat;
-  /** Item 037 / AC4: optional work-artifact (repo) scope. The trace
-   *  builder itself does not filter on this — storage applies the
-   *  metadata_match — but the value rides through Query → QueryEcho so
-   *  callers can see what scoped their result set. */
+  /** Storage applies this scope; the trace builder only carries it through. */
   repo_path?: string;
 }
 
@@ -30,8 +27,7 @@ export interface QueryEcho {
   artifact_hint: ArtifactHint | null;
   format: ResponseFormat;
   window_hours: number;
-  /** Item 037 / AC4: the normalised `repo_path` that scoped this
-   *  response. `null` when omitted by the caller. */
+  /** The normalised `repo_path` that scoped this response, or `null`. */
   repo_path: string | null;
 }
 
@@ -81,10 +77,8 @@ export interface Truncation {
   clusters_returned: number;
   clusters_total: number;
   truncated: boolean;
-  // Per-source atom counts across the entire window, computed BEFORE
-  // rank-and-truncate drops sibling clusters. Lets a consumer answer
-  // "was source X active in this window?" even when source X's cluster
-  // got dropped from `clusters[]` by `limit`. Item 029.
+  // Per-source atom counts across the whole window, computed before ranking
+  // and truncation drop clusters.
   source_breakdown?: Record<string, number>;
 }
 
@@ -99,7 +93,6 @@ export interface RecentWorkContextResponse {
 }
 
 export interface RankSignals {
-  recent_activity: boolean;
   matches_artifact_hint: boolean;
   has_unresolved_open_loop: boolean;
   has_open_loop: boolean;
