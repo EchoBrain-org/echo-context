@@ -68,8 +68,6 @@ a re-read by design:
 - A turn without a turn id whose time moved by more than a second, or whose
   stored time ran more than a second ahead of its own because thousands of
   events before it shared one timestamp and have since left the file.
-- Turns without a turn id that share one timestamp, when a turn is put in
-  before them.
 - A turn first stored in two segments, because the session paused for more
   than a minute: it is stored as one whole turn.
 - A Codex turn with tool calls that 0.1.0-beta.10 or earlier stored. Those

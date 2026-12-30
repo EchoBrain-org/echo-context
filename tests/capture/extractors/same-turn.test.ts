@@ -357,6 +357,21 @@ describe("a re-read asks whether a turn is already stored", () => {
       expect(await rows()).toBe(2);
     });
 
+    it("knows turns that share one timestamp when a turn is put in before them", async () => {
+      const turn = (n: number): Turn => ({
+        content: `USER: Q${n}\n\nASSISTANT: A${n}`,
+        metadata: { ...bare, byte_offset: n * 100 },
+      });
+      let previous = await firstRead(turn(1));
+      previous = await firstRead(turn(2), previous);
+      expect(await firstRead(turn(3), previous)).toBe(later(2));
+
+      previous = await reread(turn(0));
+      for (const n of [1, 2, 3]) previous = await reread(turn(n), previous);
+      expect(previous).toBe(later(3));
+      expect(await rows()).toBe(4);
+    });
+
     it("stores the second of two turns that say the same within a second, appended after the first", async () => {
       const previous = await firstRead({ metadata: bare });
       expect(await reread({ metadata: bare })).toBe(previous);
