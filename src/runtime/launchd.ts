@@ -606,8 +606,9 @@ function launchdAgentIsDisabled(label: string): boolean {
 }
 
 /** Refuse while another agent of this package names the same port and can
- * start at login or is running now: whichever launchd loads first takes the
- * port, and the commands here manage only the labels they are given. */
+ * start at login or is loaded now, since launchd starts a loaded agent again
+ * even when it is disabled: whichever starts first takes the port, and the
+ * commands here manage only the labels they are given. */
 function assertNoOtherAgentOnPort(port: number, managed: readonly string[]): void {
   const folder = join(homedir(), 'Library', 'LaunchAgents');
   if (!existsSync(folder)) return;
@@ -622,11 +623,12 @@ function assertNoOtherAgentOnPort(port: number, managed: readonly string[]): voi
     ) {
       continue;
     }
-    if (!launchdAgentIsDisabled(label) || serviceIsRunning(label)) {
+    if (!launchdAgentIsDisabled(label) || launchdProcess(label).loaded) {
       const target = `${launchDomain()}/${label}`;
       throw new Error(
         `launch agent ${label} also uses port ${port} and can start; ` +
-          `stop and disable it first: launchctl bootout ${target}; launchctl disable ${target}`,
+          `disabling it alone leaves it loaded, so run both, in this order: ` +
+          `launchctl bootout ${target}; launchctl disable ${target}`,
       );
     }
   }

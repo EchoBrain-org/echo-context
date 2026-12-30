@@ -47,6 +47,40 @@ describe('what install and cutover refuse before they change anything', () => {
     expect(fakeLaunchd.loaded()).toEqual([NEW]);
   }, 60_000);
 
+  it('refuses a cutover while a third agent is disabled but still loaded, and says to boot it out first', async () => {
+    await scratch.installOld();
+    leaveThirdAgent();
+    // Only `launchctl disable` was run: launchd keeps the agent loaded and
+    // starts it again, here as soon as the old agent lets go of the port.
+    await fakeLaunchd.restore({
+      disabled: [THIRD],
+      jobs: [
+        { label: OLD, running: true },
+        { label: THIRD, running: false },
+      ],
+    });
+    fakeLaunchd.onChange = (call) => {
+      if (call !== `launchctl bootout ${OLD}`) return;
+      fakeLaunchd.onChange = null;
+      fakeLaunchd.spawnSync('/bin/launchctl', ['kickstart', `gui/0/${THIRD}`]);
+    };
+
+    await expect(scratch.cutover()).rejects.toThrow(
+      new RegExp(
+        `launch agent ${THIRD} also uses port ${scratch.newConfig.port}.*run both, in this order: ` +
+          `launchctl bootout gui/\\d+/${THIRD}; launchctl disable gui/\\d+/${THIRD}`,
+      ),
+    );
+    expect(fakeLaunchd.running()).toEqual([OLD]);
+    expect(existsSync(authorityReceiptPath(scratch.newConfig.home))).toBe(false);
+    expect(existsSync(scratch.plistPath(NEW))).toBe(false);
+
+    fakeLaunchd.bootout(THIRD);
+    await scratch.cutover();
+    expect(readAuthorityReceipt(scratch.newConfig.home).status).toBe('active_next');
+    expect(fakeLaunchd.running()).toEqual([NEW]);
+  }, 60_000);
+
   it('refuses to install a candidate on the port the live agent uses, and leaves nothing behind', async () => {
     await scratch.installOld();
 
