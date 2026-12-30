@@ -14,7 +14,12 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
 import { leaveUnmergedLog } from '../fixtures/database-files.js';
-import { backupDatabase, readDatabaseState, restoreDatabase } from '../../src/storage/backup.js';
+import {
+  backupDatabase,
+  eventsMissingFrom,
+  readDatabaseState,
+  restoreDatabase,
+} from '../../src/storage/backup.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 
 describe('backing a database up and restoring it', () => {
@@ -50,6 +55,21 @@ describe('backing a database up and restoring it', () => {
     expect(readDatabaseState(backup, { check: true })).toEqual(held);
     expect(held.events).toBe(5);
     expect(existsSync(`${backup}.partial`)).toBe(false);
+  });
+
+  it('counts the rows one database holds that another does not', async () => {
+    const { db, backup } = await database(3);
+    await backupDatabase(db, backup);
+    const store = new SqliteStorage(db);
+    await store.append({
+      source: 'fs:/tmp/session.jsonl',
+      timestamp: '2026-07-21T12:00:00.000Z',
+      content: 'later',
+    });
+    store.close();
+
+    expect(eventsMissingFrom(db, backup)).toBe(1);
+    expect(eventsMissingFrom(backup, db)).toBe(0);
   });
 
   it('includes what a killed daemon left only in its write-ahead log', async () => {

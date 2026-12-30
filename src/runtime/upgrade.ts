@@ -17,6 +17,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWrite } from '../echo-home/adapters/atomic-write.js';
 import {
   backupDatabase,
+  eventsMissingFrom,
   readDatabaseState,
   restoreDatabase,
   type DatabaseState,
@@ -80,6 +81,14 @@ export interface UpgradeRecord {
      * and only then does going back restore it. */
     holds: DatabaseState | null;
   };
+  /** The database a return replaced, copied aside before it was: set once
+   * per upgrade, so a rerun cannot put a poorer copy in its place. */
+  replaced?: {
+    path: string;
+    holds: DatabaseState;
+    /** Events it holds that the backup does not. */
+    notInBackup: number;
+  };
   error?: string;
 }
 
@@ -106,6 +115,9 @@ export interface UpgradeResult {
   did: string[];
   /** Why an upgrade went back, when it did. */
   error?: string;
+  /** The copy kept of the database a return replaced, and the commands that
+   * put the new version back on it. */
+  replaced?: { path: string; events: number; notInBackup: number; bringBack: string };
   undo?: string;
   restoreByHand?: string;
 }
@@ -421,6 +433,18 @@ async function goBack(
 
   if (record.step === 'restoring') {
     if (record.backup.holds !== null) {
+      if (record.replaced === undefined) {
+        // Refused while another process writes the database.
+        acquireDatabaseAuthority(record.databasePath)?.release();
+        const path = join(dirname(record.backup.path), 'context.before-restore.db');
+        const holds = await backupDatabase(record.databasePath, path);
+        record.replaced = { path, holds, notInBackup: eventsMissingFrom(path, record.backup.path) };
+        writeRecord(record, 'restoring');
+        did.push(
+          `kept the database being replaced in ${path}: ${holds.events} events, ` +
+            `${record.replaced.notInBackup} of them not in the backup, quick_check ok`,
+        );
+      }
       const restored = await restoreDatabase(
         record.backup.path,
         record.databasePath,
@@ -461,6 +485,23 @@ async function goBack(
   writeRecord(record, 'restored');
 }
 
+/** The commands that put the new version back on the database a return
+ * replaced: upgrade again, which backs up what the previous version has, then
+ * restore the copy by hand and have the service accept it. */
+function bringBack(record: UpgradeRecord, copyPath: string): string {
+  const label = record.label === DEFAULT_LAUNCHD_LABEL ? '' : ` --label ${record.label}`;
+  const from = record.previous.label === record.label ? '' : ` --from-label ${record.previous.label}`;
+  const digests =
+    ` --expected-artifact-digest ${record.next.artifactDigest}` +
+    ` --expected-promotion-receipt-digest ${record.next.promotionReceiptDigest}`;
+  return (
+    `echo-context upgrade${label}${from}${digests}; ` +
+    `launchctl bootout gui/${process.getuid?.() ?? ''}/${record.label}; ` +
+    `sqlite3 '${record.databasePath}' ".restore '${copyPath}'"; ` +
+    `echo-context install --replace${label}${digests}`
+  );
+}
+
 function result(
   record: UpgradeRecord,
   outcome: UpgradeResult['outcome'],
@@ -478,6 +519,16 @@ function result(
     recordPath: upgradeRecordPath(record.label),
     did,
     ...(record.error !== undefined && !upgraded ? { error: record.error } : {}),
+    ...(record.replaced !== undefined && !upgraded
+      ? {
+          replaced: {
+            path: record.replaced.path,
+            events: record.replaced.holds.events,
+            notInBackup: record.replaced.notInBackup,
+            bringBack: bringBack(record, record.replaced.path),
+          },
+        }
+      : {}),
     ...(upgraded
       ? {
           undo: `echo-context restore${record.label === DEFAULT_LAUNCHD_LABEL ? '' : ` --label ${record.label}`}`,

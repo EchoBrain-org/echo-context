@@ -40,6 +40,7 @@ describe('upgrade and restore against a scratch home', () => {
 
   const db = (): string => scratch.oldConfig.dbPath;
   const backup = (): string => join(scratch.oldConfig.home, 'backup', 'context.db');
+  const putAside = (): string => join(scratch.oldConfig.home, 'backup', 'context.before-restore.db');
   const agentsDir = (): string => join(scratch.home, 'Library', 'LaunchAgents');
   const state = (path = db()) => readDatabaseState(path, { check: true });
   const sha = (path: string): string =>
@@ -285,6 +286,41 @@ describe('upgrade and restore against a scratch home', () => {
     await expectOneHealthyAgent(OLD);
   });
 
+  it('keeps a checked copy of the database a restore replaces, and says what only it holds', async () => {
+    const before = await oldVersionInstalled();
+    await scratch.upgrade();
+    storeOneMoreEvent();
+
+    const restored = await scratch.restore();
+
+    expect(restored.replaced).toMatchObject({ path: putAside(), events: before.events + 1, notInBackup: 1 });
+    expect(restored.replaced?.bringBack).toContain(`.restore '${putAside()}'`);
+    expect(restored.did.join('\n')).toMatch(/1 of them not in the backup/);
+    expect(state(putAside())).toMatchObject({
+      schemaVersion: latestSchemaVersion(),
+      events: before.events + 1,
+    });
+    const copy = new Database(putAside(), { readonly: true });
+    expect(copy.prepare("SELECT content FROM events WHERE id = 'after-upgrade'").get()).toEqual({
+      content: 'later',
+    });
+    copy.close();
+    // What the first run reported is still there to be read.
+    expect((await scratch.restore()).replaced).toEqual(restored.replaced);
+  });
+
+  it('does not replace the database when its copy cannot be taken', async () => {
+    const before = await oldVersionInstalled();
+    await scratch.upgrade();
+    storeOneMoreEvent();
+    mkdirSync(`${putAside()}.partial`, { recursive: true });
+
+    await expect(scratch.restore()).rejects.toThrow(/the return to .* is not finished/);
+
+    expect(state()).toMatchObject({ schemaVersion: latestSchemaVersion(), events: before.events + 1 });
+    expect(readUpgradeRecord(OLD)?.step).toBe('restoring');
+  });
+
   it('does not restore the database again after a return that missed its deadline', async () => {
     const before = await oldVersionInstalled();
     // Neither the new version nor the old one put back answers in time.
@@ -466,6 +502,7 @@ describe('upgrade and restore against a scratch home', () => {
     it('a return to the old version is finished by running restore or upgrade again, and the database is restored once', async () => {
       const before = await oldVersionInstalled();
       await scratch.upgrade();
+      storeOneMoreEvent();
       const points = distinct(await pointsOf(OLD, () => scratch.restore()));
 
       const interrupted = points.filter((candidate) =>
@@ -497,6 +534,11 @@ describe('upgrade and restore against a scratch home', () => {
             events: before.events + kept,
           });
           expect(turnsNothingElseHolds(), where).toBe(kept);
+          // The copy is the database the new version left, however often the return ran.
+          expect(state(putAside()), where).toMatchObject({
+            schemaVersion: latestSchemaVersion(),
+            events: before.events + 1,
+          });
           expect(scratch.plistOf(OLD), where).toBe(before.plist);
           await expectOneHealthyAgent(OLD, where);
         }

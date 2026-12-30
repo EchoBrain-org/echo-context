@@ -41,6 +41,24 @@ export function readDatabaseState(dbPath: string, options: { check: boolean }): 
   }
 }
 
+/** How many events `dbPath` holds that `otherPath` does not, by id. Neither
+ * file is written, and no row is read into memory. */
+export function eventsMissingFrom(dbPath: string, otherPath: string): number {
+  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  try {
+    db.prepare('ATTACH DATABASE ? AS other').run(otherPath);
+    const { missing } = db
+      .prepare(
+        `SELECT count(*) AS missing FROM main.events AS mine
+          WHERE NOT EXISTS (SELECT 1 FROM other.events AS theirs WHERE theirs.id = mine.id)`,
+      )
+      .get() as { missing: number };
+    return missing;
+  } finally {
+    db.close();
+  }
+}
+
 function sameState(left: DatabaseState, right: DatabaseState): boolean {
   return (
     left.schemaVersion === right.schemaVersion &&

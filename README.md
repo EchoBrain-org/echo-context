@@ -625,8 +625,30 @@ again rather than stay on one.
 Turns captured since the upgrade are not in the backup. The previous version
 resumes from the capture checkpoints in the backup and reads the session files
 again from there, so every such turn whose session file is still on disk is
-captured again. Lost: rows whose session file was deleted or rewritten in
-between.
+captured again. A turn whose session file was deleted or rewritten in between
+is not: it is only in the database `restore` replaces.
+
+So `restore` first copies that database, with the same checked copy as the
+backup, to `context.before-restore.db` beside the backup, and does not replace
+the database if the copy cannot be taken. It prints, under `replaced`, the
+copy's path, how many events it holds, how many of them the backup does not
+(`notInBackup`), and the commands that put the new version back on it:
+
+```sh
+"$EXACT_CLI" upgrade \
+  --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
+  --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST"
+launchctl bootout gui/$(id -u)/com.echo.context
+sqlite3 "$DB" ".restore '$HOME/.echo-context/backup/context.before-restore.db'"
+"$EXACT_CLI" install --replace \
+  --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
+  --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST"
+```
+
+The upgrade backs up what the previous version has stored since, so that is
+not lost either; the last command has the service accept the restored
+database, on the same port and path. One such copy is kept: a later `restore`
+replaces it, once its own copy is verified. Nothing else removes it.
 
 ### Restoring the database by hand
 
