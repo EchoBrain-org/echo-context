@@ -597,8 +597,15 @@ async function installLaunchdAgentUnlocked(
 ): Promise<LaunchdInstallResult> {
   const label = options.label ?? DEFAULT_LAUNCHD_LABEL;
   assertLabel(label);
-  assertNoOtherAgentOnPort(options.config.port, [label]);
   const plistPath = join(homedir(), 'Library', 'LaunchAgents', `${label}.plist`);
+  if (!existsSync(plistPath) && options.replace === true) {
+    // Without its plist there is no port, home or database to keep.
+    throw new Error(
+      `no launch agent ${label} is installed (${plistPath}); --replace replaces an installed ` +
+        `agent and keeps its port, home and database`,
+    );
+  }
+  assertNoOtherAgentOnPort(options.config.port, [label]);
   if (existsSync(plistPath) && options.replace !== true) {
     throw new Error(`launch agent already exists: ${plistPath} (pass --replace to replace it)`);
   }

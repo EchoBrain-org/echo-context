@@ -77,6 +77,16 @@ describe('install against a scratch home', () => {
     });
   });
 
+  it('refuses to replace an agent that is not installed, and makes nothing', async () => {
+    await expect(scratch.installAs(CANDIDATE, true)).rejects.toThrow(
+      new RegExp(`no launch agent ${CANDIDATE} is installed.*--replace`),
+    );
+
+    expect(existsSync(scratch.plistPath(CANDIDATE))).toBe(false);
+    expect(existsSync(scratch.newConfig.dbPath)).toBe(false);
+    expect(fakeLaunchd.running()).toEqual([]);
+  });
+
   it('installs an agent and waits for its exact health', async () => {
     await scratch.installOld();
     expect(fakeLaunchd.running()).toEqual([OLD]);
