@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   existsSync,
@@ -16,7 +17,8 @@ export interface PidLock {
   release: () => void;
 }
 
-function isProcessAlive(pid: number): boolean {
+export function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -25,9 +27,35 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-/** The pid a lock file holds, `null` if it holds none, `undefined` if there
- * is no file. */
-function readPid(path: string): number | null | undefined {
+/** When the process with this id started, as `ps` words it; null when it
+ * cannot be told. A process id is reused, a start time with it is not. */
+export function processIdentity(pid: number): string | null {
+  const result = spawnSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
+    encoding: 'utf8',
+  });
+  if (result.status !== 0) return null;
+  const identity = (result.stdout ?? '').trim();
+  return identity.length > 0 ? identity : null;
+}
+
+/** Whether the process a lock names still runs: its id is alive and, where
+ * both start times are known, it started when the owner did. */
+export function sameLiveProcess(pid: number, identity: string | null): boolean {
+  if (!isProcessAlive(pid)) return false;
+  const observed = processIdentity(pid);
+  return identity === null || observed === null || observed === identity;
+}
+
+interface Owner {
+  pid: number | null;
+  identity: string | null;
+  /** The file as it was read, to tell whether it is still this owner's. */
+  text: string;
+}
+
+/** What a lock file says of its owner: a pid on the first line, when that
+ * process started on the second. `undefined` if there is no file. */
+function readOwner(path: string): Owner | undefined {
   let text: string;
   try {
     text = readFileSync(path, 'utf8');
@@ -35,8 +63,13 @@ function readPid(path: string): number | null | undefined {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw err;
   }
-  const value = Number(text.trim());
-  return Number.isInteger(value) && value > 0 ? value : null;
+  const [first = '', second = ''] = text.split('\n');
+  const value = Number(first.trim());
+  return {
+    pid: Number.isInteger(value) && value > 0 ? value : null,
+    identity: second.trim().length > 0 ? second.trim() : null,
+    text,
+  };
 }
 
 function unlinkIfPresent(path: string): void {
@@ -60,7 +93,7 @@ function placeWithoutLink(own: string, path: string): void {
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
     throw new Error(
-      `another process is taking the daemon PID lock at ${path}; if none is, remove ${placing}`,
+      `another process is taking the lock at ${path}; if none is, remove ${placing}`,
     );
   }
   try {
@@ -84,7 +117,7 @@ function placeWithoutLink(own: string, path: string): void {
 export function acquirePidLock(path: string): PidLock {
   mkdirSync(dirname(path), { recursive: true });
   const own = `${path}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-  writeFileSync(own, `${process.pid}\n`, { mode: 0o600 });
+  writeFileSync(own, `${process.pid}\n${processIdentity(process.pid) ?? ''}\n`, { mode: 0o600 });
   try {
     for (let attempt = 0; attempt < 4; attempt += 1) {
       try {
@@ -98,14 +131,17 @@ export function acquirePidLock(path: string): PidLock {
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
       }
-      const owner = readPid(path);
+      const owner = readOwner(path);
       if (owner === undefined) continue;
-      if (owner !== null && isProcessAlive(owner)) {
-        throw new Error(`echo-context daemon is already running (pid ${owner})`);
+      if (owner.pid !== null && sameLiveProcess(owner.pid, owner.identity)) {
+        throw new Error(
+          `another echo-context install, upgrade, restore or uninstall is already running ` +
+            `(pid ${owner.pid})`,
+        );
       }
-      const replacing = acquirePidLock(`${path}.${owner ?? 'unreadable'}`);
+      const replacing = acquirePidLock(`${path}.${owner.pid ?? 'unreadable'}`);
       try {
-        if (readPid(path) === owner) {
+        if (readOwner(path)?.text === owner.text) {
           renameSync(own, path);
           return held(path);
         }
@@ -116,7 +152,7 @@ export function acquirePidLock(path: string): PidLock {
   } finally {
     unlinkIfPresent(own);
   }
-  throw new Error(`could not acquire daemon PID lock at ${path}`);
+  throw new Error(`could not acquire the lock at ${path}`);
 }
 
 function held(path: string): PidLock {
@@ -126,7 +162,7 @@ function held(path: string): PidLock {
     release: () => {
       if (released) return;
       released = true;
-      if (readPid(path) === process.pid) unlinkIfPresent(path);
+      if (readOwner(path)?.pid === process.pid) unlinkIfPresent(path);
     },
   };
 }

@@ -1,30 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import Database from 'better-sqlite3';
+import { processIdentity, sameLiveProcess } from './pid-lock.js';
 
 export interface DatabaseAuthorityLock {
   dbPath: string;
   release: () => void;
-}
-
-function processIdentity(pid: number): string | null {
-  const result = spawnSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
-    encoding: 'utf8',
-  });
-  if (result.status !== 0) return null;
-  const identity = (result.stdout ?? '').trim();
-  return identity.length > 0 ? identity : null;
-}
-
-function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM';
-  }
 }
 
 /**
@@ -67,12 +48,10 @@ export function acquireDatabaseAuthority(
         | { owner_pid: number; owner_identity: string; database_identity: string }
         | undefined;
       if (existing !== undefined) {
-        const observedIdentity = processIdentity(existing.owner_pid);
-        const sameLiveProcess =
+        if (
           existing.database_identity === databaseIdentity &&
-          isProcessAlive(existing.owner_pid) &&
-          (observedIdentity === null || observedIdentity === existing.owner_identity);
-        if (sameLiveProcess) {
+          sameLiveProcess(existing.owner_pid, existing.owner_identity)
+        ) {
           throw new Error(
             `context database already has a live writer (pid ${existing.owner_pid})`,
           );

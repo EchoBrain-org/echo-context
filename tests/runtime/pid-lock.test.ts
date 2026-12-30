@@ -113,7 +113,7 @@ describe('the pid lock', () => {
 
   it('holds this process id until it is released, and leaves nothing behind', () => {
     const lock = acquirePidLock(path);
-    expect(readFileSync(path, 'utf8')).toBe(`${process.pid}\n`);
+    expect(readFileSync(path, 'utf8')).toMatch(new RegExp(`^${process.pid}\\n.+\\n$`));
     expect(() => acquirePidLock(path)).toThrow(`already running (pid ${process.pid})`);
     lock.release();
     expect(readdirSync(dir)).toEqual([]);
@@ -122,7 +122,17 @@ describe('the pid lock', () => {
   it('takes over a lock left by a process that has died', () => {
     writeFileSync(path, `${DEAD_PID}\n`);
     const lock = acquirePidLock(path);
-    expect(readFileSync(path, 'utf8')).toBe(`${process.pid}\n`);
+    expect(readFileSync(path, 'utf8')).toMatch(new RegExp(`^${process.pid}\\n.+\\n$`));
+    lock.release();
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it('takes over a lock whose process id now belongs to another, later process', () => {
+    // This process is alive under that id, and did not start when the owner did.
+    writeFileSync(path, `${process.pid}\nMon Jan  1 00:00:00 2001\n`);
+    const lock = acquirePidLock(path);
+    expect(readFileSync(path, 'utf8')).not.toContain('2001');
+    expect(() => acquirePidLock(path)).toThrow(`is already running (pid ${process.pid})`);
     lock.release();
     expect(readdirSync(dir)).toEqual([]);
   });
@@ -130,7 +140,7 @@ describe('the pid lock', () => {
   it('takes over a lock file that holds no process id', () => {
     writeFileSync(path, '');
     const lock = acquirePidLock(path);
-    expect(readFileSync(path, 'utf8')).toBe(`${process.pid}\n`);
+    expect(readFileSync(path, 'utf8')).toMatch(new RegExp(`^${process.pid}\\n.+\\n$`));
     lock.release();
     expect(existsSync(path)).toBe(false);
   });
@@ -139,7 +149,7 @@ describe('the pid lock', () => {
     writeFileSync(path, `${DEAD_PID}\n`);
     writeFileSync(`${path}.${DEAD_PID}`, `${DEAD_PID - 1}\n`);
     const lock = acquirePidLock(path);
-    expect(readFileSync(path, 'utf8')).toBe(`${process.pid}\n`);
+    expect(readFileSync(path, 'utf8')).toMatch(new RegExp(`^${process.pid}\\n.+\\n$`));
     lock.release();
     expect(readdirSync(dir)).toEqual([]);
   });
@@ -172,7 +182,7 @@ describe('the pid lock', () => {
 
     it('holds this process id until it is released, and leaves nothing behind', () => {
       const lock = acquirePidLock(path);
-      expect(readFileSync(path, 'utf8')).toBe(`${process.pid}\n`);
+      expect(readFileSync(path, 'utf8')).toMatch(new RegExp(`^${process.pid}\\n.+\\n$`));
       expect(() => acquirePidLock(path)).toThrow(`already running (pid ${process.pid})`);
       lock.release();
       expect(readdirSync(dir)).toEqual([]);
@@ -181,7 +191,7 @@ describe('the pid lock', () => {
     it('takes over a lock left by a process that has died', () => {
       writeFileSync(path, `${DEAD_PID}\n`);
       const lock = acquirePidLock(path);
-      expect(readFileSync(path, 'utf8')).toBe(`${process.pid}\n`);
+      expect(readFileSync(path, 'utf8')).toMatch(new RegExp(`^${process.pid}\\n.+\\n$`));
       lock.release();
       expect(readdirSync(dir)).toEqual([]);
     });
@@ -189,7 +199,7 @@ describe('the pid lock', () => {
     it('does not take the lock while another process is putting its file there, and names what to remove', () => {
       mkdirSync(`${path}.placing`);
       expect(() => acquirePidLock(path)).toThrow(
-        `another process is taking the daemon PID lock at ${path}; if none is, remove ${path}.placing`,
+        `another process is taking the lock at ${path}; if none is, remove ${path}.placing`,
       );
       expect(readdirSync(dir)).toEqual(['daemon.pid.placing']);
     });
