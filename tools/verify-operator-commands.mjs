@@ -798,7 +798,6 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       const finished = await cli(upgrade(one), { expectFailure: true });
       const result = printed(finished);
       check(result.outcome === 'restored', `outcome ${result.outcome}`);
-      check(/finished the return to .* that was under way/.test(finished.stderr), `unexpected message: ${finished.stderr}`);
       check(
         result.did.some((line) => line.startsWith('left the database alone')) &&
           !result.did.some((line) => line.startsWith('restored the database')),
@@ -1083,13 +1082,14 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
     check(!existsSync(plistPath(one)), 'the restore left the new plist');
     check(ledger(database(homeAdopted)).digest === adopted.digest, 'the restore changed the stored events');
 
-    // The stopped agent first, while the other still serves the port.
-    for (const name of [stale, versioned]) await cli(['uninstall', '--label', name]);
-    check((await health(port)) === undefined, 'a service is still answering');
+    // The stopped agent, while the other still serves the port.
+    await cli(['uninstall', '--label', stale]);
+    check(await servedBy(port, versioned), 'uninstalling the stopped agent disturbed the service');
   });
 
   if (!REAL_LAUNCHD) {
-    const homeKilled = join(scratch, 'homes', 'killed');
+    // The adopted installation, back under its versioned label.
+    const homeKilled = homeAdopted;
     const adopt = upgrade(one, ['--from-label', versioned]);
     const bringBackOf = (copy, runtimeHome) =>
       `echo-context ${adopt.join(' ')}; ` +
@@ -1098,7 +1098,6 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       `echo-context install --replace --label ${one} ${digests.join(' ')}`;
 
     await step('a killed restore: install under what its record names is refused; the previous release, started by hand, captures a turn; the next run keeps that turn in a new copy, and the documented commands bring it back', async () => {
-      await installPrevious(versioned, homeKilled);
       writeSession('claude', 'killed-history');
       await until('the previous release to store a turn', captured(homeKilled, 'killed-history'));
       check(printed(await cli(adopt)).outcome === 'upgraded', 'the adoption failed');
@@ -1106,7 +1105,9 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
 
       await killedRestore(one);
       check((await reported(port)) === undefined, 'something serves after the kill');
-      const [firstCopy] = record(one).putAside;
+      // The newest copy is the killed run's; earlier returns of this installation left theirs.
+      const copiesAtTheKill = record(one).putAside;
+      const firstCopy = copiesAtTheKill.at(-1);
       const firstBytes = sha256(keptDatabaseOf(firstCopy));
 
       // A service under the previous label, or beside it on the same database.
@@ -1142,15 +1143,23 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       const result = printed(finished);
       check(result.outcome === 'restored', `outcome ${result.outcome}`);
       check(
+        finished.stderr.includes(`finished the return to ${versioned} that was under way`),
+        `unexpected message: ${finished.stderr}`,
+      );
+      check(
         result.did.some((line) => line.startsWith('kept the files of the database being replaced')) &&
           result.did.some((line) => line.startsWith('restored the database from')),
         `unexpected steps: ${result.did.join('; ')}`,
       );
       await expectServing(versioned, homeKilled, previous.version);
       check(ledger(database(homeKilled)).holding('killed-weeks-later') === 0, 'the database is not the backup\'s');
-      check(result.putAside.length === 2 && result.putAside[0].path === firstCopy.path, `unexpected copies: ${JSON.stringify(result.putAside)}`);
+      check(
+        result.putAside.length === copiesAtTheKill.length + 1 &&
+          result.putAside.at(-2).path === firstCopy.path,
+        `unexpected copies: ${JSON.stringify(result.putAside.map((each) => each.path))}`,
+      );
       check(sha256(keptDatabaseOf(firstCopy)) === firstBytes, 'the first copy was changed');
-      const [, kept] = result.putAside;
+      const kept = result.putAside.at(-1);
       check(kept.of === database(homeKilled) && kept.notInBackup >= 1, `unexpected copy: ${JSON.stringify(kept)}`);
       const copy = ledger(keptDatabaseOf(kept));
       check(copy.holding('killed-weeks-later') > 0, 'the turn that was in no backup and no session file is in no copy');
@@ -1172,8 +1181,10 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       check((await run('/bin/rm', ['-r', firstCopy.path])).status === 0, 'rm -r failed');
       const after = printed(await cli(adopt));
       check(
-        after.putAside.length === 1 && after.putAside[0].path === kept.path && existsSync(kept.path),
-        `unexpected copies: ${JSON.stringify(after.putAside)}`,
+        after.putAside.length === copiesAtTheKill.length &&
+          after.putAside.at(-1).path === kept.path &&
+          after.putAside.every((each) => each.path !== firstCopy.path && existsSync(each.path)),
+        `unexpected copies: ${JSON.stringify(after.putAside.map((each) => each.path))}`,
       );
     });
 
@@ -1182,17 +1193,12 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       ['the start of the file, which SQLite then no longer takes for a database', () => ({ at: 0, length: 4096 })],
     ]) {
       await step(`a live database damaged in ${what} is copied aside as it is and returned to its backup`, async () => {
-        if (what.startsWith('forty')) {
-          // Enough rows for the middle of the file to be table pages.
-          writeBacklog('damage', 1_500);
-          await until('the new version to store the backlog', captured(homeKilled, 'answer damage 1499'), 120_000);
-        }
         const upgraded = printed(await cli(adopt));
         check(['upgraded', 'unchanged'].includes(upgraded.outcome), `outcome ${upgraded.outcome}: ${upgraded.error}`);
         await until('the new version to be healthy', () => servedBy(port, one), 120_000);
         const backup = ledger(backupOf(homeKilled));
         check(backup.sound, 'the backup is not sound');
-        const copiesBefore = record(one).putAside.length;
+        const copiesBefore = record(one).putAside.filter((each) => existsSync(each.path)).length;
 
         // The daemon dies, as on a disk error, so that nothing it writes on
         // the way down mends or changes the file.
@@ -1213,7 +1219,7 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
         await expectServing(versioned, homeKilled, previous.version, 120_000);
         const returned = ledger(database(homeKilled));
         check(returned.schema === backup.schema && returned.events >= backup.events, 'the database is not its backup');
-        check(result.putAside.length === copiesBefore + 1, `unexpected copies: ${JSON.stringify(result.putAside)}`);
+        check(result.putAside.length === copiesBefore + 1, `unexpected copies: ${JSON.stringify(result.putAside.map((each) => each.path))}`);
         const kept = result.putAside.at(-1);
         check(sha256(keptDatabaseOf(kept)) === damaged, 'the copy is not the damaged file, byte for byte');
         if (at === 0) {
@@ -1256,10 +1262,13 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       returned.close();
       check(triggers === 0, 'the database is not its backup');
       await until('the previous release to store what the new one could not', captured(homeKilled, 'unhealthy-codex'), 120_000);
-      await cli(['uninstall', '--label', versioned]);
-      check((await health(port)) === undefined, 'a service is still answering');
     });
   }
+
+  await step('uninstall after the return: nothing is left serving', async () => {
+    await cli(['uninstall', '--label', versioned]);
+    check((await health(port)) === undefined, 'a service is still answering');
+  });
 }
 
 async function main() {
