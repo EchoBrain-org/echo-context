@@ -19,10 +19,7 @@ import {
 } from "./interface.js";
 import {
   CAPTURE_CHECKPOINT_CURSOR_BYTES,
-  CAPTURE_CHECKPOINT_EXTRACTOR_BYTES,
   CAPTURE_CHECKPOINT_FIELD_BUDGETS,
-  CAPTURE_CHECKPOINT_PARTITION_BYTES,
-  CAPTURE_CHECKPOINT_RESOURCE_BYTES,
   CAPTURE_CHECKPOINT_STATE_BYTES,
   CAPTURE_CHECKPOINT_UPDATED_AT_BYTES,
   CaptureCheckpointFieldExceededError,
@@ -104,12 +101,6 @@ interface EventDescriptor extends RawEventDescriptor {
 }
 
 interface RawCaptureCheckpointRow {
-  extractor: string | null;
-  extractor_bytes: number;
-  resource: string | null;
-  resource_bytes: number;
-  partition: string | null;
-  partition_bytes: number;
   position: number | null;
   cursor: string | null;
   cursor_bytes: number | null;
@@ -122,9 +113,6 @@ interface RawCaptureCheckpointRow {
 }
 
 interface CaptureCheckpointRow extends RawCaptureCheckpointRow {
-  extractor: string;
-  resource: string;
-  partition: string;
   state: string;
   updated_at: string;
 }
@@ -168,9 +156,6 @@ function assertCaptureCheckpointRowFits(
   row: RawCaptureCheckpointRow,
 ): asserts row is CaptureCheckpointRow {
   const requiredFields = [
-    ["extractor", row.extractor, row.extractor_bytes],
-    ["resource", row.resource, row.resource_bytes],
-    ["partition", row.partition, row.partition_bytes],
     ["state", row.state, row.state_bytes],
     ["updated_at", row.updated_at, row.updated_at_bytes],
   ] as const;
@@ -197,13 +182,12 @@ function assertCaptureCheckpointRowFits(
 }
 
 function rowToCaptureCheckpoint(
+  key: Required<CaptureCheckpointKey>,
   row: RawCaptureCheckpointRow,
 ): CaptureCheckpoint {
   assertCaptureCheckpointRowFits(row);
   const checkpoint: CaptureCheckpoint = {
-    extractor: row.extractor,
-    resource: row.resource,
-    partition: row.partition,
+    ...key,
     state: JSON.parse(row.state) as Record<string, unknown>,
     updated_at: row.updated_at,
   };
@@ -217,24 +201,6 @@ function rowToCaptureCheckpoint(
 /** Oversized or non-text values stay inside SQLite; only a NULL sentinel and
  * the byte count enter JS. */
 const CAPTURE_CHECKPOINT_COLUMNS = `
-  CASE
-    WHEN typeof(extractor) = 'text'
-      AND length(CAST(extractor AS BLOB)) <= ${CAPTURE_CHECKPOINT_EXTRACTOR_BYTES}
-    THEN extractor ELSE NULL
-  END AS extractor,
-  length(CAST(extractor AS BLOB)) AS extractor_bytes,
-  CASE
-    WHEN typeof(resource) = 'text'
-      AND length(CAST(resource AS BLOB)) <= ${CAPTURE_CHECKPOINT_RESOURCE_BYTES}
-    THEN resource ELSE NULL
-  END AS resource,
-  length(CAST(resource AS BLOB)) AS resource_bytes,
-  CASE
-    WHEN typeof(partition) = 'text'
-      AND length(CAST(partition AS BLOB)) <= ${CAPTURE_CHECKPOINT_PARTITION_BYTES}
-    THEN partition ELSE NULL
-  END AS partition,
-  length(CAST(partition AS BLOB)) AS partition_bytes,
   position,
   CASE
     WHEN cursor IS NULL THEN NULL
@@ -258,8 +224,6 @@ const CAPTURE_CHECKPOINT_COLUMNS = `
   END AS updated_at,
   length(CAST(updated_at AS BLOB)) AS updated_at_bytes`;
 
-// An embedding stored by an older version stays in its column; nothing reads
-// it, so it is neither loaded nor counted.
 const EVENT_PAYLOAD_COLUMNS = "id, source, timestamp, content, metadata";
 
 /** `octet_length` reads a value's size from the row header, so sizing a row
@@ -759,7 +723,7 @@ export class SqliteStorage implements Storage {
     const normalized = normalizeCaptureCheckpointKey(key);
     const row = this.getCaptureCheckpointStmt.get(normalized) as
       RawCaptureCheckpointRow | undefined;
-    return row === undefined ? null : rowToCaptureCheckpoint(row);
+    return row === undefined ? null : rowToCaptureCheckpoint(normalized, row);
   }
 
   async upsertCaptureCheckpoint(

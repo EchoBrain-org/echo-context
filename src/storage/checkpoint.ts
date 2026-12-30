@@ -196,9 +196,3 @@ export function normalizeCaptureCheckpointInput(
   if (mtimeMs !== undefined) checkpoint.mtime_ms = mtimeMs;
   return checkpoint;
 }
-
-export function cloneCaptureCheckpoint(
-  checkpoint: CaptureCheckpoint,
-): CaptureCheckpoint {
-  return normalizeCaptureCheckpointInput(checkpoint);
-}
