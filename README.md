@@ -55,7 +55,8 @@ A stored event is the same turn when both of these hold:
 2. It is that turn. If the turn and the stored event both carry a provider
    turn id, the ids must be equal and time plays no part. If either has no
    id, the event must be stored within one second of the turn, and one stored
-   event stands for one turn only: the next turn has to find a later one.
+   event stands for one turn only: a second turn that says the same within
+   that second has to find an event of its own, or is stored.
 
 The order of concern is: never lose a turn that is new or changed; then never
 report an unchanged turn as new; a turn stored once more is the lesser fault.
