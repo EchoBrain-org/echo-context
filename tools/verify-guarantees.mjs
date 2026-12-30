@@ -1473,6 +1473,20 @@ export const GUARANTEES = [
     proof: 'copies the database\'s files as they are before a restore replaces them',
   },
   {
+    id: 'restore-reads-before-it-copies',
+    rule: 'A return writes nothing to the database or its log before it has copied them.',
+    where: RESTORE_RULE,
+    violation: [
+      text(
+        UPGRADE,
+        '    assertNoLiveWriter(record.databasePath);',
+        '    assertNoLiveWriter(record.databasePath);\n    acquireDatabaseAuthority(record.databasePath)?.release();',
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'copies the database\'s files as they are before a restore replaces them',
+  },
+  {
     id: 'restore-needs-copy',
     rule: 'A restore that cannot copy the database\'s files aside does not replace them.',
     where: RESTORE_RULE,
@@ -1501,14 +1515,14 @@ export const GUARANTEES = [
     proof: 'a killed return, run again after a service was started by hand and captured',
   },
   {
-    id: 'restore-asks-for-the-writer-row',
-    rule: 'A return does not write over a database that another process is writing, on any run.',
+    id: 'restore-asks-after-the-writer',
+    rule: 'A return does not write over a database whose writer row names a running process, on any run.',
     where: RESTORE_RULE,
     violation: [
       text(
         UPGRADE,
-        'function putAside(record: UpgradeRecord): string {\n  acquireDatabaseAuthority(record.databasePath)?.release();',
-        'function putAside(record: UpgradeRecord): string {',
+        '    assertNoLiveWriter(record.databasePath);',
+        '    if (Date.now() < 0) assertNoLiveWriter(record.databasePath);',
       ),
     ],
     tests: [UPGRADES],

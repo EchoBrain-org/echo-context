@@ -468,11 +468,15 @@ describe('upgrade and restore against a scratch home', () => {
     storeOneMoreEvent();
     // What a killed daemon leaves: a turn that is only in the log.
     leaveUnmergedLog(db(), 'only-in-the-log');
+    const [file, log] = bytesOf(db());
+    expect(log).not.toBeNull();
 
     const restored = await scratch.restore();
 
     const [copy] = copiesPutAside();
     expect(copiesPutAside()).toHaveLength(1);
+    // Nothing was written to the database or its log before they were copied.
+    expect(bytesOf(copied(copy!)).slice(0, 2)).toEqual([file, log]);
     expect(recorded()).toEqual([copy]);
     expect(restored.putAside).toMatchObject([{ path: copy, of: db(), notInBackup: 2 }]);
     expect(Date.parse(restored.putAside![0]!.at)).toBeLessThanOrEqual(Date.now());

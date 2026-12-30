@@ -11,6 +11,45 @@ export interface DatabaseAuthorityLock {
   release: () => void;
 }
 
+/** The process the writer row names, when it still runs and the row was
+ * taken on this file. */
+function liveWriter(db: Database.Database, dbPath: string): number | null {
+  const dbStat = statSync(dbPath);
+  const existing = db
+    .prepare(
+      `SELECT owner_pid, owner_identity, database_identity
+         FROM context_authority
+        WHERE lock_name = 'writer'`,
+    )
+    .get() as
+    | { owner_pid: number; owner_identity: string; database_identity: string }
+    | undefined;
+  return existing !== undefined &&
+    existing.database_identity === `${dbStat.dev}:${dbStat.ino}` &&
+    sameLiveProcess(existing.owner_pid, existing.owner_identity)
+    ? existing.owner_pid
+    : null;
+}
+
+/** Refuse while a running process holds the database's writer row. Nothing
+ * is written: the row is read, not taken, so the files stay as they are. */
+export function assertNoLiveWriter(dbPath: string): void {
+  if (!existsSync(dbPath)) return;
+  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  try {
+    const hasWriterRow =
+      db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'context_authority'")
+        .get() !== undefined;
+    const pid = hasWriterRow ? liveWriter(db, dbPath) : null;
+    if (pid !== null) {
+      throw new LiveWriterError(`context database already has a live writer (pid ${pid})`);
+    }
+  } finally {
+    db.close();
+  }
+}
+
 /**
  * Acquire the database's logical writer row in an IMMEDIATE transaction.
  * Unlike a home-scoped PID file, this cannot be bypassed by using a second
@@ -47,24 +86,9 @@ export function acquireDatabaseAuthority(
   const databaseIdentity = `${dbStat.dev}:${dbStat.ino}`;
   try {
     const acquire = db.transaction(() => {
-      const existing = db
-        .prepare(
-          `SELECT owner_pid, owner_identity, database_identity
-             FROM context_authority
-            WHERE lock_name = 'writer'`,
-        )
-        .get() as
-        | { owner_pid: number; owner_identity: string; database_identity: string }
-        | undefined;
-      if (existing !== undefined) {
-        if (
-          existing.database_identity === databaseIdentity &&
-          sameLiveProcess(existing.owner_pid, existing.owner_identity)
-        ) {
-          throw new LiveWriterError(
-            `context database already has a live writer (pid ${existing.owner_pid})`,
-          );
-        }
+      const pid = liveWriter(db, dbPath);
+      if (pid !== null) {
+        throw new LiveWriterError(`context database already has a live writer (pid ${pid})`);
       }
       db.prepare(
         `INSERT INTO context_authority(

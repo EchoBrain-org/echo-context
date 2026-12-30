@@ -28,7 +28,11 @@ import { latestSchemaVersion, SqliteStorage } from '../storage/sqlite.js';
 import { assertWalFitsDatabase } from '../storage/wal-fit.js';
 import { ECHO_CONTEXT_VERSION } from '../version.js';
 import { resolveContextRuntimeConfig, type ContextRuntimeConfig } from './config.js';
-import { acquireDatabaseAuthority, LiveWriterError } from './database-authority.js';
+import {
+  acquireDatabaseAuthority,
+  assertNoLiveWriter,
+  LiveWriterError,
+} from './database-authority.js';
 import {
   acquireAuthorityOperationLock,
   assertNoOtherAgentOnPort,
@@ -601,13 +605,11 @@ async function goForward(
 
 /** How many events the database about to be replaced holds that its backup
  * does not, or null when the database cannot be read. Refused while another
- * process is the database's writer or holds it locked; a database that
- * cannot be read has no writer to ask after, and is not opened for writing. */
+ * process is the database's writer or holds it locked. The database is only
+ * read, so its files are still as the service left them when they are copied. */
 function onlyInDatabase(record: UpgradeRecord): number | null {
   try {
-    // Opening a file beside another file's log would write that log into it.
-    assertWalFitsDatabase(record.databasePath);
-    acquireDatabaseAuthority(record.databasePath)?.release();
+    assertNoLiveWriter(record.databasePath);
     return eventsMissingFrom(record.databasePath, record.backup.path);
   } catch (err) {
     const code = (err as { code?: string }).code;
