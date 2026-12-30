@@ -161,6 +161,42 @@ function checkpointContract(name: string, create: () => StorageHarness): void {
       },
     );
 
+    it("replaces every field of a checkpoint, and clears one the new write leaves out", async () => {
+      const key = { extractor: "codex", resource: "/sessions/replaced.jsonl" };
+      await harness.storage.upsertCaptureCheckpoint({
+        ...key,
+        position: 1,
+        cursor: "first",
+        ordinal: 1,
+        mtime_ms: 1,
+        state: { pass: 1 },
+        updated_at: "2026-07-20T10:00:00Z",
+      });
+      await harness.storage.upsertCaptureCheckpoint({
+        ...key,
+        position: 2,
+        cursor: "second",
+        ordinal: 2,
+        mtime_ms: 2,
+        state: { pass: 2 },
+        updated_at: "2026-07-20T11:00:00Z",
+      });
+      expect(await harness.storage.getCaptureCheckpoint(key)).toMatchObject({
+        position: 2,
+        cursor: "second",
+        ordinal: 2,
+        mtime_ms: 2,
+        state: { pass: 2 },
+      });
+
+      await harness.storage.upsertCaptureCheckpoint({ ...key, updated_at: "2026-07-20T12:00:00Z" });
+      const cleared = await harness.storage.getCaptureCheckpoint(key);
+      expect(cleared).toMatchObject({ state: {} });
+      for (const field of ["position", "cursor", "ordinal", "mtime_ms"]) {
+        expect(cleared).not.toHaveProperty(field);
+      }
+    });
+
     it("rejects an oversized lookup key before storage work", async () => {
       await expect(
         harness.storage.getCaptureCheckpoint({

@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadMigrations, migrate } from '../../src/storage/migrate.js';
+import { normalizePathLikeSource } from '../../src/storage/source-match.js';
+import { SqliteStorage } from '../../src/storage/sqlite.js';
 
 const MIGRATIONS_DIR = new URL('../../src/storage/migrations/', import.meta.url).pathname;
 
@@ -84,6 +86,48 @@ describe('migrating timestamps written by older versions', () => {
 
     expect(db.pragma('user_version', { simple: true })).toBe(2);
     expect(db.prepare('SELECT timestamp FROM events').pluck().all()).toEqual(['not a time']);
+  });
+});
+
+describe('migrating sources stored before they had a match key', () => {
+  it('gives every stored path its key, so an exact-source read still finds its rows', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'echo-migrate-source-key-'));
+    const dbPath = join(dir, 'context.db');
+    try {
+      const db = new Database(dbPath);
+      for (const migration of loadMigrations(MIGRATIONS_DIR)) {
+        if (migration.version <= 4) db.exec(migration.sql);
+      }
+      db.pragma('user_version = 4');
+      const sources = [
+        'fs:C:\\Users\\Dev\\session.jsonl',
+        'fs:/Users/dev/session.jsonl/',
+        'git:/Users/dev/repo',
+      ];
+      const insert = db.prepare(
+        "INSERT INTO events (id, source, timestamp, content) VALUES (?, ?, '2026-05-08T07:00:00.000Z', 'x')",
+      );
+      sources.forEach((source, index) => insert.run(`row-${index}`, source));
+      db.close();
+
+      const storage = new SqliteStorage(dbPath);
+      const stored = new Database(dbPath, { readonly: true });
+      expect(
+        stored.prepare('SELECT source, source_key FROM events ORDER BY id').all(),
+      ).toEqual(sources.map((source) => ({ source, source_key: normalizePathLikeSource(source) })));
+      stored.close();
+      expect(normalizePathLikeSource(sources[0]!)).toBe('fs:c:/users/dev/session.jsonl');
+      for (const [asked, id] of [
+        ['fs:c:/users/dev/session.jsonl', 'row-0'],
+        ['fs:/Users/dev/session.jsonl', 'row-1'],
+        ['git:/Users/dev/repo', 'row-2'],
+      ] as const) {
+        expect((await storage.query({ source: asked })).events.map((event) => event.id)).toEqual([id]);
+      }
+      storage.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
