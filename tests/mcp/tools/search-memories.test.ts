@@ -8,6 +8,7 @@ import {
   type SearchResult,
 } from '../../../src/mcp/tools/search-memories.js';
 import { startMcpServer, type McpServerHandle } from '../../../src/mcp/server.js';
+import { getAtoms } from '../../../src/mcp/tools/get-atoms.js';
 import { TestStorage } from '../../fixtures/storage.js';
 import type { CaptureEvent } from '../../../src/storage/interface.js';
 import { captureStdout } from '../../fixtures/stdout.js';
@@ -317,7 +318,44 @@ describe('searchMemories — matches come back as stored', () => {
     expect(r.warnings).toEqual([]);
   });
 
-  it('one match with a ~300 KB tool output in metadata.tool_calls comes back as a stub under the ceiling', async () => {
+  it('a match with a ~300 KB tool output carries its text and identity, and names what get_atoms holds', async () => {
+    const store = new TestStorage();
+    const toolCalls = [{ name: 'Bash', args: 'npm run build', output: 'o'.repeat(300_000) }];
+    const id = await store.append({
+      source: 'fs:build.jsonl',
+      timestamp: '2026-05-08T22:00:00.000Z',
+      content: 'ran the build',
+      metadata: { session_id: 'abc', thinking: 't'.repeat(5_000), tool_calls: toolCalls },
+    });
+    await store.append({
+      source: 'fs:build.jsonl',
+      timestamp: '2026-05-08T21:00:00.000Z',
+      content: 'ran the build earlier',
+    });
+
+    const found = await searchMemories(store, { query: 'ran the build' });
+    expect(found.matches).toEqual([
+      {
+        id,
+        source: 'fs:build.jsonl',
+        timestamp: '2026-05-08T22:00:00.000Z',
+        content: 'ran the build',
+        metadata: { session_id: 'abc' },
+        metadata_omitted: ['thinking', 'tool_calls'],
+        truncations: [],
+      },
+      expect.objectContaining({ content: 'ran the build earlier', truncations: [] }),
+    ]);
+    expect(found.next_cursor).toBeNull();
+    expect(found.warnings).toEqual([]);
+
+    // Nothing stored is out of reach: get_atoms returns the tool call and the thinking.
+    const read = await getAtoms(store, { atom_ids: [id], fields: ['metadata'] });
+    expect(read.atoms[0]!.metadata).toMatchObject({ thinking: 't'.repeat(5_000) });
+    expect(JSON.stringify(read.atoms[0]!.metadata)).toContain('npm run build');
+  });
+
+  it('with whole metadata asked for, a match larger than one result comes back as an ID alone', async () => {
     const store = new TestStorage();
     const id = await store.append({
       source: 'fs:build.jsonl',
@@ -333,25 +371,21 @@ describe('searchMemories — matches come back as stored', () => {
       timestamp: '2026-05-08T21:00:00.000Z',
       content: 'ran the build earlier',
     });
+    const whole = { query: 'ran the build', fields: ['content', 'metadata'] };
 
-    const first = await searchMemories(store, { query: 'ran the build' });
-    expect(Buffer.byteLength(JSON.stringify(first), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
-    expect(first.matches).toHaveLength(1);
-    expect(first.matches[0]).toMatchObject({
+    const found = await searchMemories(store, whole);
+    expect(Buffer.byteLength(JSON.stringify(found), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+    expect(found.matches).toHaveLength(2);
+    expect(found.matches[0]).toMatchObject({
       id,
       content: '',
       truncations: ['content', 'metadata'],
     });
-    expect(first.matches[0]!.metadata).toBeUndefined();
-    expect(first.matches[0]!.metadata_bytes_elided).toBeGreaterThan(300_000);
-    expect(first.warnings).toEqual([expect.stringContaining('[SEARCH_RESPONSE_CAP]')]);
-
-    const second = await searchMemories(store, {
-      query: 'ran the build',
-      cursor: first.next_cursor!,
-    });
-    expect(second.matches.map((m) => m.content)).toEqual(['ran the build earlier']);
-    expect(second.next_cursor).toBeNull();
+    expect(found.matches[0]!.metadata).toBeUndefined();
+    expect(found.matches[0]!.metadata_bytes_elided).toBeGreaterThan(300_000);
+    expect(found.matches[1]).toMatchObject({ content: 'ran the build earlier', truncations: [] });
+    expect(found.next_cursor).toBeNull();
+    expect(found.warnings).toEqual([]);
   });
 
   it('a turn larger than one result comes back as an identity stub that get_atoms can hydrate', async () => {
@@ -377,7 +411,7 @@ describe('searchMemories — matches come back as stored', () => {
       },
     ]);
     expect(r.next_cursor).toBeNull();
-    expect(r.warnings).toEqual([expect.stringContaining('[SEARCH_RESPONSE_CAP]')]);
+    expect(r.warnings).toEqual([]);
   });
 
   it('every page stays under the result ceiling on a 10× ~100KB-match fixture, and the cursor reaches all ten (the 15:54 PDT failure mode)', async () => {
@@ -407,7 +441,7 @@ describe('searchMemories — matches come back as stored', () => {
     expect(new Set(sources).size).toBe(10);
   });
 
-  it('returns tool_calls and every metadata key as stored, paging by the result ceiling', async () => {
+  it('returns every match of ten tool-heavy turns in one page, and whole metadata page by page when asked', async () => {
     const store = new TestStorage();
     const toolCalls = Array.from({ length: 10 }, (_, j) => ({
       name: 'exec_command',
@@ -429,17 +463,31 @@ describe('searchMemories — matches come back as stored', () => {
       });
     }
 
+    const found = await searchMemories(store, { query: 'JSON-RPC', limit: 10 });
+    expect(found.matches).toHaveLength(10);
+    expect(found.next_cursor).toBeNull();
+    for (const m of found.matches) {
+      expect(Object.keys(m.metadata!)).toHaveLength(41);
+      expect(m.metadata_omitted).toEqual(['git_state', 'tool_calls']);
+      expect(m.truncations).toEqual([]);
+    }
+
     const seen: string[] = [];
     let cursor: string | undefined;
+    let pages = 0;
     do {
       const r = await searchMemories(store, {
         query: 'JSON-RPC',
         limit: 10,
+        fields: ['content', 'metadata'],
         ...(cursor !== undefined ? { cursor } : {}),
       });
+      pages += 1;
       expect(Buffer.byteLength(JSON.stringify(r), 'utf8')).toBeLessThanOrEqual(RESULT_BYTE_CEILING);
+      expect(r.warnings).toEqual([]);
       for (const m of r.matches) {
         expect(m.metadata!['tool_calls']).toEqual(toolCalls);
+        expect(m).not.toHaveProperty('metadata_omitted');
         expect(Object.keys(m.metadata!)).toHaveLength(43);
         expect(m.truncations).toEqual([]);
       }
@@ -447,6 +495,45 @@ describe('searchMemories — matches come back as stored', () => {
       cursor = r.next_cursor ?? undefined;
     } while (cursor !== undefined);
     expect(new Set(seen).size).toBe(10);
+    expect(pages).toBeGreaterThan(1);
+  });
+
+  it('carries short scalar metadata only by default, and says which fields a caller left out', async () => {
+    const store = new TestStorage();
+    await store.append({
+      source: 'fs:row.jsonl',
+      timestamp: '2026-05-08T22:00:00.000Z',
+      content: 'a row',
+      metadata: {
+        session_id: 's',
+        repo_root: '/repo',
+        turn_index: 3,
+        had_tool_use: true,
+        parent: null,
+        long_text: 'x'.repeat(257),
+        files_referenced: ['/repo/a.ts'],
+        git_state: { branch: 'main' },
+      },
+    });
+    const [byDefault] = (await searchMemories(store, {})).matches;
+    expect(byDefault!.metadata).toEqual({
+      session_id: 's',
+      repo_root: '/repo',
+      turn_index: 3,
+      had_tool_use: true,
+      parent: null,
+    });
+    expect(byDefault!.metadata_omitted).toEqual(['long_text', 'files_referenced', 'git_state']);
+
+    const [contentOnly] = (await searchMemories(store, { fields: ['content'] })).matches;
+    expect(contentOnly).toMatchObject({ content: 'a row', truncations: ['fields_omitted'] });
+    expect(contentOnly).not.toHaveProperty('metadata');
+    const [metadataOnly] = (await searchMemories(store, { fields: ['metadata'] })).matches;
+    expect(metadataOnly).toMatchObject({ content: '', truncations: ['fields_omitted'] });
+    expect(Object.keys(metadataOnly!.metadata!)).toHaveLength(8);
+    await expect(searchMemories(store, { fields: ['body'] })).rejects.toThrow(
+      'search_memories: fields entries must be "content" or "metadata"',
+    );
   });
 });
 
@@ -467,7 +554,7 @@ describe('searchMemories — whole-response UTF-8 budget', () => {
     const expected = [...ids].sort((left, right) => (left < right ? 1 : left > right ? -1 : 0));
     const observed: string[] = [];
     let cursor: string | undefined;
-    let sawResponseCap = false;
+    let pages = 0;
 
     for (let page = 0; page < 30; page += 1) {
       const result = await searchMemories(store, { limit: 50, ...(cursor ? { cursor } : {}) });
@@ -475,14 +562,13 @@ describe('searchMemories — whole-response UTF-8 budget', () => {
         RESULT_BYTE_CEILING,
       );
       observed.push(...result.matches.map((match) => match.id));
-      sawResponseCap ||= result.warnings.some((warning) =>
-        warning.startsWith('[SEARCH_RESPONSE_CAP]'),
-      );
+      expect(result.warnings).toEqual([]);
+      pages += 1;
       if (result.next_cursor === null) break;
       cursor = result.next_cursor;
     }
 
-    expect(sawResponseCap).toBe(true);
+    expect(pages).toBeGreaterThan(1);
     expect(observed).toEqual(expected);
     expect(new Set(observed).size).toBe(50);
   });

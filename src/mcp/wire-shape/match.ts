@@ -50,3 +50,27 @@ export function projectMatch(e: CaptureEvent, room?: number): ProjectedMatch {
   }
   return m;
 }
+
+/** A longer string is text a row carries, not something that identifies it. */
+export const IDENTIFYING_VALUE_MAX_CHARS = 256;
+
+/** The fields of a row's metadata that tell which row it is: its short scalar values
+ *  (ids, paths, times, flags). `omitted` names the others: lists, nested records and
+ *  long text, such as tool calls and thinking. */
+export function identifyingMetadata(metadata: Record<string, unknown>): {
+  metadata: Record<string, unknown>;
+  omitted: string[];
+} {
+  const identifying: Record<string, unknown> = {};
+  const omitted: string[] = [];
+  for (const [key, value] of Object.entries(metadata)) {
+    const scalar =
+      value === null ||
+      typeof value === 'number' ||
+      typeof value === 'boolean' ||
+      (typeof value === 'string' && value.length <= IDENTIFYING_VALUE_MAX_CHARS);
+    if (scalar) identifying[key] = value;
+    else omitted.push(key);
+  }
+  return { metadata: identifying, omitted };
+}

@@ -11,7 +11,6 @@ import {
   type QueryFilter,
   type Storage,
 } from '../../storage/interface.js';
-import { storedBytesOf } from '../../storage/budgets.js';
 import { readPages } from '../../storage/pages.js';
 import { withFsExclusion } from '../util/fs-exclusion.js';
 import { assertIsoWithOffset, isoStringWithOffset } from '../util/iso8601.js';
@@ -22,11 +21,11 @@ import {
 } from '../util/repo-path.js';
 import { SOURCE_APP_NAMES, SOURCE_APPS_PROSE } from '../../context-adapters/registry.js';
 import { strictInputSchema } from '../util/strict-input.js';
-import { jsonByteLength, largestFitting } from '../wire-shape/bytes.js';
+import { jsonByteLength } from '../wire-shape/bytes.js';
 import { RESULT_BYTE_CEILING } from '../wire-shape/caps.js';
 import { clipJsonString } from '../wire-shape/clip.js';
-import { projectMatch, type ProjectedMatch } from '../wire-shape/match.js';
-import { CursorDecodeError, decodeCursor, emitCursor, encodeCursor } from './_cursor.js';
+import { identifyingMetadata } from '../wire-shape/match.js';
+import { CursorDecodeError, decodeCursor, encodeCursor } from './_cursor.js';
 export { CursorDecodeError, decodeCursor, encodeCursor, type DecodedCursor } from './_cursor.js';
 
 export const SEARCH_MEMORIES_DESCRIPTION =
@@ -38,6 +37,8 @@ export const SEARCH_MEMORIES_DESCRIPTION =
 
 export const DEFAULT_LIMIT = 10;
 export const SEARCH_QUERY_ECHO_BYTE_CEILING = 4_096;
+/** A cursor is a base64 timestamp and row ID; both are far shorter than this. */
+const SEARCH_CURSOR_ROOM_BYTES = 512;
 export const SEARCH_SCAN_PAGE_ROWS = 128;
 export const SEARCH_MANIFEST_PAGE_ROWS = 128;
 export const SEARCH_MANIFEST_MAX_PAGES = 8;
@@ -59,12 +60,17 @@ export interface SearchMatch {
   id: string;
   source: string;
   timestamp: string;
-  /** As stored; empty on an identity-only stub. */
+  /** As stored; empty on an identity-only stub, or when `fields` leaves it out. */
   content: string;
-  bytes_elided?: number;
+  /** By default the row's short scalar fields; whole when `fields` names `metadata`. */
   metadata?: Record<string, unknown>;
+  /** The metadata keys left to `get_atoms`: lists, nested records and long text. */
+  metadata_omitted?: string[];
+  /** Set only on a match larger than one result, returned as an ID alone. */
+  bytes_elided?: number;
   metadata_bytes_elided?: number;
-  /** Always present. See `ProjectedMatch.truncations` for the vocabulary. */
+  /** `content` and `metadata` name a field a too-large match lost; `fields_omitted`
+   *  means `fields` left one out. Empty otherwise. */
   truncations: string[];
 }
 
@@ -108,6 +114,9 @@ export interface SearchMemoriesParams {
   /** Metadata-equality predicates, AND-joined. A key outside the storage whitelist, or a
    *  `repo_root` that conflicts with `repo_path`, is an error. */
   metadata_match?: Record<string, MetadataMatchValue>;
+  /** What each match carries beside its identity. Omitted: content and the metadata
+   *  that identifies the row. Named: exactly `content` and/or whole `metadata`. */
+  fields?: string[];
 }
 
 function clampLimit(input: number | undefined): number {
@@ -152,11 +161,34 @@ function boundQueryEcho(full: SearchQueryEcho): { echo: SearchQueryEcho; capped:
   return { echo, capped: true };
 }
 
-function responseCursorAfter(event: CaptureEvent): string {
-  return encodeCursor({ timestamp: event.timestamp, id: event.id });
+/** A match as search returns it: what the row says, and enough of its metadata to tell
+ *  which row it is. Nothing is cut: what is not here is read with `get_atoms`. */
+function projectSearchMatch(event: CaptureEvent, fields: Set<string> | undefined): SearchMatch {
+  const { id, source, timestamp } = event;
+  const match: SearchMatch = {
+    id,
+    source,
+    timestamp,
+    content: fields === undefined || fields.has('content') ? event.content : '',
+    truncations: [],
+  };
+  if (event.metadata !== undefined) {
+    if (fields === undefined) {
+      const identifying = identifyingMetadata(event.metadata);
+      match.metadata = identifying.metadata;
+      if (identifying.omitted.length > 0) match.metadata_omitted = identifying.omitted;
+    } else if (fields.has('metadata')) {
+      match.metadata = event.metadata;
+    }
+  }
+  if (fields !== undefined && (!fields.has('content') || (!fields.has('metadata') && event.metadata !== undefined))) {
+    match.truncations.push('fields_omitted');
+  }
+  return match;
 }
 
-function identityStub(event: CaptureEvent): ProjectedMatch {
+/** A match that is larger than one result by itself, as its ID alone. */
+function identityStub(event: CaptureEvent): SearchMatch {
   return {
     id: event.id,
     source: event.source,
@@ -171,7 +203,7 @@ function identityStub(event: CaptureEvent): ProjectedMatch {
 }
 
 interface ScanResult {
-  matches: CaptureEvent[];
+  matches: SearchMatch[];
   next_cursor: string | null;
 }
 
@@ -202,29 +234,40 @@ async function loadBoundedManifestWindow(
   return { events, truncated: false };
 }
 
-/** Reads newest first until the result is full or the range ends. Only matching rows are
- * retained: at most `limitApplied`, or one result's worth of bytes, plus the one further
- * match that proves there is more. */
+/** Reads newest first until the result holds `limit` matches, has no room for the next
+ * one, or the range ends. A match is kept as it will be returned, never as its row, so
+ * what a scan holds is one result however large the rows are. One further match proves
+ * there is more; the cursor then resumes after the last match kept. */
 async function scanPages(
   storage: Storage,
   filter: QueryFilter,
-  limitApplied: number,
+  limit: number,
+  room: number,
   predicate: (event: CaptureEvent) => boolean,
+  project: (event: CaptureEvent) => SearchMatch,
   signal: AbortSignal | undefined,
 ): Promise<ScanResult> {
-  const matches: CaptureEvent[] = [];
-  let matchedBytes = 0;
-  let limit = limitApplied;
+  const matches: SearchMatch[] = [];
+  let last: CaptureEvent | undefined;
+  const more = (): ScanResult => ({
+    matches,
+    next_cursor: encodeCursor({ timestamp: last!.timestamp, id: last!.id }),
+  });
   for await (const page of readPages(storage, filter, signal)) {
     for (const row of page.events) {
       if (!predicate(row)) continue;
-      matches.push(row);
-      if (matches.length > limit) {
-        const { kept, next_cursor } = emitCursor(matches, limit);
-        return { matches: kept, next_cursor };
+      if (matches.length === limit) return more();
+      let match = project(row);
+      // One byte more for the comma between two matches.
+      let bytes = jsonByteLength(match) + 1;
+      if (bytes > room) {
+        if (matches.length > 0) return more();
+        match = identityStub(row);
+        bytes = jsonByteLength(match) + 1;
       }
-      matchedBytes += storedBytesOf(row);
-      if (matchedBytes > RESULT_BYTE_CEILING) limit = matches.length;
+      matches.push(match);
+      room -= bytes;
+      last = row;
     }
   }
   return { matches, next_cursor: null };
@@ -314,8 +357,17 @@ export async function searchMemories(
     limit,
     repo_path,
     metadata_match,
+    fields,
   } = params;
   const limitApplied = clampLimit(limit);
+  if (fields !== undefined) {
+    for (const field of fields) {
+      if (field !== 'content' && field !== 'metadata') {
+        throw new Error('search_memories: fields entries must be "content" or "metadata"');
+      }
+    }
+  }
+  const fieldsSet = fields !== undefined && fields.length > 0 ? new Set(fields) : undefined;
   assertIsoWithOffset('search_memories', 'since', since);
   assertIsoWithOffset('search_memories', 'until', until);
 
@@ -407,10 +459,44 @@ export async function searchMemories(
   filter.limit = filtersAfterStorage
     ? SEARCH_SCAN_PAGE_ROWS
     : Math.min(limitApplied + 1, SEARCH_SCAN_PAGE_ROWS);
-  const { matches: kept, next_cursor } = await scanPages(
+  const warnings: string[] = [];
+  if (manifestWindowTruncated) {
+    warnings.push(
+      `[SEARCH_MANIFEST_CAP] Granola manifest lookup reached its bounded ${SEARCH_MANIFEST_PAGE_ROWS * SEARCH_MANIFEST_MAX_PAGES}-row window; older-note coverage may be incomplete`,
+    );
+  }
+  const boundedEcho = boundQueryEcho({
+    query: query ?? null,
+    source_app: source_app ?? null,
+    source_prefix: source_prefix ?? null,
+    source: source ?? null,
+    since: since ?? null,
+    until: until ?? null,
+    cursor: cursor ?? null,
+    limit: limitApplied,
+    repo_path: normalisedRepoPath,
+    metadata_match: metadata_match ?? null,
+  });
+  if (boundedEcho.capped) {
+    warnings.push(
+      `[SEARCH_QUERY_ECHO_CAP] query_echo was clipped to ${SEARCH_QUERY_ECHO_BYTE_CEILING} UTF-8 JSON bytes; filtering still used the full input`,
+    );
+  }
+  const buildResult = (matches: SearchMatch[], nextCursor: string | null): SearchResult => ({
+    matches,
+    total_returned: matches.length,
+    limit_applied: limitApplied,
+    next_cursor: nextCursor,
+    query_echo: boundedEcho.echo,
+    warnings,
+  });
+
+  const scanned = await scanPages(
     storage,
     filter,
     limitApplied,
+    // What the matches may use: the result less its envelope and the longest cursor.
+    RESULT_BYTE_CEILING - jsonByteLength(buildResult([], null)) - SEARCH_CURSOR_ROOM_BYTES,
     (event) => {
       if (query !== undefined && !queryMatches(event, query)) return false;
       if (metadata_match !== undefined && !matchesMetadata(event, metadata_match)) return false;
@@ -423,69 +509,10 @@ export async function searchMemories(
       }
       return true;
     },
+    (event) => projectSearchMatch(event, fieldsSet),
     signal,
   );
-
-  const warnings: string[] = [];
-  if (manifestWindowTruncated) {
-    warnings.push(
-      `[SEARCH_MANIFEST_CAP] Granola manifest lookup reached its bounded ${SEARCH_MANIFEST_PAGE_ROWS * SEARCH_MANIFEST_MAX_PAGES}-row window; older-note coverage may be incomplete`,
-    );
-  }
-
-  const projected = kept.map((event) => projectMatch(event));
-  const fullEcho: SearchQueryEcho = {
-    query: query ?? null,
-    source_app: source_app ?? null,
-    source_prefix: source_prefix ?? null,
-    source: source ?? null,
-    since: since ?? null,
-    until: until ?? null,
-    cursor: cursor ?? null,
-    limit: limitApplied,
-    repo_path: normalisedRepoPath,
-    metadata_match: metadata_match ?? null,
-  };
-  const boundedEcho = boundQueryEcho(fullEcho);
-  if (boundedEcho.capped) {
-    warnings.push(
-      `[SEARCH_QUERY_ECHO_CAP] query_echo was clipped to ${SEARCH_QUERY_ECHO_BYTE_CEILING} UTF-8 JSON bytes; filtering still used the full input`,
-    );
-  }
-
-  const buildResult = (
-    matches: ProjectedMatch[],
-    cursorOut: string | null,
-    extraWarnings: string[] = [],
-  ): SearchResult => ({
-    matches,
-    total_returned: matches.length,
-    limit_applied: limitApplied,
-    next_cursor: cursorOut,
-    query_echo: boundedEcho.echo,
-    warnings: [...warnings, ...extraWarnings],
-  });
-
-  const result = buildResult(projected, next_cursor);
-  if (jsonByteLength(result) <= RESULT_BYTE_CEILING || kept.length === 0) return result;
-
-  const prefix = (count: number): SearchResult =>
-    buildResult(projected.slice(0, count), responseCursorAfter(kept[count - 1]!), [
-      `[SEARCH_RESPONSE_CAP] returned newest ${count} of ${projected.length} candidate matches; ` +
-        'next_cursor resumes after the last returned match',
-    ]);
-  const count = largestFitting(
-    projected.length,
-    (n) => jsonByteLength(prefix(n)) <= RESULT_BYTE_CEILING,
-  );
-  if (count > 0) return prefix(count);
-  return buildResult(
-    [identityStub(kept[0]!)],
-    kept.length > 1 ? responseCursorAfter(kept[0]!) : next_cursor,
-    [
-      '[SEARCH_RESPONSE_CAP] newest match is larger than one result and is returned as an identity-only stub; call get_atoms with that ID for its content',
-    ],
-  );
+  return buildResult(scanned.matches, scanned.next_cursor);
 }
 
 export const searchMatchSchema = z.object({
@@ -495,6 +522,7 @@ export const searchMatchSchema = z.object({
   content: z.string(),
   bytes_elided: z.number().int().nonnegative().optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
+  metadata_omitted: z.array(z.string()).optional(),
   metadata_bytes_elided: z.number().int().nonnegative().optional(),
   truncations: z.array(z.string()),
 });
@@ -541,6 +569,13 @@ export function registerSearchMemories(server: McpServer, storage: Storage): voi
         until: isoStringWithOffset.optional(),
         cursor: z.string().max(4096).optional(),
         limit: z.number().int().min(1).optional(),
+        fields: z
+          .array(z.enum(['content', 'metadata']))
+          .max(2)
+          .optional()
+          .describe(
+            'Omit for content plus identifying metadata. Name `metadata` for whole metadata, as `get_atoms` returns it.',
+          ),
         repo_path: z
           .string()
           .max(4096)

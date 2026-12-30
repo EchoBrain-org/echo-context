@@ -605,8 +605,8 @@ export const GUARANTEES = [
     violation: [
       text(
         SEARCH,
-        '      if (!predicate(row)) continue;\n      matches.push(row);',
-        '      matches.push(row);\n      if (!predicate(row)) continue;',
+        '      if (!predicate(row)) continue;\n      if (matches.length === limit) return more();',
+        '      if (!predicate(row)) matches.push(project(row));\n      if (matches.length === limit) return more();',
       ),
     ],
     tests: [SEARCH_SCAN],
@@ -619,12 +619,26 @@ export const GUARANTEES = [
     violation: [
       text(
         SEARCH,
-        'if (matchedBytes > RESULT_BYTE_CEILING) limit = matches.length;',
-        'if (matchedBytes > RESULT_BYTE_CEILING * 1_000_000) limit = matches.length;',
+        '      if (bytes > room) {',
+        '      if (bytes > room * 1_000_000) {',
       ),
     ],
     tests: [SEARCH_SCAN],
     proof: 'keeps one result of matches, however large the limit',
+  },
+  {
+    id: 'search-match-is-finding-sized',
+    rule: 'A search match carries the row\'s text and the metadata that identifies it; lists, nested records and long text are named, not sent, unless whole metadata is asked for.',
+    where: OWNER_EVIDENCE,
+    violation: [
+      text(
+        'src/mcp/wire-shape/match.ts',
+        "      (typeof value === 'string' && value.length <= IDENTIFYING_VALUE_MAX_CHARS);",
+        "      typeof value === 'string' || typeof value === 'object';",
+      ),
+    ],
+    tests: ['tests/mcp/tools/search-memories.test.ts'],
+    proof: 'carries short scalar metadata only by default',
   },
   {
     id: 'scan-search-page-rows',
