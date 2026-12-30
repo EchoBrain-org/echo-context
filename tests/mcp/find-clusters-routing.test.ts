@@ -445,10 +445,10 @@ describe('find_clusters grouped routing contract', () => {
       cursor = page.next_cursor ?? null;
     }
 
-    expect(ids).toHaveLength(group.unique_turn_count);
-    expect(new Set(ids).size).toBe(group.unique_turn_count);
+    expect(ids).toHaveLength(group.segment_count);
+    expect(new Set(ids).size).toBe(group.segment_count);
     const hydrated = await fixture.store.getByIds(ids);
-    expect(hydrated).toHaveLength(group.unique_turn_count);
+    expect(hydrated).toHaveLength(group.segment_count);
   });
 
   it('pages every admitted group even when the ranked view drops turns', async () => {

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
+import { turnKey } from '../../normalize/turn-identity.js';
 import type { NormalizedContextEvent } from '../../normalize/types.js';
 import { projectKeyForCanonicalRoot } from '../../project-identity.js';
 import type { RecentWorkContextResponse } from '../../trace/types.js';
@@ -22,8 +23,13 @@ export interface DiscoveryGroup {
   repo_path: string | null;
   provider?: string;
   root_thread_id?: string;
+  /** Logical turns. A turn stored as several segments counts once. */
   unique_turn_count: number;
+  /** Hydratable atoms: one per stored segment of those turns. */
+  segment_count: number;
+  /** Stored rows, including re-reads and inherited copies. */
   raw_observation_count: number;
+  /** Stored rows folded onto a segment already counted. */
   collapsed_observation_count: number;
   representative_atom_ids: string[];
   source_breakdown: Record<string, number>;
@@ -334,7 +340,8 @@ export function buildDiscoveryGroups(
       project_key: group.identity.projectKey,
       canonical_root: canonicalRoot,
       repo_path: canonicalRoot,
-      unique_turn_count: atoms.length,
+      unique_turn_count: new Set(atoms.map((atom) => turnKey(atom) ?? atom.id)).size,
+      segment_count: atoms.length,
       raw_observation_count: rawCount,
       collapsed_observation_count: rawCount - atoms.length,
       representative_atom_ids: representativeIds,

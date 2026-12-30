@@ -22,7 +22,7 @@ const SCHEMA_VERSION = 1;
 
 export const FIND_CLUSTERS_DESCRIPTION =
   'Discover recent work threads across captured sources without fetching atom bodies. Use `since`/`until` for the lookback; with neither, it is the last 4 hours. `window_hours` explicitly overrides the fixed 4-hour maximum gap used to join atoms; it is not the lookback.\n\n' +
-  'Omit `group_by` for ranked clusters, each with its full atom ID list. When the result is full, the lowest-ranked clusters are left out: `result_caps` and a coded warning say how many. Use `group_by="project"` for canonical project routes or `group_by="thread"` for provider-scoped root threads. Grouped mode returns unique-turn versus raw-observation counts, directly hydratable representative IDs (3 per group unless `representative_limit` says otherwise), and opaque cursors; a page holds as many group headers or member IDs as fit one result. `cursor` is the only continuation input: to continue group headers, pass the top-level `next_cursor` value in the `cursor` parameter, by itself. For complete membership, hydrate the representatives first, then pass that group’s `membership_cursor` value in the `cursor` parameter, by itself; member pages continue by passing each new top-level `next_cursor` value in `cursor`, without repeating IDs. A grouped header or member ID is never silently dropped: a shortened page always carries a cursor.';
+  'Omit `group_by` for ranked clusters, each with its full atom ID list. When the result is full, the lowest-ranked clusters are left out: `result_caps` and a coded warning say how many. Use `group_by="project"` for canonical project routes or `group_by="thread"` for provider-scoped root threads. Grouped mode counts turns, their stored segments and raw observations separately (a long turn is one turn in several segments, and each member ID is one segment), and returns directly hydratable representative IDs (3 per group unless `representative_limit` says otherwise), and opaque cursors; a page holds as many group headers or member IDs as fit one result. `cursor` is the only continuation input: to continue group headers, pass the top-level `next_cursor` value in the `cursor` parameter, by itself. For complete membership, hydrate the representatives first, then pass that group’s `membership_cursor` value in the `cursor` parameter, by itself; member pages continue by passing each new top-level `next_cursor` value in `cursor`, without repeating IDs. A grouped header or member ID is never silently dropped: a shortened page always carries a cursor.';
 
 const groupBySchema = z.enum(['project', 'thread']);
 
@@ -88,6 +88,7 @@ export interface FindClustersResult {
     groups_returned?: number;
     groups_total?: number;
     unique_turns_total?: number;
+    segments_total?: number;
     raw_observations_total?: number;
     counts_complete?: boolean;
   };
@@ -210,6 +211,7 @@ const findClustersOutputSchema = {
         provider: z.string().optional(),
         root_thread_id: z.string().optional(),
         unique_turn_count: z.number().int().nonnegative(),
+        segment_count: z.number().int().nonnegative(),
         raw_observation_count: z.number().int().nonnegative(),
         collapsed_observation_count: z.number().int().nonnegative(),
         representative_atom_ids: z.array(z.string()),
@@ -240,6 +242,7 @@ const findClustersOutputSchema = {
       groups_returned: z.number().int().nonnegative().optional(),
       groups_total: z.number().int().nonnegative().optional(),
       unique_turns_total: z.number().int().nonnegative().optional(),
+      segments_total: z.number().int().nonnegative().optional(),
       raw_observations_total: z.number().int().nonnegative().optional(),
       counts_complete: z.boolean().optional(),
     }),

@@ -77,12 +77,20 @@ lineage, initiator, and canonical project identity when their source records
 provide that evidence. Ambiguous evidence stays `unknown`; capture never
 reconstructs identity from matching text.
 
-Retrieval projects those raw observations into logical turns before clustering
-or ranking. It groups only `(provider, logical_turn_id)`, retains an original
-stored event ID for `get_atoms`, and never treats a later inherited copy as new
-activity. If a bounded scan contains only inherited observations, one
-representative is retained and evaluated at the logical turn's original
-occurrence time. Existing rows without provider identity remain distinct.
+A turn is one logical conversational turn: `(provider, logical_turn_id)`. A
+long turn is stored as several segments, each a row with its own ID that
+`get_atoms` returns. A segment is known by where it ends in its source file, so
+the same place read twice is one segment whichever read stored it, and the
+same words further on are another. A copy in another file, and a row stored
+before places were recorded, is known by what it says.
+
+`find_clusters` folds raw observations onto segments before clustering, never
+treats a later inherited copy as new activity, and reports the three counts
+separately: `unique_turn_count` (turns), `segment_count` (the IDs a group
+lists) and `raw_observation_count` (stored rows). If a bounded scan contains
+only inherited observations, one representative is retained and evaluated at
+the turn's original occurrence time. A row without a provider turn ID is its
+own turn.
 
 Thread topology is project-partitioned and bounded. Explicit root lineage is
 authoritative; repo/workspace and generic conversation references are

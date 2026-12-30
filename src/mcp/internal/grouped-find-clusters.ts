@@ -60,6 +60,7 @@ export interface GroupedFindClustersResult {
     groups_returned: number;
     groups_total: number;
     unique_turns_total: number;
+    segments_total: number;
     raw_observations_total: number;
     counts_complete: boolean;
   };
@@ -169,6 +170,10 @@ function groupedResult(input: {
     (sum, group) => sum + group.wire.unique_turn_count,
     0,
   );
+  const segments = input.models.reduce(
+    (sum, group) => sum + group.wire.segment_count,
+    0,
+  );
   const rawObservations = input.models.reduce(
     (sum, group) => sum + group.wire.raw_observation_count,
     0,
@@ -199,6 +204,7 @@ function groupedResult(input: {
       groups_returned: input.groups.length,
       groups_total: input.models.length,
       unique_turns_total: uniqueTurns,
+      segments_total: segments,
       raw_observations_total: rawObservations,
       counts_complete: !input.response.truncation.truncated,
     },
