@@ -1267,6 +1267,36 @@ export const GUARANTEES = [
     proof: 'refuses a different database at the configured path',
   },
   {
+    id: 'start-rehashes-package',
+    rule: 'A managed start refuses package files that are not the artifact it was installed with.',
+    where: 'Owner decision 6: "Preserve exact-artifact verification"',
+    violation: [
+      text(
+        'src/runtime/context-runtime.ts',
+        'if (running.digest !== artifactDigest || running.packageVersion !== ECHO_CONTEXT_VERSION) {',
+        'if ((running.digest !== artifactDigest || running.packageVersion !== ECHO_CONTEXT_VERSION) && Date.now() < 0) {',
+      ),
+    ],
+    tests: ['tests/runtime/database-identity.test.ts'],
+    proof: 'refuses to start when the package files are not the artifact it was installed with',
+  },
+  {
+    id: 'request-deadline',
+    rule: 'A request that is never finished is closed at its five-second deadline.',
+    where: AGENTS_MEMORY,
+    violation: [text(SERVER, 'createServer({ connectionsCheckingInterval: 1_000 }, (req, res) => {', 'createServer((req, res) => {')],
+    tests: ['tests/mcp/request-deadline.test.ts'],
+    proof: 'closes a POST /mcp whose body stops half-way',
+  },
+  {
+    id: 'provider-configuration-derived',
+    rule: 'A capturing provider\'s flags and environment names are spelled from its definition.',
+    where: OWNER_ONE_OWNER,
+    violation: [text('src/context-adapters/registry.ts', "    toggle: 'codex',", "    toggle: 'openai',")],
+    tests: ['tests/context-adapters/registry.test.ts'],
+    proof: 'spell each capturing provider',
+  },
+  {
     id: 'second-daemon-untouched',
     rule: 'A second daemon is refused before it has touched the database the first is serving.',
     where: OWNER_UPGRADE,
