@@ -323,7 +323,7 @@ async function storedTurnsOf(
  *
  *  Returns the timestamp the file's next event must follow. */
 export async function storeJsonlTurn(opts: {
-  extractor: Parameters<typeof captureDedupeKey>[0];
+  extractor: string;
   /** Path, session, end offset and, for one record in parts, which part. */
   position: readonly (string | number)[];
   generation: number;
@@ -1575,7 +1575,7 @@ export async function storeOversizedRecordPage(opts: {
   fallback: JsonlRawFallback | undefined;
   generation: number;
   namespace: string;
-  extractor: Parameters<typeof captureDedupeKey>[0];
+  extractor: string;
   storage: Storage;
   policy: CaptureSourcePolicy<"unknown_path">;
   log: Logger;

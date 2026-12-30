@@ -48,12 +48,13 @@ export function processExtractorCandidate(
   return processCandidateWithPolicy(event, storage, policy);
 }
 
+/** `prefix` is the provider's, and is stored: an event's id comes from its key. */
 export function captureDedupeKey(
-  extractor: 'codex' | 'claude-code',
+  prefix: string,
   parts: readonly (string | number)[],
 ): string {
   const digest = createHash('sha256')
     .update(JSON.stringify(parts))
     .digest('hex');
-  return `${extractor}:${digest}`;
+  return `${prefix}:${digest}`;
 }

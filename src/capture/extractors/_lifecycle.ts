@@ -4,10 +4,7 @@ import {
   resolveCanonicalRoot,
 } from "../../project-identity.js";
 import type { Storage } from "../../storage/interface.js";
-import {
-  captureDedupeKey,
-  createExtractorFilesystemPolicy,
-} from "../pipeline.js";
+import { createExtractorFilesystemPolicy } from "../pipeline.js";
 import {
   assertJsonlReadSnapshotCurrent,
   assertJsonlSourceSnapshotCurrent,
@@ -89,8 +86,8 @@ export interface JsonlProvider<
 > {
   /** The provider's one name: its rows' `source_app` and its checkpoints. */
   app: string;
-  /** What its stored dedupe keys begin with. */
-  dedupePrefix: Parameters<typeof captureDedupeKey>[0];
+  /** What its stored dedupe keys begin with. Stored, so never renamed. */
+  dedupePrefix: string;
   log: Logger;
   /** The provider's own state, as a checkpoint holds it. */
   readSession: (state: Record<string, unknown>) => Session;
