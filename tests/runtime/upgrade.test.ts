@@ -95,11 +95,22 @@ describe('upgrade and restore against a scratch home', () => {
   });
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
     volume.freeBytes = undefined;
     overwrite.about = null;
     overwrite.copied = null;
     sqlite.opened = null;
   });
+
+  /** From here on the clock, for the commands and the daemons alike, runs
+   * this many times faster than the time that passes. */
+  function clockRuns(times: number): void {
+    const real = Date.now.bind(Date);
+    const from = real();
+    vi.spyOn(Date, 'now').mockImplementation(() => from + (real() - from) * times);
+  }
+  /** Long enough, on that clock, for a daemon to be watched for thirty seconds. */
+  const WATCHED_DEADLINE_MS = 120_000;
 
   const db = (): string => scratch.oldConfig.dbPath;
   const backup = (): string => join(scratch.oldConfig.home, 'backup', 'context.db');
@@ -471,12 +482,15 @@ describe('upgrade and restore against a scratch home', () => {
     await expectOneHealthyAgent(OLD);
   });
 
-  it('accepts a new version that serves and is still catching up when the deadline passes', async () => {
+  it('accepts a new version that has served for thirty seconds, still catching up, with no component unhealthy', async () => {
     await oldVersionInstalled();
-    fakeLaunchd.behaviour.set(OLD, { restartHealthyAfterMs: 600_000, untilHealthy: 'catching_up' });
+    fakeLaunchd.behaviour.set(OLD, { restartHealthyAfterMs: 6_000_000, untilHealthy: 'catching_up' });
+    clockRuns(40);
+    const started = Date.now();
 
-    const upgraded = await scratch.upgrade();
+    const upgraded = await scratch.upgrade({ deadlineMs: WATCHED_DEADLINE_MS });
 
+    expect(Date.now() - started).toBeGreaterThanOrEqual(30_000);
     expect(upgraded).toMatchObject({ outcome: 'upgraded', label: OLD });
     expect(upgraded.did.at(-1)).toMatch(/still catching up/);
     expect(readUpgradeRecord(OLD)?.step).toBe('done');
@@ -484,12 +498,58 @@ describe('upgrade and restore against a scratch home', () => {
     expect(fakeLaunchd.isHealthy(OLD)).toBe(false);
   });
 
+  it('does not accept a new version catching up before it has served for thirty seconds: a provider begun later that cannot store is seen, and the upgrade undone', async () => {
+    const before = await oldVersionInstalled();
+    // The label's second start is the new version's first. Its second
+    // provider begins, and fails, eight seconds in.
+    fakeLaunchd.behaviour.set(OLD, {
+      neverHealthyOnStart: 2,
+      untilHealthy: 'catching_up',
+      captureFailsOnStart: 2,
+      captureFailsAfterMs: 8_000,
+    });
+    clockRuns(40);
+
+    const result = await scratch.upgrade({ deadlineMs: WATCHED_DEADLINE_MS });
+
+    expect(result).toMatchObject({ outcome: 'restored', label: OLD });
+    expect(result.error).toMatch(/did not start as the expected artifact.*status=catching_up, unhealthy=claude_code/);
+    expect(state()).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events });
+    expect(scratch.plistOf(OLD)).toBe(before.plist);
+  }, 60_000);
+
+  it('counts the thirty seconds for one process: a daemon that keeps being started again, catching up each time, has not started', async () => {
+    const before = await oldVersionInstalled();
+    fakeLaunchd.behaviour.set(OLD, { restartHealthyAfterMs: 6_000_000, untilHealthy: 'catching_up' });
+    clockRuns(40);
+    // The new version dies every twenty seconds and launchd starts it again,
+    // until the upgrade gives up and stops it.
+    let bootouts = 0;
+    fakeLaunchd.onChange = (call) => {
+      if (call.startsWith('launchctl bootout')) bootouts += 1;
+    };
+    const dying = setInterval(() => {
+      if (bootouts === 1) void fakeLaunchd.crash(OLD);
+    }, 500);
+
+    try {
+      const result = await scratch.upgrade({ deadlineMs: WATCHED_DEADLINE_MS });
+
+      expect(result).toMatchObject({ outcome: 'restored', label: OLD });
+      expect(result.error).toMatch(/did not start as the expected artifact.*status=catching_up, unhealthy=none.*catching up for \d+ s of 30/);
+    } finally {
+      clearInterval(dying);
+    }
+    expect(scratch.plistOf(OLD)).toBe(before.plist);
+  }, 60_000);
+
   it('accepts the previous version catching up on a return', async () => {
     const before = await oldVersionInstalled();
     await scratch.upgrade();
-    fakeLaunchd.behaviour.set(OLD, { restartHealthyAfterMs: 600_000, untilHealthy: 'catching_up' });
+    fakeLaunchd.behaviour.set(OLD, { restartHealthyAfterMs: 6_000_000, untilHealthy: 'catching_up' });
+    clockRuns(40);
 
-    const restored = await scratch.restore();
+    const restored = await scratch.restore(OLD, WATCHED_DEADLINE_MS);
 
     expect(restored).toMatchObject({ outcome: 'restored', label: OLD });
     expect(restored.did.at(-1)).toMatch(/still catching up/);

@@ -159,7 +159,7 @@ export interface ScratchHome {
     plain?: boolean;
   }) => ReturnType<typeof upgradeLaunchdAgent>;
   /** Go back from the upgrade of `label`. */
-  restore: (label?: string) => ReturnType<typeof restoreLaunchdAgent>;
+  restore: (label?: string, deadlineMs?: number) => ReturnType<typeof restoreLaunchdAgent>;
   /** Put the installed version on what a copy kept by a restore holds. */
   bringBack: (folder: string, label?: string) => ReturnType<typeof restoreFromCopy>;
   plistOf: (label: string) => string;
@@ -246,7 +246,8 @@ export function useScratchHome(deadlineMs: number): ScratchHome {
         ...(options.backupDir !== undefined ? { backupDir: options.backupDir } : {}),
         healthTimeoutMs: options.deadlineMs ?? deadlineMs,
       }),
-    restore: (label = OLD) => restoreLaunchdAgent({ label, healthTimeoutMs: deadlineMs }),
+    restore: (label = OLD, deadline = deadlineMs) =>
+      restoreLaunchdAgent({ label, healthTimeoutMs: deadline }),
     bringBack: (folder, label = OLD) =>
       restoreFromCopy({ label, folder, cliPath, healthTimeoutMs: deadlineMs }),
     plistOf: (label) =>

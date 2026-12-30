@@ -1655,17 +1655,39 @@ export const GUARANTEES = [
   },
   {
     id: 'catching-up-is-started',
-    rule: 'A daemon with the exact identity that serves and is still catching up counts as started.',
+    rule: 'A daemon with the exact identity that has served for thirty seconds and is still catching up counts as started.',
     where: OWNER_UPGRADE,
     violation: [
       text(
         LAUNCHD,
-        "(body.status === 'healthy' || body.status === 'catching_up') && unhealthy.length === 0;",
-        "body.status === 'healthy' && unhealthy.length === 0;",
+        "        if (Date.now() - catchingUp.since >= CATCHING_UP_HOLD_MS) return 'catching_up';",
+        '',
       ),
     ],
     tests: [UPGRADES],
-    proof: 'accepts a new version that serves and is still catching up',
+    proof: 'accepts a new version that has served for thirty seconds, still catching up',
+  },
+  {
+    id: 'catching-up-must-hold',
+    rule: 'A daemon that is catching up is not taken at its first answer: a provider that begins later and fails is seen, and the upgrade undone.',
+    where: AGENTS_FAILBACK,
+    violation: [text(LAUNCHD, 'const CATCHING_UP_HOLD_MS = 30_000;', 'const CATCHING_UP_HOLD_MS = 0;')],
+    tests: [UPGRADES],
+    proof: 'does not accept a new version catching up before it has served for thirty seconds',
+  },
+  {
+    id: 'catching-up-held-by-one-process',
+    rule: 'The thirty seconds are counted for one process: a daemon that is started again begins anew.',
+    where: AGENTS_FAILBACK,
+    violation: [
+      text(
+        LAUNCHD,
+        '        if (catchingUp?.pid !== process.pid) catchingUp = { pid: process.pid, since: Date.now() };',
+        '        catchingUp ??= { pid: process.pid, since: Date.now() };',
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'counts the thirty seconds for one process',
   },
   {
     id: 'catching-up-is-started-on-return',
@@ -1674,8 +1696,8 @@ export const GUARANTEES = [
     violation: [
       text(
         LAUNCHD,
-        "(body.status === 'healthy' || body.status === 'catching_up') && unhealthy.length === 0;",
-        "body.status === 'healthy' && unhealthy.length === 0;",
+        "        if (Date.now() - catchingUp.since >= CATCHING_UP_HOLD_MS) return 'catching_up';",
+        '',
       ),
     ],
     tests: [UPGRADES],
@@ -1688,8 +1710,8 @@ export const GUARANTEES = [
     violation: [
       text(
         LAUNCHD,
-        "(body.status === 'healthy' || body.status === 'catching_up') && unhealthy.length === 0;",
-        "body.status !== 'starting' && unhealthy.length === 0;",
+        "        accepted && body.status === 'healthy',",
+        "        accepted && body.status !== 'starting',",
       ),
     ],
     tests: [UPGRADES],
@@ -1702,8 +1724,8 @@ export const GUARANTEES = [
     violation: [
       text(
         LAUNCHD,
-        "(body.status === 'healthy' || body.status === 'catching_up') && unhealthy.length === 0;",
-        "(body.status === 'healthy' || body.status === 'catching_up') && unhealthy.length >= 0;",
+        '      const accepted = exact && launchdAccepted && unhealthy.length === 0;',
+        '      const accepted = exact && launchdAccepted && unhealthy.length >= 0;',
       ),
     ],
     tests: [UPGRADES],

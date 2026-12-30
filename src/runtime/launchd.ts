@@ -421,9 +421,16 @@ async function waitForStoppedEndpoint(
  * longer than any deadline for a start. */
 export type ServingStatus = 'healthy' | 'catching_up';
 
-/** Wait until the service launchd started for `label` owns the port and
- * reports that it serves, with every value in `expected` among its runtime
- * details and no component unhealthy, three times running. */
+/** How long a daemon that is still catching up must have served, as one
+ * process and with no component unhealthy, to count as started. Providers
+ * are caught up one after another, and one that has not begun cannot yet
+ * report that it fails. */
+const CATCHING_UP_HOLD_MS = 30_000;
+
+/** Wait until the service launchd started for `label` owns the port, has
+ * every value in `expected` among its runtime details and no component
+ * unhealthy, and either reports `healthy` three times running or has
+ * reported `catching_up`, as one process, for `CATCHING_UP_HOLD_MS`. */
 export async function waitForStarted(
   label: string,
   config: ContextRuntimeConfig,
@@ -435,6 +442,7 @@ export async function waitForStarted(
   const deadline = Date.now() + timeoutMs;
   let last = 'not reachable';
   let consecutive = 0;
+  let catchingUp = null as { pid: number; since: number } | null;
   while (Date.now() < deadline) {
     try {
       const response = await fetch(url, { signal: AbortSignal.timeout(2_000) });
@@ -454,17 +462,30 @@ export async function waitForStarted(
       const unhealthy = Object.entries(body.components ?? {})
         .filter(([, component]) => component?.status === 'unhealthy')
         .map(([name]) => name);
-      const serving =
-        (body.status === 'healthy' || body.status === 'catching_up') && unhealthy.length === 0;
-      consecutive = advanceAuthorityAcceptanceWindow(consecutive, serving && exact && launchdAccepted);
-      if (consecutive >= REQUIRED_AUTHORITY_SAMPLES) return body.status as ServingStatus;
+      const accepted = exact && launchdAccepted && unhealthy.length === 0;
+      consecutive = advanceAuthorityAcceptanceWindow(
+        consecutive,
+        accepted && body.status === 'healthy',
+      );
+      if (consecutive >= REQUIRED_AUTHORITY_SAMPLES) return 'healthy';
+      if (accepted && body.status === 'catching_up' && process.pid !== null) {
+        if (catchingUp?.pid !== process.pid) catchingUp = { pid: process.pid, since: Date.now() };
+        if (Date.now() - catchingUp.since >= CATCHING_UP_HOLD_MS) return 'catching_up';
+      } else {
+        catchingUp = null;
+      }
       last =
         `HTTP ${response.status}, status=${String(body.status)}, ` +
         `unhealthy=${unhealthy.join(',') || 'none'}, ` +
         `version=${String(details?.['version'])}, exact_identity=${String(exact)}, ` +
-        `launchd_socket_owner=${String(launchdAccepted)}`;
+        `launchd_socket_owner=${String(launchdAccepted)}` +
+        (catchingUp === null
+          ? ''
+          : `, catching up for ${Math.floor((Date.now() - catchingUp.since) / 1000)} s of ` +
+            `${CATCHING_UP_HOLD_MS / 1000} as one process`);
     } catch (err) {
       consecutive = 0;
+      catchingUp = null;
       last = (err as Error).message;
     }
     await delay(250);
@@ -476,7 +497,9 @@ export async function waitForStarted(
 export function describeServing(status: ServingStatus): string {
   return status === 'healthy'
     ? 'healthy'
-    : 'serving and still catching up on session history, which status reports until it is healthy';
+    : `serving and still catching up on session history after ${CATCHING_UP_HOLD_MS / 1000} s ` +
+      `with no component unhealthy; a provider that has not begun yet can still fail, so ` +
+      `watch status until it says healthy`;
 }
 
 /** A start under this build's version and the identity a plist was written with. */

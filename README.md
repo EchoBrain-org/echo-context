@@ -534,9 +534,10 @@ another port); the default is `com.echo.context`.
 the tarball, the Node executable and every file of the installed prefix),
 creates the database if there is none, writes the plist, starts the service and
 accepts it only when version, per-install nonce, artifact digest, receipt
-digest and database id all match for three consecutive probes, the launchd
-process owns the listening socket and the service reports `healthy` or
-`catching_up` with no component `unhealthy`. After that, every start verifies the
+digest and database id all match, the launchd process owns the listening
+socket, no component is `unhealthy`, and the service either reports `healthy`
+for three consecutive probes or has reported `catching_up`, as one process,
+for 30 seconds. After that, every start verifies the
 release against the receipt its plist names (the package's own files, the Node
 executable's path and version, and every file of the installed prefix, the
 bundled dependencies and the native SQLite binary among them) and checks the
@@ -557,12 +558,18 @@ that has no installed agent is refused: there is no port, home or database to
 keep.
 `--health-timeout SECONDS` sets how long the service gets to start (default
 300). The deadline answers "did the right program start and open the
-database", not "has capture caught up": a service that is `catching_up` is
-accepted, the command says so, and `status` reports `healthy` when the
-catch-up, which can take many minutes over a long history, is done. A service
-that is unreachable, another artifact, `unhealthy`, or catching up while one
-of its components reports `unhealthy` (a provider whose capture is failing)
-does not count as started, and at the deadline that is a failure.
+database", not "has capture caught up": a service that has been `catching_up`
+for 30 seconds is accepted, the command says so, and `status` reports
+`healthy` when the catch-up, which can take many minutes over a long history,
+is done. The 30 seconds are there because providers are caught up one after
+another: one that has not begun cannot yet report that its capture fails, so
+a service is not taken at its first answer. They still cannot see a provider
+that begins after a longer catch-up, so after "still catching up" watch
+`status` until it says `healthy`. A deadline shorter than 30 seconds accepts
+only `healthy`. A service that is unreachable, another artifact, `unhealthy`,
+restarted within the 30 seconds, or catching up while one of its components
+reports `unhealthy` (a provider whose capture is failing) does not count as
+started, and at the deadline that is a failure.
 
 `install` refuses, before it changes anything, while another agent of this
 package names the same port in `~/Library/LaunchAgents` and is enabled or
@@ -635,8 +642,8 @@ is nothing to retype. In order, and recording each step:
 5. Migrate the database.
 6. Write the new plist.
 7. Start the service and wait, until `--health-timeout`, for it to answer as
-   exactly this artifact on this database and report `healthy` or
-   `catching_up`, with no component `unhealthy`.
+   exactly this artifact on this database with no component `unhealthy`, and
+   to report `healthy`, or `catching_up` for 30 seconds as one process.
 
 If anything after step 2 fails, or the deadline passes, the command puts the
 previous version back: it stops the new service, restores the backup into the
