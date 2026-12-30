@@ -1189,10 +1189,10 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
     });
 
     for (const [what, bytes] of [
-      ['forty pages in its middle', (size) => ({ at: 4096 * Math.floor(size / 8192), length: 4096 * 40 })],
-      ['the start of the file, which SQLite then no longer takes for a database', () => ({ at: 0, length: 4096 })],
+      ['forty pages in its middle damaged', (size) => ({ at: 4096 * Math.floor(size / 8192), length: 4096 * 40 })],
+      ['its first page damaged, which SQLite no longer takes for a database,', () => ({ at: 0, length: 4096 })],
     ]) {
-      await step(`a live database damaged in ${what} is copied aside as it is and returned to its backup`, async () => {
+      await step(`a live database with ${what} is copied aside as it is and returned to its backup`, async () => {
         const upgraded = printed(await cli(adopt));
         check(['upgraded', 'unchanged'].includes(upgraded.outcome), `outcome ${upgraded.outcome}: ${upgraded.error}`);
         await until('the new version to be healthy', () => servedBy(port, one), 120_000);
@@ -1256,6 +1256,7 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
         `the upgrade was not undone for an unhealthy provider: ${result.error}`,
       );
       check(Date.now() - started >= 20_000, 'the upgrade was undone before its deadline');
+      steps.push({ step: `  (at the deadline: ${/status=.*$/.exec(result.error)?.[0]})`, seconds: 0 });
       await expectServing(versioned, homeKilled, previous.version, 300_000);
       const returned = new Database(database(homeKilled), { readonly: true });
       const triggers = returned.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name = 'no_more'").get().n;
