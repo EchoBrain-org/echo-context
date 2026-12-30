@@ -27,6 +27,11 @@
 // The default never calls /bin/launchctl. An interrupted run stops what it
 // started and removes its folder; a killed one is cleaned up by the next run.
 //
+// Command lines the tool prints, and every command line of the README's
+// section "Install, upgrade and restore", are run as printed, through a
+// shell whose launchctl is the stand-in. The run fails if a block of that
+// section was not run.
+//
 // --real-launchd loads throwaway labels (com.echo.context.verify-<random>.*)
 // from the scratch folder into gui/<uid> and boots them out again when it
 // ends. It needs the owner's approval, skips every step that stages a failure
@@ -47,6 +52,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
@@ -82,6 +88,7 @@ let codexDir;
 let claudeDir;
 let labels = [];
 let cliPath;
+let shellBin;
 
 function fail(message) {
   throw new Error(message);
@@ -197,6 +204,60 @@ async function cli(args, { env = {}, expectFailure = false, timeoutMs, bin = cli
   return result;
 }
 
+/** The folder a pasted command line finds its programs in: launchctl is the
+ * stand-in, with its scratch state written into it, and the few programs of
+ * /bin a command line uses are linked. /bin itself is not on the PATH of
+ * `sh`, so no other launchctl can be reached by name. */
+function makeShellBin() {
+  shellBin = join(scratch, 'bin');
+  mkdirSync(shellBin);
+  const quoted = (value) => `'${value.replaceAll("'", "'\\''")}'`;
+  writeFileSync(
+    join(shellBin, 'launchctl'),
+    '#!/bin/sh\n' +
+      `FAKE_LAUNCHD_STATE=${quoted(fakeState)} exec ${quoted(process.execPath)} --import ${quoted(STAND_IN)} -e ` +
+      quoted(
+        'const { status, stdout, stderr } = require("node:child_process").spawnSync("/bin/launchctl", process.argv.slice(1), { encoding: "utf8" }); process.stdout.write(stdout); process.stderr.write(stderr); process.exitCode = status;',
+      ) +
+      ' "$@"\n',
+    { mode: 0o755 },
+  );
+  for (const program of ['cp', 'mkdir', 'rm', 'mv', 'date', 'realpath', 'sleep', 'cat', 'ps']) {
+    symlinkSync(join('/bin', program), join(shellBin, program));
+  }
+}
+
+/** Run command lines as an operator pastes them. */
+function sh(script, { env = {}, timeoutMs } = {}) {
+  check(!REAL_LAUNCHD && shellBin !== undefined, 'pasted command lines run only against the stand-in');
+  return run('/bin/sh', ['-c', script], {
+    env: {
+      ...operatorEnvironment(env),
+      PATH: `${shellBin}:${dirname(cliPath)}:${dirname(process.execPath)}:/usr/bin:/usr/sbin`,
+    },
+    timeoutMs,
+  });
+}
+
+/** The command lines of the README's operator section, block by block, and
+ * those a step has run. */
+const readme = (() => {
+  const text = readFileSync(join(ROOT, 'README.md'), 'utf8');
+  const section = text.slice(
+    text.indexOf('\n## Install, upgrade and restore\n'),
+    text.indexOf('\n## Authority and provenance\n'),
+  );
+  return [...section.matchAll(/```sh\n([\s\S]*?)```/g)].map((match) => match[1]);
+})();
+const pasted = new Set();
+/** The one block of that section that contains `mark`, as printed. */
+function readmeBlock(mark) {
+  const found = readme.filter((block) => block.includes(mark));
+  check(found.length === 1, `${found.length} blocks of the README's operator section contain ${mark}`);
+  pasted.add(found[0]);
+  return found[0];
+}
+
 function runtimeOptions(runtimeHome, port) {
   return [
     '--home',
@@ -304,7 +365,9 @@ function writeBacklog(name, turns) {
   }
   const file = createHash('sha256').update(name).digest('hex').slice(0, 12);
   mkdirSync(join(claudeDir, 'project'), { recursive: true });
-  writeFileSync(join(claudeDir, 'project', `${file}.jsonl`), `${lines.join('\n')}\n`);
+  const path = join(claudeDir, 'project', `${file}.jsonl`);
+  writeFileSync(path, `${lines.join('\n')}\n`);
+  return path;
 }
 
 /** What a database holds, read without writing to it: its schema version,
@@ -613,7 +676,7 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
   /** Exactly one of this run's agents is loaded, it is the one serving, and
    * its database is sound and at the schema its binary writes. */
   const expectServing = async (name, runtimeHome, version, timeoutMs) => {
-    await until(`${name} to serve`, () => servedBy(port, name), timeoutMs);
+    await until(`${name} to serve`, () => servedBy(port, name), timeoutMs ?? 120_000);
     const details = await health(port);
     check(details.version === version, `${name} serves ${details.version}, not ${version}`);
     const others = labels.filter((other) => other !== name && loaded(other));
@@ -623,8 +686,18 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
   };
   const newVersion = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version;
 
+  /** No result gives an operator a line to paste that writes a database, a
+   * plist or launchd: only commands of the tool, and reading a copy. */
+  const checkNothingToPasteByHand = (result) => {
+    const text = JSON.stringify(result).replaceAll('sqlite3 -readonly', '');
+    check(!/sqlite3|\.restore|launchctl|byHand/i.test(text), `the result prints a line that writes by hand: ${text}`);
+  };
+  /** A command line a result printed, run as printed. */
+  const paste = (line, options) => sh(line, options);
+
   let before;
   let newSchema;
+  let printedUndo;
   await step('the previous release is installed under the one label and has captured turns', async () => {
     await installPrevious(one, homeOne);
     writeSession('codex', 'upgrade-codex-before');
@@ -649,6 +722,9 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
   await step('upgrade: rows unchanged, the new version healthy, capture resumes without re-reading', async () => {
     const result = printed(await cli(upgrade(one)));
     check(result.outcome === 'upgraded', `outcome ${result.outcome}`);
+    checkNothingToPasteByHand(result);
+    check(result.undo === `echo-context restore --label ${one}`, `unexpected way back: ${result.undo}`);
+    printedUndo = result.undo;
     await expectServing(one, homeOne, newVersion);
     const after = ledger(database(homeOne));
     newSchema = after.schema;
@@ -670,8 +746,9 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
     checkNoCredentialWritten();
   });
 
-  await step('restore: the previous release on its backup, and the turns captured since are captured again', async () => {
-    const result = printed(await cli(['restore', '--label', one]));
+  await step('restore, as the upgrade printed it: the previous release on its backup, and the turns captured since are captured again', async () => {
+    const result = printed(REAL_LAUNCHD ? await cli(['restore', '--label', one]) : await paste(printedUndo));
+    checkNothingToPasteByHand(result);
     check(result.outcome === 'restored', `outcome ${result.outcome}`);
     await expectServing(one, homeOne, previous.version);
     await until('the previous release to capture the later turn again', captured(homeOne, 'upgrade-claude-after'));
@@ -816,13 +893,14 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       );
     });
 
-    await step('restore after a healthy upgrade keeps what only the new version captured, and the documented commands bring it back', async () => {
+    await step('restore after a healthy upgrade keeps what only the new version captured, and the printed line brings it back', async () => {
       const session = writeSession('claude', 'undo-only-here');
       await until('the new version to store a turn', captured(homeOne, 'undo-only-here'));
       rmSync(session);
 
       const undone = printed(await cli(['restore', '--label', one]));
       check(undone.outcome === 'restored', `outcome ${undone.outcome}`);
+      checkNothingToPasteByHand(undone);
       await expectServing(one, homeOne, previous.version);
       check(ledger(database(homeOne)).holding('undo-only-here') === 0, 'the previous release holds a turn it never saw');
       const kept = undone.putAside.at(-1);
@@ -837,48 +915,51 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       check((await lookInside(kept)) === copy.events, 'the documented command did not count the copy\'s events');
       check(
         kept.bringBack ===
-          `echo-context upgrade --label ${one} ${digests.join(' ')}; ` +
-            `launchctl bootout ${domain}/${one}; ` +
-            `sqlite3 '${database(homeOne)}' ".restore '${keptDatabase}'"; ` +
-            `echo-context install --replace --label ${one} ${digests.join(' ')}`,
+          `echo-context upgrade --label ${one} ${digests.join(' ')} && ` +
+            `echo-context restore --from-copy '${kept.path}' --label ${one}`,
         `unexpected commands: ${kept.bringBack}`,
       );
 
-      // Those four commands, as printed.
-      await cli(upgrade(one));
-      await expectServing(one, homeOne, newVersion);
-      await launchctl(['bootout', `${domain}/${one}`]);
-      await until('the service to stop', async () => (await reported(port)) === undefined);
-      check((await sqlite([database(homeOne), `.restore '${keptDatabase}'`])).status === 0, 'sqlite3 .restore failed');
-      await cli(['install', '--replace', '--label', one, ...digests]);
+      // That line, as printed: the upgrade, and only then the copy.
+      const copyBytes = sha256(keptDatabase);
+      const broughtBack = await paste(kept.bringBack);
+      check(broughtBack.status === 0, `the printed line failed: ${broughtBack.stderr}${broughtBack.stdout}`);
       await expectServing(one, homeOne, newVersion);
       check(
         plistValue(one, 'ECHO_CONTEXT_PORT') === String(port) &&
           plistValue(one, 'ECHO_CONTEXT_DB_PATH') === database(homeOne),
-        'install --replace moved the agent',
+        'bringing the copy back moved the agent',
       );
+      check(sha256(keptDatabase) === copyBytes, 'bringing the copy back changed the copy');
       const back = ledger(database(homeOne));
+      check(back.holding('undo-only-here') > 0, 'the turn whose session file is gone did not come back');
+      // What the previous release stored since is in the copy this made, and
+      // read again from the session files that are still there.
+      const replaced = record(one).putAside.at(-1);
       check(
-        back.holding('undo-only-here') > 0 && back.holding('return-weeks-later') > 0,
-        'the turns whose session files are gone did not come back',
+        replaced.path !== kept.path && ledger(join(replaced.path, 'context.db')).holding('return-weeks-later') > 0,
+        'what the database held when the copy was brought back is in no copy',
       );
     });
 
-    await step('upgrade accepts a new version that is still catching up when the deadline passes', async () => {
+    await step('upgrade accepts a new version only once it has served, still catching up, for thirty seconds', async () => {
       check(printed(await cli(['restore', '--label', one])).outcome === 'restored', 'the restore failed');
       await expectServing(one, homeOne, previous.version);
-      writeBacklog('catch-up', 12_000);
+      const backlog = writeBacklog('catch-up', 36_000);
       const started = Date.now();
-      const result = printed(await cli(upgrade(one, ['--health-timeout', '5'])));
+      const result = printed(await cli(upgrade(one, ['--health-timeout', '120']), { timeoutMs: 240_000 }));
       const accepted = Date.now();
       check(result.outcome === 'upgraded', `outcome ${result.outcome}: ${result.error}`);
       check(/still catching up/.test(result.did.at(-1)), `not accepted while catching up: ${result.did.at(-1)}`);
+      check(accepted - started >= 30_000, `accepted ${accepted - started} ms after it began, before thirty seconds of serving`);
+      check((await reported(port))?.status === 'catching_up', 'the service was not catching up when the command returned');
       check(record(one).step === 'done', `the record says ${record(one).step}`);
       await until('the catch-up to finish', () => servedBy(port, one), 300_000);
       const caughtUp = Date.now();
-      check(caughtUp - accepted > 5_000, `the catch-up ended ${caughtUp - accepted} ms after the command, within the deadline`);
       await expectServing(one, homeOne, newVersion);
-      check(ledger(database(homeOne)).holding('answer catch-up 11999') > 0, 'the backlog was not captured');
+      check(ledger(database(homeOne)).holding('answer catch-up 35999') > 0, 'the backlog was not captured');
+      // No later step needs a daemon to read it again.
+      rmSync(backlog);
       steps.push({ step: `  (accepted after ${accepted - started} ms, healthy ${caughtUp - accepted} ms later)`, seconds: 0 });
     });
 
@@ -999,24 +1080,16 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
     });
   }
 
-  await step('a backup restored by hand with the documented commands, after the daemon was killed mid-write, is accepted', async () => {
+  await step('a backup of one\'s own, taken with the service running as the README says, is the database', async () => {
     await cli(upgrade(one));
     await expectServing(one, homeOne, newVersion);
-    const byHand = join(scratch, 'by-hand.db');
-    check((await sqlite([database(homeOne), `.backup '${byHand}'`])).status === 0, 'sqlite3 .backup failed');
-    const backedUp = ledger(byHand);
-    writeSession('codex', 'upgrade-codex-by-hand');
-    if (!REAL_LAUNCHD) process.kill(daemonPid(one), 'SIGKILL');
-    await launchctl(['bootout', `${domain}/${one}`]);
-    await until('the service to stop', async () => (await health(port)) === undefined);
-    check((await sqlite([database(homeOne), `.restore '${byHand}'`])).status === 0, 'sqlite3 .restore failed');
-    check(ledger(database(homeOne)).digest === backedUp.digest, 'the restored database is not the backup');
-    await launchctl(['bootstrap', domain, plistPath(one)]);
-    await expectServing(one, homeOne, newVersion);
-    await until('the turn written at the kill to be captured', captured(homeOne, 'upgrade-codex-by-hand'));
-    const after = ledger(database(homeOne));
-    check(after.sound, 'the database fails quick_check after the restore');
-    check(after.events === backedUp.events + after.holding('upgrade-codex-by-hand'), 'the restore lost or repeated history');
+    const own = join(scratch, 'own-backup.db');
+    const taken = await run('/bin/sh', ['-c', 'sqlite3 "$DB" ".backup \'$MY_BACKUP\'"'], {
+      env: operatorEnvironment({ NODE_OPTIONS: '', DB: database(homeOne), MY_BACKUP: own }),
+    });
+    check(taken.status === 0, `sqlite3 .backup failed: ${taken.stderr}`);
+    check(ledger(own).sound && ledger(own).digest === ledger(database(homeOne)).digest, 'the backup is not the database');
+    rmSync(own);
     await cli(['uninstall', '--label', one]);
   });
 
@@ -1091,13 +1164,10 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
     // The adopted installation, back under its versioned label.
     const homeKilled = homeAdopted;
     const adopt = upgrade(one, ['--from-label', versioned]);
-    const bringBackOf = (copy, runtimeHome) =>
-      `echo-context ${adopt.join(' ')}; ` +
-      `launchctl bootout ${domain}/${one}; ` +
-      `sqlite3 '${database(runtimeHome)}' ".restore '${keptDatabaseOf(copy)}'"; ` +
-      `echo-context install --replace --label ${one} ${digests.join(' ')}`;
+    const bringBackOf = (copy) =>
+      `echo-context ${adopt.join(' ')} && echo-context restore --from-copy '${copy.path}' --label ${one}`;
 
-    await step('a killed restore: install under what its record names is refused; the previous release, started by hand, captures a turn; the next run keeps that turn in a new copy, and the documented commands bring it back', async () => {
+    await step('a killed restore: install under what its record names is refused; the previous release, started by hand, captures a turn; the next run keeps that turn in a new copy, and the printed line brings it back', async () => {
       writeSession('claude', 'killed-history');
       await until('the previous release to store a turn', captured(homeKilled, 'killed-history'));
       check(printed(await cli(adopt)).outcome === 'upgraded', 'the adoption failed');
@@ -1165,14 +1235,11 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       check(copy.holding('killed-weeks-later') > 0, 'the turn that was in no backup and no session file is in no copy');
       check((await lookInside(kept)) === copy.events, 'the documented command did not count the copy\'s events');
 
-      // The four commands, as printed.
-      check(kept.bringBack === bringBackOf(kept, homeKilled), `unexpected commands: ${kept.bringBack}`);
-      check(printed(await cli(adopt)).outcome === 'upgraded', 'the upgrade failed');
-      await expectServing(one, homeKilled, newVersion);
-      await launchctl(['bootout', `${domain}/${one}`]);
-      await until('the service to stop', async () => (await reported(port)) === undefined);
-      check((await sqlite([database(homeKilled), `.restore '${keptDatabaseOf(kept)}'`])).status === 0, 'sqlite3 .restore failed');
-      await cli(['install', '--replace', '--label', one, ...digests]);
+      // The printed line, as printed. The copy was made under the previous
+      // release, so bringing it back migrates it.
+      check(kept.bringBack === bringBackOf(kept), `unexpected commands: ${kept.bringBack}`);
+      const broughtBack = await paste(kept.bringBack);
+      check(broughtBack.status === 0, `the printed line failed: ${broughtBack.stderr}${broughtBack.stdout}`);
       await expectServing(one, homeKilled, newVersion);
       const back = ledger(database(homeKilled));
       check(back.holding('killed-weeks-later') > 0 && back.holding('killed-history') > 0, 'the turn did not come back');
@@ -1270,6 +1337,292 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
     await cli(['uninstall', '--label', versioned]);
     check((await health(port)) === undefined, 'a service is still answering');
   });
+
+  if (REAL_LAUNCHD) return;
+
+  /** An installation of its own: a home, a port and session folders that no
+   * other step's daemon reads. */
+  const installation = async (name) => {
+    const sessions = join(scratch, 'sessions', name);
+    for (const provider of ['codex', 'claude']) mkdirSync(join(sessions, provider), { recursive: true });
+    const runtimeHome = join(scratch, 'homes', name);
+    const ownPort = await freePort();
+    return {
+      home: runtimeHome,
+      port: ownPort,
+      db: database(runtimeHome),
+      options: [
+        '--home', runtimeHome, '--port', String(ownPort),
+        '--codex-sessions-dir', join(sessions, 'codex'), '--claude-projects-dir', join(sessions, 'claude'),
+      ],
+      /** A turn in a session file of its own, which is returned. */
+      turn: (marker) => {
+        const path = join(sessions, 'claude', 'project', `${createHash('sha256').update(marker).digest('hex').slice(0, 12)}.jsonl`);
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, `${claudeFixture(marker, scratch).map((line) => JSON.stringify(line)).join('\n')}\n`);
+        return path;
+      },
+      captured: (marker) => () => ledger(database(runtimeHome)).holding(marker) > 0,
+      /** The label's own daemon answers, healthy, as `version`. */
+      serves: async (label, version) => {
+        await until(`${label} to serve`, async () => {
+          const details = await health(ownPort);
+          return details !== undefined && details.instance_nonce === plistValue(label, 'ECHO_CONTEXT_INSTANCE_NONCE');
+        }, 120_000);
+        const details = await health(ownPort);
+        check(details.version === version, `${label} serves ${details.version}, not ${version}`);
+        check(listeners(ownPort).length === 1, `listeners on the port: ${listeners(ownPort).join(', ')}`);
+      },
+    };
+  };
+  /** The previous release installed under `name` on that installation. */
+  const previousOn = async (name, place) => {
+    if (previous.copies && !existsSync(place.db)) {
+      await cli(['migrate', '--from', database(homeSeed), '--to', place.db], { bin: previous.bin });
+    }
+    await cli(['install', '--label', name, ...place.options, ...previous.digests], { bin: previous.bin });
+    await place.serves(name, previous.version);
+  };
+
+  await step('a database whose path is a symlink, with a turn only in its log, is copied with the log and returned to its backup', async () => {
+    const linked = label('linked');
+    const place = await installation('linked');
+    await previousOn(linked, place);
+    await cli(['uninstall', '--label', linked]);
+    // The plist names a link; the database, and so its log, is elsewhere.
+    const real = join(scratch, 'homes', 'linked-elsewhere', 'history.db');
+    mkdirSync(dirname(real), { recursive: true });
+    renameSync(place.db, real);
+    for (const suffix of ['-wal', '-shm']) rmSync(`${place.db}${suffix}`, { force: true });
+    symlinkSync(real, place.db);
+    await previousOn(linked, place);
+    check(printed(await cli(upgrade(linked))).outcome === 'upgraded', 'the upgrade failed');
+    await place.serves(linked, newVersion);
+    const session = place.turn('linked-only-in-the-log');
+    await until('the new version to store a turn', place.captured('linked-only-in-the-log'));
+    rmSync(session);
+    // Killed, the daemon leaves its log beside the file itself.
+    const pid = daemonPid(linked);
+    process.kill(pid, 'SIGKILL');
+    await until('the daemon to be gone', () => !alive(pid));
+    check(existsSync(`${real}-wal`) && statSync(`${real}-wal`).size > 0, 'the killed daemon left no log');
+
+    const result = printed(await cli(['restore', '--label', linked]));
+    check(result.outcome === 'restored', `outcome ${result.outcome}`);
+    await place.serves(linked, previous.version);
+    const kept = result.putAside.at(-1);
+    check(kept.of === real, `the copy is of ${kept.of}, not of the file itself`);
+    check(
+      existsSync(join(kept.path, 'history.db-wal')) && statSync(join(kept.path, 'history.db-wal')).size > 0,
+      `the copy holds no log: ${readdirSync(kept.path).join(', ')}`,
+    );
+    check(ledger(join(kept.path, 'history.db')).holding('linked-only-in-the-log') > 0, 'the turn that was only in the log is in no copy');
+    check(kept.notInReplacement >= 1, `the count missed the turn: ${kept.notInReplacement}`);
+    check(realpathSync(place.db) === real, 'the link no longer leads to the database');
+    check(ledger(place.db).holding('linked-only-in-the-log') === 0, 'the database is not its backup');
+    await cli(['uninstall', '--label', linked]);
+  });
+
+  // From here on: the command lines of the README's operator section, each
+  // as printed, on the labels it names. Only what it leaves to the operator
+  // is set: the variables, and the shell's port for a first installation.
+  const walk = await installation('readme');
+  const adopted = 'com.echo.context';
+  const beta11 = 'com.echo.context.beta11';
+  const other = 'com.echo.context.live';
+  const variables = {
+    EXACT_CLI: cliPath,
+    REVIEWED_ARTIFACT_DIGEST: digests[1],
+    REVIEWED_PROMOTION_RECEIPT_DIGEST: digests[3],
+    PORT: String(walk.port),
+    DB: walk.db,
+  };
+  const readmeLines = (mark, env = {}, options = {}) =>
+    sh(readmeBlock(mark), { env: { ...variables, ...env }, ...options });
+  const defaultDatabase = join(home, '.echo-context', 'data', 'context.db');
+
+  await step('README: a database from elsewhere is brought in only where there is none, and a first installation takes it', async () => {
+    const source = database(homeOne);
+    const brought = await readmeLines('$SOURCE_DB', { SOURCE_DB: source });
+    check(brought.status === 0, `bringing a database in failed: ${brought.stderr}`);
+    check(ledger(defaultDatabase).digest === ledger(source).digest, 'the database brought in is not the source');
+    const bytes = sha256(defaultDatabase);
+    const again = await readmeLines('$SOURCE_DB', { SOURCE_DB: database(homeAdopted) });
+    check(again.status !== 0 && sha256(defaultDatabase) === bytes, 'a database that was there was written over');
+
+    const installed = await readmeLines('"$EXACT_CLI" status\n', { ECHO_CONTEXT_PORT: String(walk.port) });
+    check(installed.status === 0, `the first installation failed: ${installed.stderr}${installed.stdout}`);
+    check(plistValue(adopted, 'ECHO_CONTEXT_DB_PATH') === defaultDatabase, 'the installation is not on the default database');
+    check(ledger(defaultDatabase).holding('upgrade-codex-before') > 0, 'the installation is not on the database brought in');
+    const removed = await readmeLines('"$EXACT_CLI" uninstall');
+    check(removed.status === 0 && !existsSync(plistPath(adopted)), `uninstall failed: ${removed.stderr}`);
+    check((await reported(walk.port)) === undefined, 'a service is still answering after uninstall');
+    check(existsSync(defaultDatabase), 'uninstall removed the database');
+  });
+
+  let adoption;
+  await step('README: another old agent on the port is booted out and disabled, the versioned label is adopted, and nothing is printed to paste by hand', async () => {
+    await previousOn(beta11, walk);
+    const before = walk.turn('readme-before');
+    await until('the previous release to store a turn', walk.captured('readme-before'));
+    check(existsSync(before), 'the session file is gone');
+    // As on a machine that has had two versioned agents: the other enabled, on the same port.
+    writeFileSync(
+      plistPath(other),
+      readFileSync(plistPath(beta11), 'utf8').replaceAll(beta11, other).replaceAll(walk.home, join(scratch, 'homes', 'readme-other')),
+    );
+    const refused = await readmeLines('--from-label com.echo.context.beta11');
+    check(
+      refused.status !== 0 && refused.stderr.includes(`launchctl bootout ${domain}/${other}; launchctl disable ${domain}/${other}`),
+      `the adoption was not refused over the other agent: ${refused.stderr}`,
+    );
+    await walk.serves(beta11, previous.version);
+    await readmeLines('com.echo.context.live');
+    const done = await readmeLines('--from-label com.echo.context.beta11');
+    check(done.status === 0, `the adoption failed: ${done.stderr}${done.stdout}`);
+    adoption = printed(done);
+    check(adoption.outcome === 'upgraded' && adoption.label === adopted, `unexpected result: ${done.stdout}`);
+    checkNothingToPasteByHand(adoption);
+    check(adoption.undo === 'echo-context restore', `unexpected way back: ${adoption.undo}`);
+    await walk.serves(adopted, newVersion);
+    const status = await readmeLines('status --port "$PORT"');
+    check(status.status === 0 && JSON.parse(status.stdout).health.status === 'healthy', `status failed: ${status.stdout}`);
+    const again = await readmeLines('"$EXACT_CLI" upgrade \\\n');
+    check(again.status === 0 && printed(again).outcome === 'unchanged', `a second upgrade was not left alone: ${again.stdout}`);
+  });
+
+  let keptByRestore;
+  await step('README: restore after the adoption keeps the turn only the new version stored in a recorded copy, with the previous release running', async () => {
+    const session = walk.turn('readme-by-the-new-version');
+    await until('the new version to store a turn', walk.captured('readme-by-the-new-version'));
+    rmSync(session);
+    const restored = await readmeLines('"$EXACT_CLI" restore\n');
+    check(restored.status === 0, `restore failed: ${restored.stderr}${restored.stdout}`);
+    const result = printed(restored);
+    checkNothingToPasteByHand(result);
+    await walk.serves(beta11, previous.version);
+    keptByRestore = result.putAside.at(-1);
+    check(
+      record(adopted).putAside.at(-1).path === keptByRestore.path &&
+        ledger(join(keptByRestore.path, 'context.db')).holding('readme-by-the-new-version') > 0,
+      'the turn only the new version stored is in no recorded copy',
+    );
+    check(ledger(walk.db).holding('readme-by-the-new-version') === 0, 'the database is not its backup');
+    const counted = await readmeLines('sqlite3 -readonly "$COPY/context.db"', { COPY: keptByRestore.path });
+    check(
+      counted.status === 0 && Number(counted.stdout.trim()) === ledger(join(keptByRestore.path, 'context.db')).events,
+      `the README's command did not count the copy's events: ${counted.stdout}${counted.stderr}`,
+    );
+  });
+
+  await step('the printed line to a copy, pasted while its upgrade is refused, writes nothing; pasted again, it brings the copy back and keeps what the previous release stored since', async () => {
+    const session = walk.turn('readme-weeks-on-the-previous');
+    await until('the previous release to store a turn', walk.captured('readme-weeks-on-the-previous'));
+    rmSync(session);
+    check(
+      keptByRestore.bringBack ===
+        `echo-context upgrade --from-label ${beta11} ${digests.join(' ')} && ` +
+          `echo-context restore --from-copy '${keptByRestore.path}'`,
+      `unexpected line: ${keptByRestore.bringBack}`,
+    );
+    // The other old agent can start again, so the upgrade refuses.
+    await launchctl(['enable', `${domain}/${other}`]);
+    const copies = record(adopted).putAside.length;
+    const pid = daemonPid(beta11);
+    const refused = await paste(keptByRestore.bringBack);
+    check(refused.status !== 0 && /also uses port/.test(refused.stderr), `the line was not refused: ${refused.stderr}${refused.stdout}`);
+    check(daemonPid(beta11) === pid && alive(pid), 'the refused line stopped the service');
+    await walk.serves(beta11, previous.version);
+    check(ledger(walk.db).holding('readme-weeks-on-the-previous') > 0, 'the refused line wrote the database');
+    check(record(adopted).putAside.length === copies && record(adopted).step === 'restored', 'the refused line changed the record');
+
+    await readmeLines('com.echo.context.live');
+    const done = await paste(keptByRestore.bringBack, { timeoutMs: 240_000 });
+    check(done.status === 0, `the printed line failed: ${done.stderr}${done.stdout}`);
+    await walk.serves(adopted, newVersion);
+    check(ledger(walk.db).holding('readme-by-the-new-version') > 0, 'the copy was not brought back');
+    const replaced = record(adopted).putAside.at(-1);
+    check(
+      replaced.path !== keptByRestore.path &&
+        ledger(join(replaced.path, 'context.db')).holding('readme-weeks-on-the-previous') > 0,
+      'the turn the previous release stored since is in no recorded copy',
+    );
+
+    // The README's own line, on the copy that was just made.
+    const back = await readmeLines('restore --from-copy "$COPY"', { COPY: replaced.path });
+    check(back.status === 0 && printed(back).outcome === 'brought_back', `restore --from-copy failed: ${back.stderr}${back.stdout}`);
+    await walk.serves(adopted, newVersion);
+    const now = ledger(walk.db);
+    check(now.sound && now.schema === newSchema && now.holding('readme-weeks-on-the-previous') > 0, 'the copy made under the previous release was not brought back');
+    check(
+      ledger(join(record(adopted).putAside.at(-1).path, 'context.db')).holding('readme-by-the-new-version') > 0,
+      'what the database held is in no recorded copy',
+    );
+  });
+
+  await step('README: a restore that was killed is left by setting the record aside and installing over the plist', async () => {
+    const killed = await readmeLines('"$EXACT_CLI" restore\n', { FAKE_LAUNCHD_FAULT: `kill-at-returned:${adopted}` });
+    check(killed.status === 137 || killed.signal === 'SIGKILL', `the restore was not killed: ${killed.status} ${killed.stderr}`);
+    check(record(adopted).step === 'restoring', `the record says ${record(adopted).step}`);
+    check((await reported(walk.port)) === undefined, 'something serves after the kill');
+    const installed = await readmeLines('upgrade.failed.json');
+    check(installed.status === 0, `the lines failed: ${installed.stderr}${installed.stdout}`);
+    check(!existsSync(recordPath(adopted)) && existsSync(recordPath(adopted).replace('.upgrade.json', '.upgrade.failed.json')), 'the record was not set aside');
+    await walk.serves(adopted, newVersion);
+    check(ledger(walk.db).holding('readme-before') > 0, 'the history is not in the database');
+  });
+
+  for (const [what, harm] of [
+    ['the daemon killed with a turn in its log', () => undefined],
+    ['one wrong byte in the header, which makes SQLite refuse every write,', () => {
+      const fd = openSync(walk.db, 'r+');
+      writeSync(fd, Buffer.from([9]), 0, 1, 18);
+      closeSync(fd);
+    }],
+  ]) {
+    await step(`README: a backup restored by hand, after ${what} begins with a copy and ends with the service running`, async () => {
+      const backup = join(scratch, 'by-hand', `${steps.length}`, 'context.db');
+      mkdirSync(dirname(backup), { recursive: true });
+      const taken = await sh('sqlite3 "$DB" ".backup \'$MY_BACKUP\'"', { env: { ...variables, MY_BACKUP: backup } });
+      check(taken.status === 0, `sqlite3 .backup failed: ${taken.stderr}`);
+      const backedUp = ledger(backup);
+      const marker = `readme-by-hand-${steps.length}`;
+      const session = walk.turn(marker);
+      await until('the service to store a turn', walk.captured(marker));
+      rmSync(session);
+      const pid = daemonPid(adopted);
+      process.kill(pid, 'SIGKILL');
+      await until('the daemon to be gone', () => !alive(pid));
+      harm();
+      const inode = statSync(walk.db).ino;
+      const rows = (path) => ['', '-wal'].map((suffix) => (existsSync(`${path}${suffix}`) ? sha256(`${path}${suffix}`) : null));
+      const asLeft = rows(walk.db);
+      check(asLeft[1] !== null, 'the killed daemon left no log');
+
+      const restored = await readmeLines('context.by-hand.', { BACKUP: backup });
+      check(restored.status === 0, `the lines failed: ${restored.stderr}${restored.stdout}`);
+      await walk.serves(adopted, newVersion);
+      const [copy] = readdirSync(dirname(backup)).filter((name) => name.startsWith('context.by-hand.'));
+      check(copy !== undefined, 'the lines made no copy');
+      const keptDatabase = join(dirname(backup), copy, 'context.db');
+      check(JSON.stringify(rows(keptDatabase)) === JSON.stringify(asLeft), 'the copy is not the database\'s file and log as they were');
+      if (what.startsWith('the daemon')) {
+        check(ledger(keptDatabase).holding(marker) > 0, 'the turn stored after the backup is not in the copy');
+      }
+      const after = ledger(walk.db);
+      check(after.sound && after.events === backedUp.events && after.holding(marker) === 0, 'the database is not the backup');
+      check(statSync(walk.db).ino === inode, 'the database is another file');
+    });
+  }
+
+  await step('README: every command line of the operator section was run as printed', async () => {
+    const removed = await readmeLines('"$EXACT_CLI" uninstall');
+    check(removed.status === 0 && (await reported(walk.port)) === undefined, `uninstall failed: ${removed.stderr}`);
+    await cli(['uninstall', '--label', other]);
+    const missed = readme.filter((block) => !pasted.has(block));
+    check(missed.length === 0, `not run:\n${missed.join('\n---\n')}`);
+    steps.push({ step: `  (${readme.length} blocks)`, seconds: 0 });
+  });
 }
 
 async function main() {
@@ -1284,7 +1637,9 @@ async function main() {
   claudeDir = join(scratch, 'sessions', 'claude');
   const runId = randomBytes(4).toString('hex');
   const label = (name) => `com.echo.context.verify-${runId}.${name}`;
-  labels = ['installed', 'one', 'versioned', 'stale', 'removable'].map(label);
+  labels = ['installed', 'one', 'versioned', 'stale', 'removable', 'linked'].map(label);
+  // The labels the README's command lines name, which only the stand-in is given.
+  if (!REAL_LAUNCHD) labels.push('com.echo.context', 'com.echo.context.beta11', 'com.echo.context.live');
 
   const liveBefore = liveLaunchdState();
   // The session folders exist before any daemon starts, as on a machine that
@@ -1299,6 +1654,7 @@ async function main() {
   check(resolvedHome === home, `commands would not run in the scratch home: ${resolvedHome}`);
 
   if (!REAL_LAUNCHD) {
+    makeShellBin();
     await step('the launchctl stand-in refuses every other route to launchctl', async () => {
       const probe = await run(
         process.execPath,
@@ -1311,6 +1667,7 @@ async function main() {
       check(answer.standIn === 113, `the stand-in did not answer: status ${answer.standIn}`);
       check(answer.otherPrograms === 'still works', 'the stand-in broke other programs');
     });
+
   }
 
   let digests;
@@ -1349,6 +1706,18 @@ async function main() {
         '--expected-promotion-receipt-digest',
         receipt.promotionReceiptDigest,
       ];
+    });
+  }
+
+  if (!REAL_LAUNCHD) {
+    await step('a pasted command line reaches only the stand-in', async () => {
+      const found = await sh('command -v launchctl; command -v echo-context');
+      check(
+        found.stdout === `${join(shellBin, 'launchctl')}\n${cliPath}\n`,
+        `a pasted launchctl or echo-context is not this run's: ${found.stdout}${found.stderr}`,
+      );
+      const answered = await sh('launchctl print gui/$(id -u)/com.echo.context.verify-not-loaded');
+      check(answered.status === 113, `the stand-in did not answer: ${answered.stderr}`);
     });
   }
 
