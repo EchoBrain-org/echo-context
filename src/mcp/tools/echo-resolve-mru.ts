@@ -237,15 +237,12 @@ export async function echoResolveMru(
 
   const result: Record<string, ResolvedSourceDescriptor | null> = {};
   const uniqueSources = [...new Set(params.sources)];
-  await Promise.all(
-    uniqueSources.map(async (entry) => {
-      if (isSourceAppName(entry)) {
-        result[entry] = await resolveAppNameEntry(storage, entry, repoPath, signal);
-      } else {
-        result[entry] = await resolveLiteralSourceEntry(storage, entry, repoPath, signal);
-      }
-    }),
-  );
+  // One source at a time: each scan holds a page of full rows.
+  for (const entry of uniqueSources) {
+    result[entry] = isSourceAppName(entry)
+      ? await resolveAppNameEntry(storage, entry, repoPath, signal)
+      : await resolveLiteralSourceEntry(storage, entry, repoPath, signal);
+  }
 
   const out: EchoResolveMruResult = { sources: result };
   if (repoPath !== null) {

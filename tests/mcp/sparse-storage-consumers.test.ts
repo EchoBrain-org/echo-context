@@ -41,6 +41,24 @@ class SparseWindowStorage extends MemoryStorage {
   }
 }
 
+/** Counts the storage reads open at once. A read's rows are held until the
+ * caller has reduced them, so reads that overlap hold several pages. */
+class OverlapCountingStorage extends MemoryStorage {
+  open = 0;
+  mostOpen = 0;
+
+  override async query(filter?: QueryFilter): Promise<CaptureEvent[]> {
+    this.open += 1;
+    this.mostOpen = Math.max(this.mostOpen, this.open);
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      return await super.query(filter);
+    } finally {
+      this.open -= 1;
+    }
+  }
+}
+
 class SparseMatchedSqliteStorage extends SqliteStorage {
   queryCalls = 0;
   getByIdsCalls = 0;
@@ -292,6 +310,68 @@ describe('bounded sparse-scan MCP consumers', () => {
       ),
     ).rejects.toThrow('cancelled by client');
     expect(storage.queryCalls).toBe(1);
+  });
+
+  it('wait_for_new_turns stops between windows when the request is cancelled', async () => {
+    const storage = new SparseWindowStorage(20, {
+      timestamp: '2026-05-09T10:00:30.000Z',
+      id: 'resume',
+    });
+    const cancel = new AbortController();
+    const read = storage.query.bind(storage);
+    storage.query = (filter) => {
+      cancel.abort(new Error('cancelled by client'));
+      return read(filter);
+    };
+
+    await expect(
+      waitForNewTurns(
+        storage,
+        { sources: ['fs:/session.jsonl'], since: '2026-05-09T10:00:00.000Z', timeout: 0 },
+        { signal: cancel.signal },
+      ),
+    ).rejects.toThrow('cancelled by client');
+    expect(storage.queryCalls).toBe(1);
+  });
+
+  it('wait_for_new_turns reads one source at a time, however many the caller names', async () => {
+    const storage = new OverlapCountingStorage();
+    const sources = Array.from({ length: 30 }, (_, index) => `fs:/session-${index}.jsonl`);
+    const ids: string[] = [];
+    for (const [index, source] of sources.entries()) {
+      ids.push(
+        await storage.append({
+          source,
+          timestamp: new Date(Date.parse('2026-05-09T10:00:01.000Z') + index).toISOString(),
+          content: `turn ${index}`,
+        }),
+      );
+    }
+
+    const result = await waitForNewTurns(storage, {
+      sources: [...sources, 'codex', 'claude_code'],
+      since: '2026-05-09T10:00:00.000Z',
+      timeout: 0,
+    });
+    expect(result.turn_ids).toEqual(ids.slice(0, result.turn_ids.length));
+    expect(result.turn_ids.length).toBeGreaterThan(0);
+    expect(storage.mostOpen).toBe(1);
+  });
+
+  it('echo_resolve_mru reads one source at a time, however many the caller names', async () => {
+    const storage = new OverlapCountingStorage();
+    const sources = Array.from({ length: 30 }, (_, index) => `git:/repo-${index}`);
+    for (const [index, source] of sources.entries()) {
+      await storage.append({
+        source,
+        timestamp: new Date(Date.parse('2026-05-09T10:00:01.000Z') + index).toISOString(),
+        content: `commit ${index}`,
+      });
+    }
+
+    const result = await echoResolveMru(storage, { sources: [...sources, 'codex', 'git'] });
+    expect(sources.map((source) => result.sources[source]?.source)).toEqual(sources);
+    expect(storage.mostOpen).toBe(1);
   });
 
   it('compares logical occurrence bounds as instants when callers use timezone offsets', async () => {

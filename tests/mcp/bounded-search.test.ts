@@ -98,6 +98,26 @@ describe('search_memories bounded storage scan', () => {
     expect(absent.warnings).toEqual([]);
   });
 
+  it('reads the same pages and keeps one result of matches, however large the limit', async () => {
+    const storage = new MemoryStorage();
+    for (let rank = 0; rank < SEARCH_SCAN_PAGE_ROWS * 4; rank += 1) {
+      await storage.append({
+        source: 'git:/repo',
+        timestamp: timestampForRank(rank),
+        content: `needle-${rank}-${'y'.repeat(1_024)}`,
+      });
+    }
+    const query = vi.spyOn(storage, 'query');
+
+    const result = await searchMemories(storage, { query: 'needle', limit: 1_000_000 });
+
+    // One page of these matches is more than a result holds, so the scan stops there.
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[0]![0]?.limit).toBe(SEARCH_SCAN_PAGE_ROWS);
+    expect(result.matches.length).toBeLessThan(SEARCH_SCAN_PAGE_ROWS);
+    expect(result.next_cursor).not.toBeNull();
+  });
+
   it('finds a match behind 16 MiB of non-matching rows in one call', async () => {
     const storage = new MemoryStorage();
     const { needleId } = await seedByteBoundaryPage(storage);
