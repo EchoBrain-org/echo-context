@@ -620,7 +620,7 @@ export const GUARANTEES = [
       text(
         SEARCH,
         '      if (bytes > room) {',
-        '      if (bytes > room * 1_000_000) {',
+        '      if (bytes > Number.MAX_SAFE_INTEGER) {',
       ),
     ],
     tests: [SEARCH_SCAN],
@@ -662,7 +662,7 @@ export const GUARANTEES = [
   },
   {
     id: 'scan-clusters-rows',
-    rule: 'Cluster discovery keeps a bounded number of rows, however long its range.',
+    rule: 'Discovery keeps a bounded number of rows, however long its range.',
     where: AGENTS_MEMORY,
     violation: [
       text(
