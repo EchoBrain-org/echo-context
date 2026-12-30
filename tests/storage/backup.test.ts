@@ -8,6 +8,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -137,6 +138,23 @@ describe('backing a database up and restoring it', () => {
     expect(() => copyDatabaseFiles(db, folder)).toThrow(/exists already/);
     expect(sha(join(folder, 'context.db'))).toBe(copy);
     expect(readdirSync(join(db, '..')).filter((name) => name.includes('.partial'))).toEqual([]);
+  });
+
+  it('copies the log from beside the file a symlink leads to', async () => {
+    const { db } = await database(5);
+    leaveUnmergedLog(db, 'only-in-wal');
+    const link = join(db, '..', 'link.db');
+    symlinkSync(db, link);
+    const folder = join(db, '..', 'aside');
+
+    copyDatabaseFiles(link, folder);
+
+    expect(readdirSync(folder).sort()).toEqual(['context.db', 'context.db-shm', 'context.db-wal']);
+    const copy = new Database(join(folder, 'context.db'), { readonly: true });
+    expect(
+      copy.prepare("SELECT count(*) AS n FROM events WHERE id = 'only-in-wal'").get(),
+    ).toEqual({ n: 1 });
+    copy.close();
   });
 
   it.each([

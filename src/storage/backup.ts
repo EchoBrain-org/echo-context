@@ -14,6 +14,7 @@ import {
 import { basename, dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { readDatabaseId } from './database-id.js';
+import { realDatabasePath } from './wal-fit.js';
 
 /** What tells one state of a database from another without reading its rows. */
 export interface DatabaseState {
@@ -126,7 +127,8 @@ export async function backupDatabase(dbPath: string, backupPath: string): Promis
  * through SQLite, so a damaged database is copied like any other. The folder
  * takes its name only once it is complete and synced, and one that exists is
  * never written into. */
-export function copyDatabaseFiles(dbPath: string, folder: string): void {
+export function copyDatabaseFiles(path: string, folder: string): void {
+  const dbPath = realDatabasePath(path);
   const partial = `${folder}.partial`;
   mkdirSync(partial, { mode: 0o700 });
   try {
@@ -164,9 +166,10 @@ export function isDamage(err: unknown): boolean {
  * what the backup held when it was taken. */
 export async function restoreDatabase(
   backupPath: string,
-  dbPath: string,
+  path: string,
   holds: DatabaseState,
 ): Promise<DatabaseState> {
+  const dbPath = realDatabasePath(path);
   const expected = readDatabaseState(backupPath, { check: true });
   if (!sameState(expected, holds)) {
     throw new Error(`${backupPath} is not the backup that was recorded; it was replaced`);

@@ -25,7 +25,7 @@ import {
   type DatabaseState,
 } from '../storage/backup.js';
 import { latestSchemaVersion, SqliteStorage } from '../storage/sqlite.js';
-import { assertWalFitsDatabase } from '../storage/wal-fit.js';
+import { assertWalFitsDatabase, realDatabasePath } from '../storage/wal-fit.js';
 import { ECHO_CONTEXT_VERSION } from '../version.js';
 import { resolveContextRuntimeConfig, type ContextRuntimeConfig } from './config.js';
 import {
@@ -102,7 +102,7 @@ export interface UpgradeRecord {
 export interface PutAside {
   /** The folder that holds them. */
   path: string;
-  /** The database they are a copy of. */
+  /** The database file they are a copy of, with any symlink followed. */
   of: string;
   at: string;
   /** Events the database held that the backup does not; null when the
@@ -387,7 +387,8 @@ async function runningVersion(config: ContextRuntimeConfig): Promise<string | nu
 }
 
 /** The bytes of a database's file, log and log index, whichever exist. */
-function sizeOfFiles(dbPath: string): number {
+function sizeOfFiles(path: string): number {
+  const dbPath = realDatabasePath(path);
   return ['', '-wal', '-shm']
     .map((suffix) => `${dbPath}${suffix}`)
     .reduce((bytes, path) => bytes + (existsSync(path) ? statSync(path).size : 0), 0);
@@ -630,8 +631,9 @@ function putAside(record: UpgradeRecord): string {
     dirname(record.backup.path),
     `context.before-restore.${at.replace(/[-:]|\.\d+/g, '')}.${randomUUID().slice(0, 8)}`,
   );
-  copyDatabaseFiles(record.databasePath, path);
-  record.putAside = [...(record.putAside ?? []), { path, of: record.databasePath, at, notInBackup }];
+  const of = realDatabasePath(record.databasePath);
+  copyDatabaseFiles(of, path);
+  record.putAside = [...(record.putAside ?? []), { path, of, at, notInBackup }];
   writeRecord(record, 'restoring');
   return (
     `kept the files of the database being replaced, as they were, in ${path}: ` +

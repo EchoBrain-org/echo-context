@@ -1493,8 +1493,8 @@ export const GUARANTEES = [
     violation: [
       text(
         UPGRADE,
-        '  copyDatabaseFiles(record.databasePath, path);',
-        '  try {\n    copyDatabaseFiles(record.databasePath, path);\n  } catch {\n    // carry on\n  }',
+        '  copyDatabaseFiles(of, path);',
+        '  try {\n    copyDatabaseFiles(of, path);\n  } catch {\n    // carry on\n  }',
       ),
     ],
     tests: [UPGRADES],
@@ -1623,7 +1623,7 @@ export const GUARANTEES = [
     violation: [
       text(
         UPGRADE,
-        '  copyDatabaseFiles(record.databasePath, path);',
+        '  copyDatabaseFiles(of, path);',
         '  copyDatabaseFiles(record.backup.path, path);',
       ),
     ],

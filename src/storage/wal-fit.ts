@@ -17,6 +17,12 @@ function walChecksum(sum: [number, number], bytes: Buffer, big: boolean): [numbe
   return [a, b];
 }
 
+/** The file a database path leads to. SQLite keeps the log and its index
+ * beside that file, not beside a symlink to it. */
+export function realDatabasePath(path: string): string {
+  return existsSync(path) ? realpathSync(path) : path;
+}
+
 /**
  * Refuse a database file whose write-ahead log was written for another file.
  *
@@ -30,8 +36,7 @@ function walChecksum(sum: [number, number], bytes: Buffer, big: boolean): [numbe
  */
 export function assertWalFitsDatabase(path: string): void {
   if (!existsSync(path)) return;
-  // SQLite keeps the log beside the file a symlink leads to.
-  const dbPath = realpathSync(path);
+  const dbPath = realDatabasePath(path);
   const walPath = `${dbPath}-wal`;
   if (!existsSync(walPath)) return;
   const wal = openSync(walPath, 'r');

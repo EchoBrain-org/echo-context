@@ -6,8 +6,11 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
+  renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -494,6 +497,34 @@ describe('upgrade and restore against a scratch home', () => {
     held.close();
     // What the first run reported is still there to be read.
     expect((await scratch.restore()).putAside).toEqual(restored.putAside);
+  });
+
+  it('copies a database whose path is a symlink with the log that is beside the file itself', async () => {
+    // The plist names a link; the database, and so its log, is elsewhere.
+    const real = join(scratch.home, 'elsewhere', 'history.db');
+    mkdirSync(join(scratch.home, 'elsewhere'));
+    renameSync(db(), real);
+    symlinkSync(real, db());
+    const before = await oldVersionInstalled();
+    await scratch.upgrade();
+    leaveUnmergedLog(real, 'only-in-the-log');
+    const [file, log] = bytesOf(real);
+    expect(log).not.toBeNull();
+
+    const restored = await scratch.restore();
+
+    const [copy] = recorded();
+    const kept = join(copy!, 'history.db');
+    expect(bytesOf(kept).slice(0, 2)).toEqual([file, log]);
+    expect(restored.putAside).toMatchObject([{ path: copy, of: real, notInBackup: 1 }]);
+    expect(restored.putAside![0]!.lookInside).toContain(kept);
+    const held = new Database(kept, { readonly: true });
+    expect(held.prepare("SELECT count(*) AS n FROM events WHERE id = 'only-in-the-log'").get()).toEqual({ n: 1 });
+    held.close();
+    // The link is still a link to the same file, which holds the backup again.
+    expect(realpathSync(db())).toBe(real);
+    expect(state()).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events });
+    await expectOneHealthyAgent(OLD);
   });
 
   describe.each(['pages', 'header'] as const)('a live database with its %s damaged', (where) => {
