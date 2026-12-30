@@ -1,9 +1,3 @@
-export interface FreshnessProbe {
-  maxGapBytes: number;
-  maxGapPath: string | null;
-  filesChecked: number;
-}
-
 export type ExtractorHealthState =
   | 'starting'
   | 'catching_up'
@@ -27,5 +21,4 @@ export interface ExtractorHandle {
   initialCatchUp: Promise<void>;
   getHealth: () => ExtractorHealth;
   stop: () => Promise<void>;
-  probeFreshness: () => Promise<FreshnessProbe>;
 }

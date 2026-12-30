@@ -77,12 +77,14 @@ describe('capture memory stays bounded however many session files exist', () => 
   it.each([
     {
       provider: 'Codex',
+      app: 'codex',
       seed: (dir: string, index: number) => seedCodexSession(dir, { id: sessionId(index), turns }),
       start: (dir: string) =>
         startCodexExtractor(storageIn(dir), { sessionsPrefix: `${dir}/` }),
     },
     {
       provider: 'Claude Code',
+      app: 'claude_code',
       seed: (dir: string, index: number) =>
         seedClaudeSession(dir, { id: sessionId(index), project: `p${index % 7}`, turns }),
       start: (dir: string) =>
@@ -90,9 +92,10 @@ describe('capture memory stays bounded however many session files exist', () => 
     },
   ])(
     '$provider keeps at most the capped number of session files in memory',
-    async ({ seed, start }) => {
+    async ({ app, seed, start }) => {
       const dir = scratch();
-      for (let index = 0; index < sessionCount; index += 1) seed(dir, index);
+      const files: string[] = [];
+      for (let index = 0; index < sessionCount; index += 1) files.push(seed(dir, index));
       output = captureOutput();
 
       const before = collectionsOfAtLeast(sessionCount);
@@ -102,10 +105,11 @@ describe('capture memory stays bounded however many session files exist', () => 
       const after = collectionsOfAtLeast(sessionCount);
 
       expect(handle.getHealth().state).toBe('healthy');
-      const tracked = (await handle.probeFreshness()).filesChecked;
-      expect(tracked).toBeGreaterThan(0);
-      expect(tracked).toBeLessThanOrEqual(MAX_EXTRACTOR_RESOURCE_CACHE_ENTRIES);
-      // Whatever else the adapter keeps, nothing has grown to one entry a file.
+      // Every file was read: each has its checkpoint in storage.
+      for (const resource of files) {
+        expect(await storage!.getCaptureCheckpoint({ extractor: app, resource })).not.toBeNull();
+      }
+      // Whatever the adapter keeps, nothing has grown to one entry a file.
       for (const kind of ['Map', 'Set', 'Array'] as const) {
         expect([kind, after[kind]]).toEqual([kind, Math.min(after[kind], before[kind])]);
       }

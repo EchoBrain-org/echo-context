@@ -42,11 +42,6 @@ function registration(
           order.push(`stop:${id}`);
           if (options.stopError !== undefined) throw options.stopError;
         },
-        probeFreshness: async () => ({
-          maxGapBytes: 0,
-          maxGapPath: null,
-          filesChecked: 0,
-        }),
       };
     },
   };

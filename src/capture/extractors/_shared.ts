@@ -8,11 +8,7 @@ import { open, opendir, stat } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import { join } from "node:path";
 import type { FSWatcher } from "chokidar";
-import type {
-  ExtractorHandle,
-  ExtractorHealthState,
-  FreshnessProbe,
-} from "../contracts.js";
+import type { ExtractorHandle, ExtractorHealthState } from "../contracts.js";
 import { createLogger, type Logger } from "../../logging/index.js";
 import { StorageBudgetExceededError } from "../../storage/budgets.js";
 import { SOURCE_APP_FIELD } from "../../source-app.js";
@@ -31,7 +27,6 @@ export type {
   ExtractorHandle,
   ExtractorHealth,
   ExtractorHealthState,
-  FreshnessProbe,
 } from "../contracts.js";
 
 export function consumeRecord(
@@ -430,14 +425,6 @@ export function dedupStrings(values: string[]): string[] {
   }
   return out;
 }
-
-export const JSONL_WATCH_OPTS = {
-  ignoreInitial: true,
-  persistent: true,
-  awaitWriteFinish: false,
-  usePolling: true,
-  interval: 1000,
-} as const;
 
 const JSONL_RECONCILIATION_INTERVAL_MS = 60_000;
 /** A file untouched for one reconciliation interval is quiet: its open turn
@@ -1150,34 +1137,6 @@ export function createBoundedResourceCache<V>(): Map<string, V> {
   return new BoundedLruMap<string, V>(MAX_EXTRACTOR_RESOURCE_CACHE_ENTRIES);
 }
 
-/** Persistent non-zero gap = the watcher is dropping events. */
-export async function probeFreshness(
-  offsetMap: Map<string, { offset: number }>,
-): Promise<FreshnessProbe> {
-  const results = await Promise.all(
-    Array.from(offsetMap, async ([path, entry]) => {
-      try {
-        const st = await stat(path);
-        return { path, gap: st.size - entry.offset, ok: true as const };
-      } catch {
-        return { path, gap: 0, ok: false as const };
-      }
-    }),
-  );
-  let maxGapBytes = 0;
-  let maxGapPath: string | null = null;
-  let filesChecked = 0;
-  for (const r of results) {
-    if (!r.ok) continue;
-    filesChecked += 1;
-    if (r.gap > maxGapBytes) {
-      maxGapBytes = r.gap;
-      maxGapPath = r.path;
-    }
-  }
-  return { maxGapBytes, maxGapPath, filesChecked };
-}
-
 /** Streams paths without materialising the directory tree. */
 export async function* discoverJsonlPaths(
   prefix: string,
@@ -1711,10 +1670,7 @@ export async function wireJsonlExtractor(opts: {
   isCheckpointCurrent?: (path: string) => Promise<boolean>;
   maxPendingPaths?: number;
   reconciliationBatchSize?: number;
-  watcherFactory?: (
-    prefix: string,
-    options: typeof JSONL_WATCH_OPTS,
-  ) => FSWatcher;
+  watcherFactory?: (prefix: string) => FSWatcher;
 }): Promise<ExtractorHandle> {
   const { prefix, offsetMap, handle, log } = opts;
   const watchRoots = [prefix] as const;
@@ -1955,8 +1911,7 @@ export async function wireJsonlExtractor(opts: {
   }
 
   const watcher: FSWatcher =
-    opts.watcherFactory?.(prefix, JSONL_WATCH_OPTS) ??
-    nativeJsonlWatcher(prefix);
+    opts.watcherFactory?.(prefix) ?? nativeJsonlWatcher(prefix);
 
   let resolveWatcherReady: () => void = () => undefined;
   let watcherReadySettled = false;
@@ -2167,7 +2122,6 @@ export async function wireJsonlExtractor(opts: {
       })();
       return stopPromise;
     },
-    probeFreshness: () => probeFreshness(offsetMap),
   };
 }
 
