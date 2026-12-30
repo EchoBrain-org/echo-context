@@ -48,26 +48,6 @@ export interface CaptureCheckpointInput extends CaptureCheckpointKey {
   updated_at: string;
 }
 
-/** Opaque-to-callers keyset boundary returned by checkpoint listing. */
-export interface CaptureCheckpointListCursor {
-  extractor: string;
-  resource: string;
-  partition: string;
-}
-
-export interface CaptureCheckpointListOptions {
-  extractor: string;
-  /** Required and runtime-capped; see MAX_CAPTURE_CHECKPOINT_PAGE_SIZE. */
-  limit: number;
-  /** Return keys strictly after this `(extractor, resource, partition)` tuple. */
-  after?: CaptureCheckpointListCursor;
-}
-
-export interface CaptureCheckpointPage {
-  checkpoints: CaptureCheckpoint[];
-  next_cursor: CaptureCheckpointListCursor | null;
-}
-
 export interface QueryFilter {
   source?: string;
   source_prefix?: string;
@@ -127,7 +107,4 @@ export interface Storage {
 
   /** Insert or replace one checkpoint atomically at its composite primary key. */
   upsertCaptureCheckpoint(checkpoint: CaptureCheckpointInput): Promise<CaptureCheckpoint>;
-
-  /** Keyset-paginated checkpoint scan. `limit` is mandatory and hard-capped. */
-  listCaptureCheckpoints(options: CaptureCheckpointListOptions): Promise<CaptureCheckpointPage>;
 }

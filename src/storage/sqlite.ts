@@ -9,8 +9,6 @@ import {
   type CaptureCheckpoint,
   type CaptureCheckpointInput,
   type CaptureCheckpointKey,
-  type CaptureCheckpointListOptions,
-  type CaptureCheckpointPage,
   type CaptureEvent,
   type EventId,
   type QueryFilter,
@@ -25,10 +23,8 @@ import {
   CAPTURE_CHECKPOINT_STATE_BYTES,
   CAPTURE_CHECKPOINT_UPDATED_AT_BYTES,
   CaptureCheckpointFieldExceededError,
-  captureCheckpointCursor,
   normalizeCaptureCheckpointInput,
   normalizeCaptureCheckpointKey,
-  normalizeCaptureCheckpointListOptions,
 } from "./checkpoint.js";
 import { embeddingBytes, eventIdForDedupeKey } from "./dedupe.js";
 import {
@@ -326,8 +322,6 @@ export class SqliteStorage implements Storage {
   private readonly countStmt: Database.Statement;
   private readonly getCaptureCheckpointStmt: Database.Statement;
   private readonly upsertCaptureCheckpointStmt: Database.Statement;
-  private readonly listCaptureCheckpointsStmt: Database.Statement;
-  private readonly listCaptureCheckpointsAfterStmt: Database.Statement;
   private readonly queryStmtCache = new Map<string, Database.Statement>();
   private readonly payloadStmtCache = new Map<number, Database.Statement>();
   private readonly onSelectPage:
@@ -405,21 +399,6 @@ export class SqliteStorage implements Storage {
          mtime_ms = excluded.mtime_ms,
          state = excluded.state,
          updated_at = excluded.updated_at`,
-    );
-    this.listCaptureCheckpointsStmt = this.db.prepare(
-      `SELECT ${CAPTURE_CHECKPOINT_COLUMNS}
-       FROM capture_checkpoints
-       WHERE extractor = @extractor
-       ORDER BY resource ASC, partition ASC
-       LIMIT @fetch_limit`,
-    );
-    this.listCaptureCheckpointsAfterStmt = this.db.prepare(
-      `SELECT ${CAPTURE_CHECKPOINT_COLUMNS}
-       FROM capture_checkpoints
-       WHERE extractor = @extractor
-         AND (resource, partition) > (@after_resource, @after_partition)
-       ORDER BY resource ASC, partition ASC
-       LIMIT @fetch_limit`,
     );
   }
 
@@ -973,35 +952,6 @@ export class SqliteStorage implements Storage {
       updated_at: checkpoint.updated_at,
     });
     return checkpoint;
-  }
-
-  async listCaptureCheckpoints(
-    options: CaptureCheckpointListOptions,
-  ): Promise<CaptureCheckpointPage> {
-    const normalized = normalizeCaptureCheckpointListOptions(options);
-    const params: Record<string, unknown> = {
-      extractor: normalized.extractor,
-      // One-row overfetch proves whether another bounded keyset page exists.
-      fetch_limit: normalized.limit + 1,
-    };
-    let statement = this.listCaptureCheckpointsStmt;
-    if (normalized.after !== undefined) {
-      statement = this.listCaptureCheckpointsAfterStmt;
-      params["after_resource"] = normalized.after.resource;
-      params["after_partition"] = normalized.after.partition;
-    }
-    const rows = statement.all(params) as RawCaptureCheckpointRow[];
-    const hasMore = rows.length > normalized.limit;
-    const checkpoints = rows
-      .slice(0, normalized.limit)
-      .map(rowToCaptureCheckpoint);
-    return {
-      checkpoints,
-      next_cursor:
-        hasMore && checkpoints.length > 0
-          ? captureCheckpointCursor(checkpoints[checkpoints.length - 1]!)
-          : null,
-    };
   }
 
   close(): void {

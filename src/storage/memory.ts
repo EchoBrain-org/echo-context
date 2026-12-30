@@ -5,20 +5,15 @@ import {
   type CaptureCheckpoint,
   type CaptureCheckpointInput,
   type CaptureCheckpointKey,
-  type CaptureCheckpointListOptions,
-  type CaptureCheckpointPage,
   type CaptureEvent,
   type EventId,
   type QueryFilter,
   type Storage,
 } from './interface.js';
 import {
-  captureCheckpointCursor,
   cloneCaptureCheckpoint,
-  compareCaptureCheckpointKeys,
   normalizeCaptureCheckpointInput,
   normalizeCaptureCheckpointKey,
-  normalizeCaptureCheckpointListOptions,
 } from './checkpoint.js';
 import { eventIdForDedupeKey } from './dedupe.js';
 import {
@@ -293,32 +288,5 @@ export class MemoryStorage implements Storage {
       cloneCaptureCheckpoint(checkpoint),
     );
     return cloneCaptureCheckpoint(checkpoint);
-  }
-
-  async listCaptureCheckpoints(
-    options: CaptureCheckpointListOptions,
-  ): Promise<CaptureCheckpointPage> {
-    const normalized = normalizeCaptureCheckpointListOptions(options);
-    const matching: CaptureCheckpoint[] = [];
-    for (const checkpoint of this.captureCheckpoints.values()) {
-      if (checkpoint.extractor !== normalized.extractor) continue;
-      if (
-        normalized.after !== undefined &&
-        compareCaptureCheckpointKeys(captureCheckpointCursor(checkpoint), normalized.after) <= 0
-      ) {
-        continue;
-      }
-      matching.push(checkpoint);
-    }
-    matching.sort((left, right) =>
-      compareCaptureCheckpointKeys(captureCheckpointCursor(left), captureCheckpointCursor(right)),
-    );
-    const hasMore = matching.length > normalized.limit;
-    const kept = matching.slice(0, normalized.limit).map(cloneCaptureCheckpoint);
-    return {
-      checkpoints: kept,
-      next_cursor:
-        hasMore && kept.length > 0 ? captureCheckpointCursor(kept[kept.length - 1]!) : null,
-    };
   }
 }

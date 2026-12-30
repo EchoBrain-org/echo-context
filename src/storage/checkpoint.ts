@@ -2,13 +2,8 @@ import type {
   CaptureCheckpoint,
   CaptureCheckpointInput,
   CaptureCheckpointKey,
-  CaptureCheckpointListCursor,
-  CaptureCheckpointListOptions,
 } from "./interface.js";
 import { canonicalizeTimestamp } from "../util/timestamp.js";
-
-/** Hard storage-seam cap: checkpoint scans can never request an unbounded page. */
-export const MAX_CAPTURE_CHECKPOINT_PAGE_SIZE = 100;
 
 export const CAPTURE_CHECKPOINT_EXTRACTOR_BYTES = 128;
 export const CAPTURE_CHECKPOINT_RESOURCE_BYTES = 16 * 1024;
@@ -72,12 +67,6 @@ export interface NormalizedCaptureCheckpointKey {
   extractor: string;
   resource: string;
   partition: string;
-}
-
-export interface NormalizedCaptureCheckpointListOptions {
-  extractor: string;
-  limit: number;
-  after?: CaptureCheckpointListCursor;
 }
 
 function requireNonEmptyString(value: unknown, field: string): string {
@@ -212,55 +201,4 @@ export function cloneCaptureCheckpoint(
   checkpoint: CaptureCheckpoint,
 ): CaptureCheckpoint {
   return normalizeCaptureCheckpointInput(checkpoint);
-}
-
-export function normalizeCaptureCheckpointListOptions(
-  options: CaptureCheckpointListOptions,
-): NormalizedCaptureCheckpointListOptions {
-  const extractor = requireNonEmptyString(options.extractor, "extractor");
-  assertCaptureCheckpointField("extractor", extractor);
-  if (!Number.isInteger(options.limit) || options.limit < 1) {
-    throw new RangeError(
-      "capture checkpoint list limit must be a positive integer",
-    );
-  }
-  if (options.limit > MAX_CAPTURE_CHECKPOINT_PAGE_SIZE) {
-    throw new RangeError(
-      `capture checkpoint list limit must be <= ${MAX_CAPTURE_CHECKPOINT_PAGE_SIZE}`,
-    );
-  }
-  if (options.after === undefined) return { extractor, limit: options.limit };
-
-  const after = normalizeCaptureCheckpointKey(options.after);
-  if (after.extractor !== extractor) {
-    throw new RangeError(
-      "capture checkpoint list cursor extractor must match the requested extractor",
-    );
-  }
-  return { extractor, limit: options.limit, after };
-}
-
-export function captureCheckpointCursor(
-  checkpoint: CaptureCheckpoint,
-): CaptureCheckpointListCursor {
-  return {
-    extractor: checkpoint.extractor,
-    resource: checkpoint.resource,
-    partition: checkpoint.partition,
-  };
-}
-
-/** Compare with SQLite's default BINARY UTF-8 collation. */
-export function compareCaptureCheckpointKeys(
-  left: CaptureCheckpointListCursor,
-  right: CaptureCheckpointListCursor,
-): number {
-  for (const field of ["extractor", "resource", "partition"] as const) {
-    const compared = Buffer.compare(
-      Buffer.from(left[field]),
-      Buffer.from(right[field]),
-    );
-    if (compared !== 0) return compared;
-  }
-  return 0;
 }

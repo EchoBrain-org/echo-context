@@ -10,12 +10,10 @@ import {
   CAPTURE_CHECKPOINT_RESOURCE_BYTES,
   CAPTURE_CHECKPOINT_STATE_BYTES,
   CAPTURE_CHECKPOINT_UPDATED_AT_BYTES,
-  MAX_CAPTURE_CHECKPOINT_PAGE_SIZE,
 } from "../../src/storage/checkpoint.js";
 import { STORAGE_DESCRIPTOR_SOURCE_BYTES } from "../../src/storage/budgets.js";
 import type {
   CaptureCheckpointInput,
-  CaptureCheckpointListOptions,
   Storage,
 } from "../../src/storage/interface.js";
 import { MemoryStorage } from "../../src/storage/memory.js";
@@ -96,101 +94,6 @@ function checkpointContract(name: string, create: () => StorageHarness): void {
       ).toBeNull();
     });
 
-    it("pages one extractor by composite key without duplicates or gaps", async () => {
-      const inputs: CaptureCheckpointInput[] = [
-        {
-          extractor: "codex",
-          resource: "/b.jsonl",
-          position: 2,
-          updated_at: "2026-07-20T10:00:02.000Z",
-        },
-        {
-          extractor: "codex",
-          resource: "/a.jsonl",
-          partition: "worker",
-          position: 1,
-          updated_at: "2026-07-20T10:00:01.000Z",
-        },
-        {
-          extractor: "codex",
-          resource: "/a.jsonl",
-          position: 0,
-          updated_at: "2026-07-20T10:00:00.000Z",
-        },
-        {
-          extractor: "codex",
-          resource: "/c.jsonl",
-          position: 3,
-          updated_at: "2026-07-20T10:00:03.000Z",
-        },
-        {
-          extractor: "claude_code",
-          resource: "/not-in-codex-page.jsonl",
-          position: 9,
-          updated_at: "2026-07-20T10:00:09.000Z",
-        },
-      ];
-      for (const input of inputs)
-        await harness.storage.upsertCaptureCheckpoint(input);
-
-      const first = await harness.storage.listCaptureCheckpoints({
-        extractor: "codex",
-        limit: 2,
-      });
-      expect(
-        first.checkpoints.map((checkpoint) => [
-          checkpoint.resource,
-          checkpoint.partition,
-        ]),
-      ).toEqual([
-        ["/a.jsonl", ""],
-        ["/a.jsonl", "worker"],
-      ]);
-      expect(first.next_cursor).toEqual({
-        extractor: "codex",
-        resource: "/a.jsonl",
-        partition: "worker",
-      });
-
-      const second = await harness.storage.listCaptureCheckpoints({
-        extractor: "codex",
-        limit: 2,
-        after: first.next_cursor!,
-      });
-      expect(
-        second.checkpoints.map((checkpoint) => checkpoint.resource),
-      ).toEqual(["/b.jsonl", "/c.jsonl"]);
-      expect(second.next_cursor).toBeNull();
-      expect([...first.checkpoints, ...second.checkpoints]).toHaveLength(4);
-    });
-
-    it("requires a bounded page and rejects a cursor from another extractor", async () => {
-      await expect(
-        harness.storage.listCaptureCheckpoints({
-          extractor: "codex",
-        } as CaptureCheckpointListOptions),
-      ).rejects.toThrow(/limit must be a positive integer/);
-      await expect(
-        harness.storage.listCaptureCheckpoints({
-          extractor: "codex",
-          limit: 0,
-        }),
-      ).rejects.toThrow(/positive integer/);
-      await expect(
-        harness.storage.listCaptureCheckpoints({
-          extractor: "codex",
-          limit: MAX_CAPTURE_CHECKPOINT_PAGE_SIZE + 1,
-        }),
-      ).rejects.toThrow(new RegExp(`<= ${MAX_CAPTURE_CHECKPOINT_PAGE_SIZE}`));
-      await expect(
-        harness.storage.listCaptureCheckpoints({
-          extractor: "codex",
-          limit: 1,
-          after: { extractor: "claude_code", resource: "/a", partition: "" },
-        }),
-      ).rejects.toThrow(/cursor extractor must match/);
-    });
-
     it.each([
       {
         field: "extractor",
@@ -259,7 +162,7 @@ function checkpointContract(name: string, create: () => StorageHarness): void {
       },
     );
 
-    it("rejects oversized exact/list lookup keys before storage work", async () => {
+    it("rejects an oversized lookup key before storage work", async () => {
       await expect(
         harness.storage.getCaptureCheckpoint({
           extractor: "codex",
@@ -270,9 +173,9 @@ function checkpointContract(name: string, create: () => StorageHarness): void {
         field: "resource",
       });
       await expect(
-        harness.storage.listCaptureCheckpoints({
+        harness.storage.getCaptureCheckpoint({
           extractor: "e".repeat(CAPTURE_CHECKPOINT_EXTRACTOR_BYTES + 1),
-          limit: 1,
+          resource: "/resource",
         }),
       ).rejects.toMatchObject({
         code: "checkpoint_field_too_large",
@@ -305,35 +208,22 @@ describe("SqliteStorage legacy checkpoint read budgets", () => {
 
   it.each([
     {
-      field: "resource",
-      value: "r".repeat(CAPTURE_CHECKPOINT_RESOURCE_BYTES + 1),
-      read: "list",
-    },
-    {
-      field: "partition",
-      value: "p".repeat(CAPTURE_CHECKPOINT_PARTITION_BYTES + 1),
-      read: "list",
-    },
-    {
       field: "cursor",
       value: "c".repeat(CAPTURE_CHECKPOINT_CURSOR_BYTES + 1),
-      read: "exact",
     },
     {
       field: "state",
       value: JSON.stringify({
         payload: "s".repeat(CAPTURE_CHECKPOINT_STATE_BYTES),
       }),
-      read: "exact",
     },
     {
       field: "updated_at",
       value: "u".repeat(CAPTURE_CHECKPOINT_UPDATED_AT_BYTES + 1),
-      read: "exact",
     },
   ] as const)(
     "rejects an oversized legacy $field before checkpoint materialization",
-    async ({ field, value, read }) => {
+    async ({ field, value }) => {
       const dbPath = join(dir, `${field}.db`);
       new SqliteStorage(dbPath).close();
       const db = new Database(dbPath);
@@ -360,16 +250,10 @@ describe("SqliteStorage legacy checkpoint read budgets", () => {
       db.close();
 
       const storage = new SqliteStorage(dbPath);
-      const result =
-        read === "exact"
-          ? storage.getCaptureCheckpoint({
-              extractor: `legacy-${field}`,
-              resource: "/resource",
-            })
-          : storage.listCaptureCheckpoints({
-              extractor: `legacy-${field}`,
-              limit: 1,
-            });
+      const result = storage.getCaptureCheckpoint({
+        extractor: `legacy-${field}`,
+        resource: "/resource",
+      });
       await expect(result).rejects.toMatchObject({
         code: "checkpoint_field_too_large",
         field,
