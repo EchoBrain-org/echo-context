@@ -34,7 +34,7 @@ import { captureStdout } from "../../fixtures/stdout.js";
 import { expectExactRawJsonlFragments } from "../../fixtures/raw-jsonl-fragments.js";
 
 /** Storage whose append throws once for the event whose content contains the
- *  marker — simulates a mid-batch storage failure inside handleJsonlChange. */
+ *  marker — simulates a storage failure in the middle of a pass over a file. */
 class MidBatchFailingStorage extends TestStorage {
   private failedOnce = false;
 
