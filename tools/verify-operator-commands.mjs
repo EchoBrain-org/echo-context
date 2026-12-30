@@ -809,20 +809,22 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       check(undone.outcome === 'restored', `outcome ${undone.outcome}`);
       await expectServing(one, homeOne, previous.version);
       check(ledger(database(homeOne)).holding('undo-only-here') === 0, 'the previous release holds a turn it never saw');
-      check(undone.replaced.notInBackup >= 1, `notInBackup ${undone.replaced.notInBackup}`);
+      const kept = undone.putAside.at(-1);
+      const keptDatabase = join(kept.path, 'context.db');
+      check(kept.of === database(homeOne) && kept.notInBackup >= 1, `unexpected copy: ${JSON.stringify(kept)}`);
       check(
-        undone.did.some((line) => line.includes(`${undone.replaced.notInBackup} of them not in the backup`)),
+        undone.did.some((line) => line.includes(`it holds ${kept.notInBackup} events that the backup does not`)),
         `the count is not among what the command did: ${undone.did.join('; ')}`,
       );
-      const copy = ledger(undone.replaced.path);
+      const copy = ledger(keptDatabase);
       check(copy.sound && copy.holding('undo-only-here') > 0, 'the copy does not hold the turn only the new version captured');
       check(
-        undone.replaced.bringBack ===
+        kept.bringBack ===
           `echo-context upgrade --label ${one} ${digests.join(' ')}; ` +
             `launchctl bootout ${domain}/${one}; ` +
-            `sqlite3 '${database(homeOne)}' ".restore '${undone.replaced.path}'"; ` +
+            `sqlite3 '${database(homeOne)}' ".restore '${keptDatabase}'"; ` +
             `echo-context install --replace --label ${one} ${digests.join(' ')}`,
-        `unexpected commands: ${undone.replaced.bringBack}`,
+        `unexpected commands: ${kept.bringBack}`,
       );
 
       // Those four commands, as printed.
@@ -830,7 +832,7 @@ async function upgradeSteps({ tarball, prefix, digests, port, label }) {
       await expectServing(one, homeOne, newVersion);
       await launchctl(['bootout', `${domain}/${one}`]);
       await until('the service to stop', async () => (await reported(port)) === undefined);
-      check((await sqlite([database(homeOne), `.restore '${undone.replaced.path}'`])).status === 0, 'sqlite3 .restore failed');
+      check((await sqlite([database(homeOne), `.restore '${keptDatabase}'`])).status === 0, 'sqlite3 .restore failed');
       await cli(['install', '--replace', '--label', one, ...digests]);
       await expectServing(one, homeOne, newVersion);
       check(

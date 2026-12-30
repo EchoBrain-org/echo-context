@@ -17,6 +17,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWrite } from '../echo-home/adapters/atomic-write.js';
 import {
   backupDatabase,
+  copyDatabaseFiles,
   eventsMissingFrom,
   readDatabaseState,
   restoreDatabase,
@@ -86,15 +87,22 @@ export interface UpgradeRecord {
     /** Of the backup file as it was verified. */
     sha256: string | null;
   };
-  /** The database a return replaced, copied aside before it was: set once
-   * per upgrade, so a rerun cannot put a poorer copy in its place. */
-  replaced?: {
-    path: string;
-    holds: DatabaseState;
-    /** Events it holds that the backup does not. */
-    notInBackup: number;
-  };
+  /** Every copy made of the database's files before a return wrote over
+   * them, oldest first. No command removes or reuses one. */
+  putAside?: PutAside[];
   error?: string;
+}
+
+/** The database's files as they were immediately before they were replaced. */
+export interface PutAside {
+  /** The folder that holds them. */
+  path: string;
+  /** The database they are a copy of. */
+  of: string;
+  at: string;
+  /** Events the database held that the backup does not; null when the
+   * database could not be read. */
+  notInBackup: number | null;
 }
 
 export interface UpgradeOptions {
@@ -120,9 +128,9 @@ export interface UpgradeResult {
   did: string[];
   /** Why an upgrade went back, when it did. */
   error?: string;
-  /** The copy kept of the database a return replaced, and the commands that
-   * put the new version back on it. */
-  replaced?: { path: string; events: number; notInBackup: number; bringBack: string };
+  /** The copies kept of the database a return replaced, with the commands
+   * that read one and that put the new version on it. */
+  putAside?: Array<PutAside & { lookInside: string; bringBack: string }>;
   undo?: string;
   restoreByHand?: string;
 }
@@ -330,18 +338,16 @@ function whyNotBack(record: UpgradeRecord): string | null {
     if (digestRegularFile(path).digest !== sha256) {
       return `${path} is not the backup this upgrade took: it was replaced or changed`;
     }
-    // The copy of the database being replaced, unless it is taken already,
-    // and the write of the backup into the database.
-    const room = roomObstacle(
-      [
-        {
-          folder: dirname(path),
-          bytes: record.replaced === undefined ? sizeWithLog(record.databasePath) : 0,
-        },
-        { folder: dirname(record.databasePath), bytes: statSync(path).size },
-      ],
-      'the return needs',
-    );
+    // The copy of the database's files, and the write of the backup into it.
+    const room =
+      unwritable(dirname(path)) ??
+      roomObstacle(
+        [
+          { folder: dirname(path), bytes: sizeOfFiles(record.databasePath) },
+          { folder: dirname(record.databasePath), bytes: statSync(path).size },
+        ],
+        'the return needs',
+      );
     if (room !== null) return room;
   }
   return programObstacle(record.previous.label, record.previous.plist);
@@ -363,9 +369,25 @@ async function runningVersion(config: ContextRuntimeConfig): Promise<string | nu
   }
 }
 
-function sizeWithLog(dbPath: string): number {
-  const log = `${dbPath}-wal`;
-  return statSync(dbPath).size + (existsSync(log) ? statSync(log).size : 0);
+/** The bytes of a database's file, log and log index, whichever exist. */
+function sizeOfFiles(dbPath: string): number {
+  return ['', '-wal', '-shm']
+    .map((suffix) => `${dbPath}${suffix}`)
+    .reduce((bytes, path) => bytes + (existsSync(path) ? statSync(path).size : 0), 0);
+}
+
+/** Why nothing can be written into the folder, or null. It is made if it is
+ * not there. */
+function unwritable(folder: string): string | null {
+  try {
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    const probe = join(folder, `.writable-${randomUUID()}`);
+    writeFileSync(probe, '');
+    rmSync(probe);
+    return null;
+  } catch (err) {
+    return `the backup folder ${folder} cannot be written: ${errorMessage(err)}`;
+  }
 }
 
 /** Why the folders lack room for what is to be written into them, or null.
@@ -394,22 +416,16 @@ function roomObstacle(
  * beside each other, and the write of the backup back into the database. */
 function assertBackupCanBeTaken(dbPath: string, backupPath: string): void {
   const folder = dirname(backupPath);
-  try {
-    mkdirSync(folder, { recursive: true, mode: 0o700 });
-    const probe = join(folder, `.writable-${randomUUID()}`);
-    writeFileSync(probe, '');
-    rmSync(probe);
-  } catch (err) {
-    throw new Error(`the backup folder ${folder} cannot be written: ${errorMessage(err)}`);
-  }
-  const size = sizeWithLog(dbPath);
-  const obstacle = roomObstacle(
-    [
-      { folder, bytes: 2 * size },
-      { folder: dirname(dbPath), bytes: size },
-    ],
-    'the upgrade and a return from it need',
-  );
+  const size = sizeOfFiles(dbPath);
+  const obstacle =
+    unwritable(folder) ??
+    roomObstacle(
+      [
+        { folder, bytes: 2 * size },
+        { folder: dirname(dbPath), bytes: size },
+      ],
+      'the upgrade and a return from it need',
+    );
   if (obstacle !== null) throw new Error(obstacle);
 }
 
@@ -568,9 +584,38 @@ async function goForward(
   writeRecord(record, 'done');
 }
 
+/** Copy the database's files aside and record where, as the last thing
+ * before a return writes over them. Refused while another process is the
+ * database's writer. What only the database holds is counted when it can be
+ * read; the copy does not wait on that. */
+function putAside(record: UpgradeRecord): string {
+  acquireDatabaseAuthority(record.databasePath)?.release();
+  let notInBackup: number | null;
+  try {
+    notInBackup = eventsMissingFrom(record.databasePath, record.backup.path);
+  } catch {
+    notInBackup = null;
+  }
+  const at = new Date().toISOString();
+  const path = join(
+    dirname(record.backup.path),
+    `context.before-restore.${at.replace(/[-:]|\.\d+/g, '')}.${randomUUID().slice(0, 8)}`,
+  );
+  copyDatabaseFiles(record.databasePath, path);
+  record.putAside = [...(record.putAside ?? []), { path, of: record.databasePath, at, notInBackup }];
+  writeRecord(record, 'restoring');
+  return (
+    `kept the files of the database being replaced, as they were, in ${path}: ` +
+    (notInBackup === null
+      ? 'the database could not be read, so what only it holds is not known'
+      : `it holds ${notInBackup} events that the backup does not`)
+  );
+}
+
 /** Return to the previous version on the database as it was backed up. The
  * record says `restoring` first, so a kill here is finished as a restore, and
- * `returned` once the database is back, so that is done once. */
+ * `returned` once the database is back, so that is done once. Every write of
+ * the backup over the database has its own copy of what it replaces. */
 async function goBack(
   record: UpgradeRecord,
   healthTimeoutMs: number,
@@ -595,22 +640,7 @@ async function goBack(
 
   if (record.step === 'restoring') {
     if (record.backup.holds !== null) {
-      if (record.replaced === undefined) {
-        // Refused while another process writes the database.
-        acquireDatabaseAuthority(record.databasePath)?.release();
-        // Named for the upgrade, so a rerun replaces its own copy and no other.
-        const path = join(
-          dirname(record.backup.path),
-          `context.before-restore.${record.startedAt.replace(/[-:]|\.\d+/g, '')}.db`,
-        );
-        const holds = await backupDatabase(record.databasePath, path);
-        record.replaced = { path, holds, notInBackup: eventsMissingFrom(path, record.backup.path) };
-        writeRecord(record, 'restoring');
-        did.push(
-          `kept the database being replaced in ${path}: ${holds.events} events, ` +
-            `${record.replaced.notInBackup} of them not in the backup, quick_check ok`,
-        );
-      }
+      did.push(putAside(record));
       const restored = await restoreDatabase(
         record.backup.path,
         record.databasePath,
@@ -652,10 +682,10 @@ async function goBack(
   writeRecord(record, 'restored');
 }
 
-/** The commands that put the new version back on the database a return
- * replaced: upgrade again, which backs up what the previous version has, then
- * restore the copy by hand and have the service accept it. */
-function bringBack(record: UpgradeRecord, copyPath: string): string {
+/** The commands that put the new version on a copy of the database: upgrade,
+ * which backs up what the previous version has, then restore the copy by hand
+ * and have the service accept it. */
+function bringBack(record: UpgradeRecord, copy: PutAside): string {
   const label = record.label === DEFAULT_LAUNCHD_LABEL ? '' : ` --label ${record.label}`;
   const from = record.previous.label === record.label ? '' : ` --from-label ${record.previous.label}`;
   const digests =
@@ -664,7 +694,7 @@ function bringBack(record: UpgradeRecord, copyPath: string): string {
   return (
     `echo-context upgrade${label}${from}${digests}; ` +
     `launchctl bootout gui/${process.getuid?.() ?? ''}/${record.label}; ` +
-    `sqlite3 '${record.databasePath}' ".restore '${copyPath}'"; ` +
+    `sqlite3 '${copy.of}' ".restore '${join(copy.path, basename(copy.of))}'"; ` +
     `echo-context install --replace${label}${digests}`
   );
 }
@@ -686,14 +716,15 @@ function result(
     recordPath: upgradeRecordPath(record.label),
     did,
     ...(record.error !== undefined && !upgraded ? { error: record.error } : {}),
-    ...(record.replaced !== undefined && !upgraded
+    ...(record.putAside !== undefined && !upgraded
       ? {
-          replaced: {
-            path: record.replaced.path,
-            events: record.replaced.holds.events,
-            notInBackup: record.replaced.notInBackup,
-            bringBack: bringBack(record, record.replaced.path),
-          },
+          putAside: record.putAside.map((copy) => ({
+            ...copy,
+            lookInside:
+              `sqlite3 -readonly '${join(copy.path, basename(copy.of))}' ` +
+              `"SELECT count(*) FROM events"`,
+            bringBack: bringBack(record, copy),
+          })),
         }
       : {}),
     ...(upgraded
@@ -753,8 +784,7 @@ function goForwardInstead(
     artifactDigest: artifact.verifiedDigest,
     promotionReceiptDigest: artifact.verifiedPromotionReceiptDigest,
   };
-  // A later return puts aside the database as it will be then.
-  delete record.replaced;
+  delete record.putAside;
   delete record.error;
   record.startedAt = new Date().toISOString();
   writeRecord(record, record.backup.holds === null ? 'recorded' : 'backed_up');

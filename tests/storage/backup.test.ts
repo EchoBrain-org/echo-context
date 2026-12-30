@@ -17,6 +17,7 @@ import Database from 'better-sqlite3';
 import { leaveUnmergedLog } from '../fixtures/database-files.js';
 import {
   backupDatabase,
+  copyDatabaseFiles,
   eventsMissingFrom,
   readDatabaseState,
   restoreDatabase,
@@ -115,6 +116,27 @@ describe('backing a database up and restoring it', () => {
 
     expect(sha(backup)).toBe(earlier);
     expect(readdirSync(join(backup, '..')).filter((name) => name.includes('.partial'))).toEqual([]);
+  });
+
+  it('copies a database\'s files as they are, damaged or not, into a folder that is new', async () => {
+    const { db } = await database(40);
+    leaveUnmergedLog(db, 'only-in-wal');
+    const fd = openSync(db, 'r+');
+    writeSync(fd, Buffer.alloc(8_192, 7), 0, 8_192, 0);
+    closeSync(fd);
+    const folder = join(db, '..', 'aside');
+
+    copyDatabaseFiles(db, folder);
+
+    expect(readdirSync(folder).sort()).toEqual(['context.db', 'context.db-shm', 'context.db-wal']);
+    for (const name of readdirSync(folder)) {
+      expect(sha(join(folder, name)), name).toBe(sha(join(db, '..', name)));
+    }
+    const copy = sha(join(folder, 'context.db'));
+    // A folder that is there is not written into, and nothing half-made stays.
+    expect(() => copyDatabaseFiles(db, folder)).toThrow(/exists already/);
+    expect(sha(join(folder, 'context.db'))).toBe(copy);
+    expect(readdirSync(join(db, '..')).filter((name) => name.includes('.partial'))).toEqual([]);
   });
 
   it('will not restore a backup that fails SQLite\'s check, and leaves the database as it was', async () => {

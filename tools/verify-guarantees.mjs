@@ -110,7 +110,7 @@ const AGENTS_CHECKPOINT = 'AGENTS.md: "New capture adapters need durable checkpo
 const AGENTS_FAILBACK = 'AGENTS.md: "fail back automatically before claiming health"';
 const OWNER_REPLAY = 'Owner decision 4: "A bare file touch must never duplicate history … genuinely new or changed content stays discoverable"';
 const OWNER_ARTIFACT = 'Owner decision 6: "Preserve exact-artifact verification"';
-const RESTORE_RULE = 'README, "Restore: going back": the backup is written over the database once per upgrade, after what it replaces is put aside and what the return needs is checked';
+const RESTORE_RULE = 'README, "Restore: going back": nothing writes over the database without first copying its files aside as they are; a verified restore is not repeated; what the return needs is checked first';
 const OWNER_UPGRADE = 'Owner decision 6: "one installation, one active daemon, one database … verified backup and recovery"';
 const OWNER_HOST = 'Owner decision 1: "Fix Host validation"';
 const OWNER_SENSITIVE = 'Owner principle: "Protect credentials, payment card numbers, SSNs and similar"';
@@ -1460,51 +1460,59 @@ export const GUARANTEES = [
   },
   {
     id: 'restore-puts-aside',
-    rule: 'A restore keeps a checked copy of the database it replaces and says what only that copy holds.',
+    rule: 'A restore copies the database\'s files aside, as they are, before it replaces them, and says what only they hold.',
     where: RESTORE_RULE,
     violation: [
       text(
         UPGRADE,
-        '      if (record.replaced === undefined) {',
-        '      if (record.replaced === undefined && Date.now() < 0) {',
+        '      did.push(putAside(record));',
+        '      if (Date.now() < 0) did.push(putAside(record));',
       ),
     ],
     tests: [UPGRADES],
-    proof: 'keeps a checked copy of the database a restore replaces',
+    proof: 'copies the database\'s files as they are before a restore replaces them',
   },
   {
     id: 'restore-needs-copy',
-    rule: 'A restore that cannot copy the database aside does not replace it.',
+    rule: 'A restore that cannot copy the database\'s files aside does not replace them.',
     where: RESTORE_RULE,
     violation: [
       text(
         UPGRADE,
-        '        const holds = await backupDatabase(record.databasePath, path);',
-        '        const holds = await backupDatabase(record.databasePath, path).catch(() =>\n          readDatabaseState(record.databasePath, { check: false }),\n        );',
+        '  copyDatabaseFiles(record.databasePath, path);',
+        '  try {\n    copyDatabaseFiles(record.databasePath, path);\n  } catch {\n    // carry on\n  }',
       ),
-      text(
-        UPGRADE,
-        'notInBackup: eventsMissingFrom(path, record.backup.path) };',
-        'notInBackup: 0 };',
-      ),
-      text(UPGRADE, '  eventsMissingFrom,\n', ''),
     ],
     tests: [UPGRADES],
-    proof: 'does not replace the database when its copy cannot be taken',
+    proof: 'does not replace the database when its files cannot be copied aside',
   },
   {
-    id: 'restore-copy-taken-once',
-    rule: 'The copy a restore keeps is taken once per upgrade: a rerun does not put a poorer one in its place.',
+    id: 'restore-copy-per-overwrite',
+    rule: 'Every write of the backup over the database has its own copy of what it replaces, taken immediately before: a copy is never reused.',
     where: RESTORE_RULE,
     violation: [
       text(
         UPGRADE,
-        '      if (record.replaced === undefined) {',
-        '      if (record.replaced === undefined || Date.now() > 0) {',
+        '      did.push(putAside(record));',
+        '      if (record.putAside === undefined) did.push(putAside(record));',
       ),
     ],
     tests: [UPGRADES],
-    proof: 'a return to the old version is finished by running restore or upgrade again',
+    proof: 'a killed return, run again after a service was started by hand and captured',
+  },
+  {
+    id: 'restore-asks-for-the-writer-row',
+    rule: 'A return does not write over a database that another process is writing, on any run.',
+    where: RESTORE_RULE,
+    violation: [
+      text(
+        UPGRADE,
+        'function putAside(record: UpgradeRecord): string {\n  acquireDatabaseAuthority(record.databasePath)?.release();',
+        'function putAside(record: UpgradeRecord): string {',
+      ),
+    ],
+    tests: [UPGRADES],
+    proof: 'does not write over a database that another process is writing',
   },
   {
     id: 'restore-checks-before-stopping',

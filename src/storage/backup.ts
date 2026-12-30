@@ -1,5 +1,16 @@
-import { chmodSync, closeSync, fsyncSync, openSync, renameSync, rmSync } from 'node:fs';
-import { dirname } from 'node:path';
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  copyFileSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  renameSync,
+  rmSync,
+} from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { readDatabaseId } from './database-id.js';
 
@@ -105,6 +116,37 @@ export async function backupDatabase(dbPath: string, backupPath: string): Promis
   } catch (err) {
     // A refused copy is as large as the database; it is not left behind.
     for (const suffix of ['', '-wal', '-shm']) rmSync(`${partial}${suffix}`, { force: true });
+    throw err;
+  }
+}
+
+/** Copy a database's files exactly as they are (the file, its log and the
+ * log's index, whichever exist) into the new folder `folder`. Nothing is read
+ * through SQLite, so a damaged database is copied like any other. The folder
+ * takes its name only once it is complete and synced, and one that exists is
+ * never written into. */
+export function copyDatabaseFiles(dbPath: string, folder: string): void {
+  const partial = `${folder}.partial`;
+  mkdirSync(partial, { mode: 0o700 });
+  try {
+    for (const suffix of ['', '-wal', '-shm']) {
+      if (!existsSync(`${dbPath}${suffix}`)) continue;
+      const copy = join(partial, `${basename(dbPath)}${suffix}`);
+      copyFileSync(
+        `${dbPath}${suffix}`,
+        copy,
+        constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE,
+      );
+      chmodSync(copy, 0o600);
+      sync(copy);
+    }
+    sync(partial);
+    if (existsSync(folder)) throw new Error(`${folder} exists already`);
+    renameSync(partial, folder);
+    sync(dirname(folder));
+  } catch (err) {
+    // An unfinished copy is as large as the database; it is not left behind.
+    rmSync(partial, { recursive: true, force: true });
     throw err;
   }
 }
