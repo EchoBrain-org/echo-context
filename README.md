@@ -37,10 +37,11 @@ again from the start. A file is read again only when it was replaced by
 another file, cut short, or rewritten before the point capture had reached.
 
 On such a re-read every turn is compared with what is already stored for the
-file: the provider's turn id (the stored time, for a turn that has none), which
-part of a long turn it is, and the stored words, tool calls and thinking. A
-turn that is already stored is not stored again, wherever it now sits in the
-file, and `wait_for_new_turns` does not report it. A turn that is new, or whose
+file. A stored event is the same turn when it holds the same part of the turn,
+the same words, tool calls and thinking, and either the same provider turn id
+or a time within one second of the turn's. A turn that is already stored is
+not stored again, wherever it now sits in the file, and `wait_for_new_turns`
+does not report it. A turn that is new, or whose
 words, tool calls or thinking changed, is stored beside the earlier version.
 A first read stores events under the same ids as 0.1.0-beta.11, so the two
 versions can take turns on one database.
@@ -53,8 +54,9 @@ Known limits:
 - A Codex turn with tool calls that 0.1.0-beta.10 or earlier stored is stored
   once more when its file is read again. Those versions kept only the name of
   each tool call; the new event also carries its arguments and output.
-- A turn to which the provider gives another turn id in the rewritten file is a
-  different turn, and is stored.
+- A turn that has no provider turn id, and whose stored time ran more than a
+  second ahead of its own because thousands of events before it shared one
+  timestamp, is stored once more when those events leave the file.
 - A change to an early turn that keeps the file's inode and length is not
   noticed, whether or not the file's modification time moves: capture proves
   the file's length and the last page it read, not the whole file.

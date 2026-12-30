@@ -15,6 +15,7 @@ import { CAPTURED_SOURCES } from "../../../src/capture/sources.js";
 import { startClaudeCodeExtractor } from "../../../src/capture/extractors/claude-code.js";
 import { startCodexExtractor } from "../../../src/capture/extractors/codex.js";
 import {
+  JSONL_QUIET_MS,
   MAX_JSONL_READ_BYTES,
   type ExtractorHandle,
 } from "../../../src/capture/extractors/_shared.js";
@@ -505,6 +506,39 @@ describe.each([claudeCode, codex])(
       expect(await handedToWaiter(since)).toEqual([]);
     });
 
+    // The whole turn does not say what either stored segment says, and
+    // nothing short of re-deriving the segments would tell that it is theirs.
+    it.runIf(provider === claudeCode)(
+      "stores a turn once more, whole, when it was first stored in two segments split by a quiet minute",
+      async () => {
+      const turn = provider.exchange(1, {
+        question: "Q1",
+        answer: "A1",
+        tool: { command: "sleep 90", output: "slept" },
+      });
+      const opening = provider.header().length + 2;
+      const all = [...provider.header(), ...turn];
+      writeJsonl(path, all.slice(0, opening));
+      const quiet = new Date(Date.now() - 2 * JSONL_QUIET_MS);
+      utimesSync(path, quiet, quiet);
+      await pass();
+      appendJsonl(path, all.slice(opening));
+      await pass();
+      expect(await stored()).toHaveLength(2);
+      const since = (await storage.query({ order: "desc", limit: 1 }))[0]!
+        .timestamp;
+
+      for (let copies = 0; copies < 2; copies += 1) {
+        const copy = `${path}.copy`;
+        copyFileSync(path, copy);
+        renameSync(copy, path);
+        await pass();
+        expect(await stored()).toHaveLength(3);
+      }
+      expect(await handedToWaiter(since)).toEqual([]);
+      },
+    );
+
     it("still reads a replaced file when one of its stored events is too large to read back", async () => {
       await firstRead();
       const raw = new Database(join(dir, "context.db"));
@@ -577,3 +611,200 @@ describe.each([claudeCode, codex])(
     });
   },
 );
+
+// A Codex fork's file starts with its parent's history, every line of it
+// stamped with the fork time. Codex later rewrote such files in place without
+// that history.
+describe("Codex: a fork is rewritten in place without its copied history", () => {
+  const CHILD = "019de2b0-6551-7682-a51b-2affaa0a7bbf";
+  const PARENT = "019de2a0-0000-7000-8000-000000000001";
+  const FORK = "2026-05-01T10:30:00.000Z";
+  const turnId = (group: string, n: number): string =>
+    `019de2${group}-${String(n).padStart(4, "0")}-7000-8000-000000000001`;
+
+  const turn = (id: string, question: string, answer: string): unknown[] => {
+    const tagged = { internal_chat_message_metadata_passthrough: { turn_id: id } };
+    return [
+      {
+        timestamp: FORK,
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: id },
+      },
+      {
+        timestamp: FORK,
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: question }],
+          ...tagged,
+        },
+      },
+      {
+        timestamp: FORK,
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: answer }],
+          ...tagged,
+        },
+      },
+      {
+        timestamp: FORK,
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: id },
+      },
+    ];
+  };
+  const header = (historyMode: string): unknown => ({
+    timestamp: FORK,
+    type: "session_meta",
+    payload: {
+      id: CHILD,
+      session_id: PARENT,
+      forked_from_id: PARENT,
+      parent_thread_id: PARENT,
+      cwd: "/Users/x/proj",
+      timestamp: FORK,
+      history_mode: historyMode,
+    },
+  });
+  const copiedHistory = (turns: number): unknown[] => [
+    {
+      timestamp: FORK,
+      type: "session_meta",
+      payload: {
+        id: PARENT,
+        cwd: "/Users/x/proj",
+        timestamp: "2026-05-01T09:00:00.000Z",
+        history_mode: "legacy",
+      },
+    },
+    ...Array.from({ length: turns }, (_, n) =>
+      turn(turnId("a1", n), `PQ${n}`, `PA${n}`),
+    ).flat(),
+  ];
+  const ownTurns = (group: string): unknown[] =>
+    [1, 2, 3].flatMap((n) => turn(turnId(group, n), `Q${n}`, `A${n}`));
+
+  let dir: string;
+  let root: string;
+  let path: string;
+  let storage: SqliteStorage;
+  let originalFsPaths: string[];
+  let captured: ReturnType<typeof captureStdout>;
+  let largestPage: number;
+
+  async function pass(): Promise<void> {
+    const handle = await codex.start(storage, root);
+    await handle.initialCatchUp;
+    expect(handle.getHealth().state).toBe("healthy");
+    await handle.stop();
+  }
+
+  const ids = async (): Promise<string[]> => {
+    const all: string[] = [];
+    let after: { timestamp: string; id: string } | undefined;
+    for (;;) {
+      const page = await storage.query({
+        order: "asc",
+        limit: 500,
+        ...(after !== undefined ? { after } : {}),
+      });
+      all.push(...page.map((event) => event.id));
+      const last = page.at(-1);
+      if (last === undefined || page.length < 500) return all;
+      after = { timestamp: last.timestamp, id: last.id };
+    }
+  };
+
+  /** Rewrite the file as Codex did: same inode, same modification time. */
+  function rewriteInPlace(records: unknown[]): void {
+    const { atime, mtime, ino } = statSync(path);
+    writeJsonl(path, records);
+    utimesSync(path, atime, mtime);
+    expect(statSync(path).ino).toBe(ino);
+  }
+
+  beforeEach(() => {
+    originalFsPaths = snapshotFsPaths();
+    dir = tmpDir("echo-reread-fork-");
+    root = `${dir}/sessions/`;
+    path = join(root, codex.file);
+    mkdirSync(join(path, ".."), { recursive: true });
+    largestPage = 0;
+    storage = new SqliteStorage(join(dir, "context.db"), {
+      onSelectPage: (page) => {
+        if (page.operation === "query" && page.phase === "payload") {
+          largestPage = Math.max(largestPage, page.rows);
+        }
+      },
+    });
+    captured = captureStdout();
+    (CAPTURED_SOURCES.fs_paths as unknown as string[]).push(`${dir}/`);
+  });
+
+  afterEach(() => {
+    storage.close();
+    captured.restore();
+    resetAllowlist();
+    restoreFsPaths(originalFsPaths);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("stores nothing for a fork with two thousand copied turns at one timestamp, reading what is stored a few events at a time", async () => {
+    const copied = 2_000;
+    writeJsonl(path, [
+      header("legacy"),
+      ...copiedHistory(copied),
+      ...ownTurns("b2"),
+    ]);
+    await pass();
+    const before = await ids();
+    expect(before).toHaveLength(copied + 3);
+    const lastStored = (await storage.query({ order: "desc", limit: 1 }))[0]!;
+    // Every line carries the fork time, so the stored times run on from it
+    // one millisecond apart: the last is two seconds past its turn's own.
+    expect(Date.parse(lastStored.timestamp) - Date.parse(FORK)).toBe(copied + 2);
+
+    largestPage = 0;
+    rewriteInPlace([header("paginated"), ...ownTurns("b2")]);
+    await pass();
+
+    expect(captured.writes.join("")).toContain("jsonl_source_reset");
+    expect(largestPage).toBeGreaterThan(0);
+    expect(largestPage).toBeLessThanOrEqual(8);
+    expect(await ids()).toEqual(before);
+    const woken = await waitForNewTurns(storage, {
+      sources: [`fs:${path}`],
+      since: lastStored.timestamp,
+      timeout: 0,
+    });
+    expect(woken.turn_ids).toEqual([]);
+
+    // The whole fork put back on a new inode: every copied turn is met again.
+    const copy = `${path}.copy`;
+    writeJsonl(copy, [
+      header("legacy"),
+      ...copiedHistory(copied),
+      ...ownTurns("b2"),
+    ]);
+    renameSync(copy, path);
+    await pass();
+    expect(await ids()).toEqual(before);
+  }, 120_000);
+
+  it("stores nothing when the rewritten file gives the surviving turns other turn ids", async () => {
+    writeJsonl(path, [header("legacy"), ...copiedHistory(8), ...ownTurns("b2")]);
+    await pass();
+    const before = await ids();
+    expect(before).toHaveLength(11);
+
+    rewriteInPlace([header("paginated"), ...ownTurns("c3")]);
+    await pass();
+
+    expect(captured.writes.join("")).toContain("jsonl_source_reset");
+    expect(await ids()).toEqual(before);
+  });
+});

@@ -121,20 +121,16 @@ export function nextEventTimestamp(
     : timestamp;
 }
 
-/** What makes a stored event the same turn when its file is read again: an
- *  identity, which part of a long turn it is, and the words, tool calls and
- *  thinking stored for it. Where the turn sits in the file is not part of
- *  it. The identity is the provider's turn id, or the stored time of an
- *  event that carries none. */
-function turnKey(
-  identity: string,
-  event: { content: string; metadata?: Record<string, unknown> },
-): string {
+/** What an event says of a turn: which part of a long turn it is, and the
+ *  words, tool calls and thinking stored for it. */
+function saidKey(event: {
+  content: string;
+  metadata?: Record<string, unknown>;
+}): string {
   const metadata = event.metadata ?? {};
   return createHash("sha256")
     .update(
       JSON.stringify([
-        identity,
         metadata["parts_after"] ?? null,
         event.content,
         metadata["tool_calls"] ?? null,
@@ -161,26 +157,53 @@ function storableTime(timestamp: string): string | undefined {
   }
 }
 
+/** What is stored for one session file, by what each event says: the turn
+ *  ids that said it and the times it is stored under. */
+interface StoredTurns {
+  ids: Set<string>;
+  times: Map<string, number[]>;
+  events: number;
+}
+
+function rememberTurn(
+  turns: StoredTurns,
+  event: { timestamp: string; content: string; metadata?: Record<string, unknown> },
+): void {
+  const said = saidKey(event);
+  const id = turnId(event.metadata);
+  if (id !== undefined) turns.ids.add(`${id} ${said}`);
+  const times = turns.times.get(said);
+  if (times === undefined) turns.times.set(said, [Date.parse(event.timestamp)]);
+  else times.push(Date.parse(event.timestamp));
+  turns.events += 1;
+}
+
+/** A stored event is the same turn when it says the same and either carries
+ *  the same turn id or is stored within this long of the turn's time. A time
+ *  is moved a millisecond past the event stored before it, and a provider
+ *  that rewrites a file may give a turn another id. */
+const SAME_TURN_MS = 1_000;
+
 /** One query may return this many events of the largest storable size. */
 const STORED_TURN_PAGE_ROWS = Math.floor(
   STORAGE_QUERY_STORED_BYTES / STORAGE_PAYLOAD_PAGE_BYTES,
 );
-/** Keys kept in memory, over all files. A file's keys beyond it are not
- *  kept, so its turns beyond it are stored again, never dropped. */
-const MAX_STORED_TURN_KEYS = 200_000;
+/** Stored events remembered, over all files. Those of one file beyond it are
+ *  not remembered, so their turns are stored again, never dropped. */
+const MAX_REMEMBERED_EVENTS = 100_000;
 
-const storedTurnKeys = new WeakMap<Storage, Map<string, Set<string>>>();
+const storedTurns = new WeakMap<Storage, Map<string, StoredTurns>>();
 
-/** The keys of every turn stored for one session file, read once in bounded
- *  pages and kept until the files read since need the room. */
-async function storedTurnKeysOf(
+/** What is stored for one session file, read once in bounded pages and kept
+ *  until the files read since need the room. */
+async function storedTurnsOf(
   storage: Storage,
   source: string,
-): Promise<Set<string>> {
-  let files = storedTurnKeys.get(storage);
+): Promise<StoredTurns> {
+  let files = storedTurns.get(storage);
   if (files === undefined) {
     files = new Map();
-    storedTurnKeys.set(storage, files);
+    storedTurns.set(storage, files);
   }
   const known = files.get(source);
   if (known !== undefined) {
@@ -188,7 +211,7 @@ async function storedTurnKeysOf(
     files.set(source, known);
     return known;
   }
-  const keys = new Set<string>();
+  let turns: StoredTurns = { ids: new Set(), times: new Map(), events: 0 };
   let after: { timestamp: string; id: string } | undefined;
   try {
     for (;;) {
@@ -200,10 +223,10 @@ async function storedTurnKeysOf(
       });
       for (const event of page) {
         if (
-          keys.size < MAX_STORED_TURN_KEYS &&
+          turns.events < MAX_REMEMBERED_EVENTS &&
           event.metadata?.["capture_fragment"] === undefined
         ) {
-          keys.add(turnKey(turnId(event.metadata) ?? event.timestamp, event));
+          rememberTurn(turns, event);
         }
       }
       const last = page.at(-1);
@@ -214,17 +237,17 @@ async function storedTurnKeysOf(
     // An event too large to read back cannot be compared. The file's turns
     // are then stored again rather than the file never being read.
     if (!(err instanceof StorageBudgetExceededError)) throw err;
-    keys.clear();
+    turns = { ids: new Set(), times: new Map(), events: 0 };
   }
-  files.set(source, keys);
+  files.set(source, turns);
   let kept = 0;
-  for (const set of files.values()) kept += set.size;
-  for (const [oldest, set] of files) {
-    if (kept <= MAX_STORED_TURN_KEYS || oldest === source) break;
+  for (const file of files.values()) kept += file.events;
+  for (const [oldest, file] of files) {
+    if (kept <= MAX_REMEMBERED_EVENTS || oldest === source) break;
     files.delete(oldest);
-    kept -= set.size;
+    kept -= file.events;
   }
-  return keys;
+  return turns;
 }
 
 /** Store one turn of a session file. A first read keys an event by where it
@@ -271,19 +294,27 @@ export async function storeJsonlTurn(opts: {
       timestamp,
     };
   }
-  // An event stored before turn ids were captured carries only its time:
-  // the turn's own, or one moved just past the event stored before it.
+  const said = saidKey(candidate);
   const id = turnId(candidate.metadata);
-  const identities = [...(id !== undefined ? [id] : []), storedTime, ownTime];
-  const known = await storedTurnKeysOf(storage, candidate.source);
-  if (identities.some((identity) => known.has(turnKey(identity, candidate)))) {
-    return { result: { accepted: true }, timestamp };
-  }
-  const key = turnKey(id ?? storedTime, candidate);
+  const known = await storedTurnsOf(storage, candidate.source);
+  const near = [Date.parse(storedTime), Date.parse(ownTime)];
+  const stored =
+    (id !== undefined && known.ids.has(`${id} ${said}`)) ||
+    (known.times.get(said) ?? []).some((at) =>
+      near.some((time) => Math.abs(at - time) <= SAME_TURN_MS),
+    );
+  if (stored) return { result: { accepted: true }, timestamp };
   const result = await store(
-    captureDedupeKey(opts.extractor, [candidate.source, "turn", key]),
+    captureDedupeKey(opts.extractor, [
+      candidate.source,
+      "turn",
+      id ?? storedTime,
+      said,
+    ]),
   );
-  if (result.accepted) known.add(key);
+  if (result.accepted) {
+    rememberTurn(known, { ...candidate, timestamp: storedTime });
+  }
   return { result, timestamp };
 }
 
