@@ -447,6 +447,32 @@ describe('upgrade and restore against a scratch home', () => {
     });
   });
 
+  it('names every copy it keeps, whatever the command and its outcome, until the folder is removed', async () => {
+    await oldVersionInstalled();
+    await scratch.upgrade();
+    storeOneMoreEvent();
+    await scratch.restore();
+    const [first] = recorded();
+
+    // A new upgrade begins a new record, and the copy is still an operator's to know of.
+    const upgraded = await scratch.upgrade();
+    expect(upgraded).toMatchObject({ outcome: 'upgraded' });
+    expect(upgraded.putAside).toMatchObject([{ path: first, of: db(), notInBackup: 1 }]);
+    expect(upgraded.putAside![0]!.lookInside).toBe(
+      `sqlite3 -readonly '${copied(first!)}' "SELECT count(*) FROM events"`,
+    );
+    expect(recorded()).toEqual([first]);
+    expect((await scratch.upgrade()).putAside?.map((copy) => copy.path)).toEqual([first]);
+
+    const restored = await scratch.restore();
+    expect(restored.putAside?.map((copy) => copy.path)).toEqual(recorded());
+    expect(recorded()).toHaveLength(2);
+    expect(recorded()[0]).toBe(first);
+
+    rmSync(first!, { recursive: true });
+    expect((await scratch.restore()).putAside?.map((copy) => copy.path)).toEqual([recorded()[1]]);
+  });
+
   it('does not replace the database when its files cannot be copied aside', async () => {
     const before = await oldVersionInstalled();
     await scratch.upgrade();
@@ -832,7 +858,9 @@ describe('upgrade and restore against a scratch home', () => {
         expect(second, finish).not.toBe(first);
         // The turn that was in no backup and no session file is in the new copy.
         expect(turnsNothingElseHolds(copied(second!)), finish).toBe(1);
-        expect(result.putAside?.map((copy) => copy.path), finish).toEqual(recorded());
+        expect(result.putAside?.map((copy) => copy.path), finish).toEqual(
+          recorded().filter((copy) => existsSync(copy)),
+        );
         expect(result.putAside?.at(-1), finish).toMatchObject({ notInBackup: 1 });
         if (existsSync(first!)) expect(bytesOf(copied(first!)), finish).toEqual(firstBytes);
         await expectOneHealthyAgent(OLD, finish);
@@ -884,7 +912,10 @@ describe('upgrade and restore against a scratch home', () => {
             await expect(scratch.restore(), where).rejects.toThrow(/run upgrade to go forward/);
             expect(sha(db()), where).toBe(databaseAsLeft);
           }
+          const kept = recorded();
           const result = await scratch.upgrade();
+          expect(recorded().slice(0, kept.length), where).toEqual(kept);
+          expect(result.putAside?.map((copy) => copy.path) ?? [], where).toEqual(recorded());
           if (stillPossible) {
             expect(result, where).toMatchObject({ outcome: 'restored', label: OLD });
             continue;

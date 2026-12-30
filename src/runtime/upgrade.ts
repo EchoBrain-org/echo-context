@@ -89,7 +89,8 @@ export interface UpgradeRecord {
     sha256: string | null;
   };
   /** Every copy made of the database's files before a return wrote over
-   * them, oldest first. No command removes or reuses one. */
+   * them, oldest first, carried from one upgrade's record to the next. No
+   * command removes or reuses one. */
   putAside?: PutAside[];
   error?: string;
 }
@@ -129,8 +130,8 @@ export interface UpgradeResult {
   did: string[];
   /** Why an upgrade went back, when it did. */
   error?: string;
-  /** The copies kept of the database a return replaced, with the commands
-   * that read one and that put the new version on it. */
+  /** The copies kept of the database a return replaced and still on disk,
+   * with the commands that read one and that put the new version on it. */
   putAside?: Array<PutAside & { lookInside: string; bringBack: string }>;
   undo?: string;
   restoreByHand?: string;
@@ -436,6 +437,7 @@ async function recordUpgrade(
   options: UpgradeOptions,
   label: string,
   artifact: ReturnType<typeof verifyExpectedArtifact>,
+  putAside: PutAside[],
 ): Promise<UpgradeRecord> {
   const previousLabel = options.fromLabel ?? label;
   const previousPlistPath = plistPathForLabel(previousLabel);
@@ -493,6 +495,7 @@ async function recordUpgrade(
     },
     databasePath: config.dbPath,
     backup: { path: backupPath, holds: null, sha256: null },
+    ...(putAside.length > 0 ? { putAside } : {}),
   };
   mkdirSync(dirname(upgradeRecordPath(label)), { recursive: true, mode: 0o700 });
   writeRecord(record, 'recorded');
@@ -695,6 +698,19 @@ async function goBack(
   writeRecord(record, 'restored');
 }
 
+/** The copies a record names whose folders are still there. */
+function outstanding(record: UpgradeRecord | undefined): PutAside[] {
+  return (record?.putAside ?? []).filter((copy) => existsSync(copy.path));
+}
+
+/** For a command that fails: the copies it leaves behind, or nothing. */
+function copiesKept(record: UpgradeRecord): string {
+  const copies = outstanding(record).map(
+    (copy) => `${copy.path} (the files of ${copy.of} as they were at ${copy.at})`,
+  );
+  return copies.length === 0 ? '' : `; kept, and never removed by a command: ${copies.join(', ')}`;
+}
+
 /** The commands that put the new version on a copy of the database: upgrade,
  * which backs up what the previous version has, then restore the copy by hand
  * and have the service accept it. */
@@ -729,9 +745,9 @@ function result(
     recordPath: upgradeRecordPath(record.label),
     did,
     ...(record.error !== undefined && !upgraded ? { error: record.error } : {}),
-    ...(record.putAside !== undefined && !upgraded
+    ...(outstanding(record).length > 0
       ? {
-          putAside: record.putAside.map((copy) => ({
+          putAside: outstanding(record).map((copy) => ({
             ...copy,
             lookInside:
               `sqlite3 -readonly '${join(copy.path, basename(copy.of))}' ` +
@@ -763,7 +779,8 @@ async function restoreInterrupted(
     throw new Error(
       `${record.previous.label} cannot be returned to: ${obstacle}; ` +
         `this command stopped and changed nothing` +
-        (record.step === 'done' ? '' : `; run upgrade to go forward to ${record.next.version}`),
+        (record.step === 'done' ? '' : `; run upgrade to go forward to ${record.next.version}`) +
+        copiesKept(record),
     );
   }
   try {
@@ -772,7 +789,8 @@ async function restoreInterrupted(
     throw new Error(
       `the return to ${record.previous.label} is not finished: ${errorMessage(err)}; ` +
         `what was done: ${did.join('; ') || 'nothing'}; run restore again once the cause is ` +
-        `fixed, or run upgrade to go forward to ${record.next.version}`,
+        `fixed, or run upgrade to go forward to ${record.next.version}` +
+        copiesKept(record),
     );
   }
   return result(record, 'restored', did);
@@ -806,7 +824,6 @@ function goForwardInstead(
     artifactDigest: artifact.verifiedDigest,
     promotionReceiptDigest: artifact.verifiedPromotionReceiptDigest,
   };
-  delete record.putAside;
   delete record.error;
   record.startedAt = new Date().toISOString();
   writeRecord(record, record.backup.holds === null ? 'recorded' : 'backed_up');
@@ -859,7 +876,7 @@ export async function upgradeLaunchdAgent(options: UpgradeOptions): Promise<Upgr
           `nothing: ${label} was upgraded to this artifact at ${record.updatedAt}`,
         ]);
       }
-      record = await recordUpgrade(options, label, artifact);
+      record = await recordUpgrade(options, label, artifact, outstanding(record));
       did.push(`recorded the upgrade in ${upgradeRecordPath(label)}`);
     }
 
