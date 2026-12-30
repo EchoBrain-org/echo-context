@@ -44,10 +44,13 @@ import {
   withLaunchIdentity,
 } from './launchd.js';
 
-/** The steps of an upgrade in order, then the two of going back. The record
+/** The steps of an upgrade in order, then those of going back. The record
  * names the last one finished. */
 const FORWARD = ['recorded', 'stopped', 'backed_up', 'migrated', 'installed', 'done'] as const;
-export type UpgradeStep = (typeof FORWARD)[number] | 'restoring' | 'restored';
+/** `returned`: the database holds what the backup holds, or was never
+ * written. From then on no command writes the backup over it again. */
+const BACKWARD = ['restoring', 'returned', 'restored'] as const;
+export type UpgradeStep = (typeof FORWARD)[number] | (typeof BACKWARD)[number];
 
 /** Everything needed to finish an upgrade or to go back from it, written
  * before the service is stopped and after every step. */
@@ -157,7 +160,7 @@ export function readUpgradeRecord(label: string): UpgradeRecord | undefined {
     typeof record.previous?.plist !== 'string' ||
     typeof record.databasePath !== 'string' ||
     typeof record.backup?.path !== 'string' ||
-    !([...FORWARD, 'restoring', 'restored'] as string[]).includes(record.step)
+    !([...FORWARD, ...BACKWARD] as string[]).includes(record.step)
   ) {
     throw new Error(`the upgrade record is not one this version wrote: ${path}`);
   }
@@ -171,6 +174,9 @@ function reached(record: UpgradeRecord, step: (typeof FORWARD)[number]): boolean
 
 const unfinished = (record: UpgradeRecord): boolean =>
   record.step !== 'done' && record.step !== 'restored';
+
+const goingBack = (record: UpgradeRecord): boolean =>
+  record.step === 'restoring' || record.step === 'returned';
 
 /** The configuration a plist starts its daemon with, without its identity:
  * the plist is the one place an installation's configuration is kept. */
@@ -389,41 +395,56 @@ async function goForward(
 }
 
 /** Return to the previous version on the database as it was backed up. The
- * record says `restoring` first, so a kill here is finished as a restore. */
+ * record says `restoring` first, so a kill here is finished as a restore, and
+ * `returned` once the database is back, so that is done once. */
 async function goBack(
   record: UpgradeRecord,
   healthTimeoutMs: number,
   did: string[],
 ): Promise<void> {
-  if (record.step !== 'restoring') writeRecord(record, 'restoring');
+  if (!goingBack(record)) writeRecord(record, 'restoring');
   const config = configFromPlist(record.previous.plist);
-  await stopLaunchdAgentsAndWait(
-    [...new Set([record.label, record.previous.label])],
-    config,
-    stopTimeoutMs(healthTimeoutMs),
-  );
-  did.push(`stopped ${record.label} and proved the port free`);
+  const labels = [...new Set([record.label, record.previous.label])];
+  const previousPlistPath = plistPathForLabel(record.previous.label);
+  const previousPlistInPlace =
+    existsSync(previousPlistPath) &&
+    readFileSync(previousPlistPath, 'utf8') === record.previous.plist;
 
-  if (record.backup.holds !== null) {
-    const restored = await restoreDatabase(
-      record.backup.path,
-      record.databasePath,
-      record.backup.holds,
-    );
-    did.push(
-      `restored the database from ${record.backup.path}: schema ${restored.schemaVersion}, ` +
-        `${restored.events} events, quick_check ok`,
-    );
-  } else {
-    did.push('left the database alone: it was never written');
+  // The previous version may already be serving a database that is back.
+  if (record.step === 'restoring' || !previousPlistInPlace) {
+    await stopLaunchdAgentsAndWait(labels, config, stopTimeoutMs(healthTimeoutMs));
+    // A login during the return must not start either version on a database
+    // that is about to be replaced.
+    for (const label of labels) disableLaunchdAgent(label);
+    did.push(`stopped ${record.label} and proved the port free`);
   }
 
-  const previousPlistPath = plistPathForLabel(record.previous.label);
-  atomicWrite({ filePath: previousPlistPath, content: record.previous.plist, secretSensitive: true });
+  if (record.step === 'restoring') {
+    if (record.backup.holds !== null) {
+      const restored = await restoreDatabase(
+        record.backup.path,
+        record.databasePath,
+        record.backup.holds,
+      );
+      did.push(
+        `restored the database from ${record.backup.path}: schema ${restored.schemaVersion}, ` +
+          `${restored.events} events, quick_check ok`,
+      );
+    } else {
+      did.push('left the database alone: it was never written');
+    }
+    writeRecord(record, 'returned');
+  } else {
+    did.push('left the database alone: it was returned to its backup before');
+  }
+
+  if (!previousPlistInPlace) {
+    atomicWrite({ filePath: previousPlistPath, content: record.previous.plist, secretSensitive: true });
+    did.push(`put back ${previousPlistPath}`);
+  }
   if (record.previous.label !== record.label) {
     rmSync(plistPathForLabel(record.label), { force: true });
   }
-  did.push(`put back ${previousPlistPath}`);
 
   await ensureLaunchdAgentStarted(record.previous.label, previousPlistPath, config, stopTimeoutMs(healthTimeoutMs));
   const nonce = previousNonce(record.previous.plist);
@@ -497,7 +518,9 @@ export async function upgradeLaunchdAgent(options: UpgradeOptions): Promise<Upgr
     const healthTimeoutMs = options.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS;
     const did: string[] = [];
     let record = readUpgradeRecord(label);
-    if (record?.step === 'restoring') return await restoreInterrupted(record, healthTimeoutMs, did);
+    if (record !== undefined && goingBack(record)) {
+      return await restoreInterrupted(record, healthTimeoutMs, did);
+    }
 
     const artifact = verifyExpectedArtifact(
       options.cliPath,
@@ -556,7 +579,11 @@ export async function restoreLaunchdAgent(options: {
         `nothing: ${record.previous.label} was restored at ${record.updatedAt}`,
       ]);
     }
-    if (record.backup.holds !== null && !existsSync(record.backup.path)) {
+    if (
+      record.step !== 'returned' &&
+      record.backup.holds !== null &&
+      !existsSync(record.backup.path)
+    ) {
       throw new Error(
         `the backup ${record.backup.path} is gone, so the database cannot be returned to ` +
           `what ${record.previous.label} left`,

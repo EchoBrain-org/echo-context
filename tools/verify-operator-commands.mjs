@@ -654,7 +654,7 @@ async function upgradeSteps({ tarball, digests, port, label }) {
         env: operatorEnvironment({ FAKE_LAUNCHD_FAULT: `kill-at-restored:${one}` }),
       });
       check(killed.signal === 'SIGKILL', `the restore was not killed: ${killed.stderr}`);
-      check(record(one).step === 'restoring', `the record says ${record(one).step}`);
+      check(record(one).step === 'returned', `the record says ${record(one).step}`);
       await backToPrevious();
     });
 

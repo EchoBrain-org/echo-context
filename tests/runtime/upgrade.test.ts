@@ -30,7 +30,8 @@ describe('upgrade and restore against a scratch home', () => {
     const wait = globalThis.setTimeout;
     vi.stubGlobal(
       'setTimeout',
-      (run: () => void, ms?: number) => wait(run, ms !== undefined && ms >= 250 ? ms / 10 : ms),
+      (run: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+        wait(run, ms !== undefined && ms >= 250 ? ms / 10 : ms, ...args),
     );
   });
   afterEach(() => {
@@ -62,6 +63,26 @@ describe('upgrade and restore against a scratch home', () => {
       .prepare('INSERT INTO events (id, source, timestamp, content, metadata) VALUES (?, ?, ?, ?, ?)')
       .run('after-upgrade', 'fs:/tmp/session.jsonl', '2026-07-21T12:00:00.000Z', 'later', '{}');
     live.close();
+  }
+
+  /** A turn the returned old version stored whose session file is gone: it
+   * is in the database and nowhere else. */
+  function storeATurnNothingElseHolds(): void {
+    const live = new Database(db());
+    live
+      .prepare('INSERT INTO events (id, source, timestamp, content, metadata) VALUES (?, ?, ?, ?, ?)')
+      .run('only-here', 'fs:/tmp/gone.jsonl', '2026-08-21T12:00:00.000Z', 'only here', '{}');
+    live.close();
+  }
+  function turnsNothingElseHolds(): number {
+    const live = new Database(db(), { readonly: true });
+    try {
+      return (
+        live.prepare("SELECT count(*) AS n FROM events WHERE id = 'only-here'").get() as { n: number }
+      ).n;
+    } finally {
+      live.close();
+    }
   }
 
   async function expectOneHealthyAgent(label: string, where = ''): Promise<void> {
@@ -264,6 +285,28 @@ describe('upgrade and restore against a scratch home', () => {
     await expectOneHealthyAgent(OLD);
   });
 
+  it('does not restore the database again after a return that missed its deadline', async () => {
+    const before = await oldVersionInstalled();
+    // Neither the new version nor the old one put back answers in time.
+    fakeLaunchd.behaviour.set(OLD, { restartHealthyAfterMs: 2 * DEADLINE_MS + 1_500 });
+
+    await expect(scratch.upgrade()).rejects.toThrow(/the return to .* is not finished/);
+    expect(readUpgradeRecord(OLD)?.step).toBe('returned');
+
+    // The old version becomes healthy by itself and captures.
+    await eventually(() => fakeLaunchd.isHealthy(OLD));
+    storeATurnNothingElseHolds();
+
+    for (const command of [() => scratch.upgrade(), () => scratch.restore()]) {
+      expect(await command()).toMatchObject({ outcome: 'restored', label: OLD });
+      expect(turnsNothingElseHolds()).toBe(1);
+      expect(state()).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events + 1 });
+    }
+    expect(readUpgradeRecord(OLD)?.step).toBe('restored');
+    expect(scratch.plistOf(OLD)).toBe(before.plist);
+    await expectOneHealthyAgent(OLD);
+  }, 60_000);
+
   it('changes nothing when run again after it succeeded, so the way back is kept', async () => {
     await oldVersionInstalled();
     await scratch.upgrade();
@@ -359,8 +402,17 @@ describe('upgrade and restore against a scratch home', () => {
     function distinct(points: Point[]): Point[] {
       const seen = new Set<string>();
       return points.filter((point) => {
-        const plists = readdirSync(join(point.files, '0')).sort();
-        const key = JSON.stringify([point.step, point.launchd, plists, point.after.startsWith('before')]);
+        const plists = readdirSync(join(point.files, '0'))
+          .sort()
+          .map((name) => [name, sha(join(point.files, '0', name))]);
+        const database = join(point.files, '2', 'data', 'context.db');
+        const key = JSON.stringify([
+          point.step,
+          point.launchd,
+          plists,
+          readDatabaseState(database, { check: false }).schemaVersion,
+          point.after.startsWith('before'),
+        ]);
         if (seen.has(key)) return false;
         seen.add(key);
         return true;
@@ -411,20 +463,40 @@ describe('upgrade and restore against a scratch home', () => {
       240_000,
     );
 
-    it('a return to the old version is finished by running restore or upgrade again', async () => {
+    it('a return to the old version is finished by running restore or upgrade again, and the database is restored once', async () => {
       const before = await oldVersionInstalled();
       await scratch.upgrade();
       const points = distinct(await pointsOf(OLD, () => scratch.restore()));
 
-      const interrupted = points.filter((candidate) => candidate.step === 'restoring');
-      expect(interrupted.length).toBeGreaterThan(0);
+      const interrupted = points.filter((candidate) =>
+        ['restoring', 'returned'].includes(candidate.step),
+      );
+      expect(interrupted.map((point) => point.step)).toEqual(
+        expect.arrayContaining(['restoring', 'returned']),
+      );
+      // The database restored and the new version's plist still in place.
+      expect(
+        interrupted.some(
+          (point) =>
+            readDatabaseState(join(point.files, '2', 'data', 'context.db'), { check: false })
+              .schemaVersion === OLD_SCHEMA &&
+            readFileSync(join(point.files, '0', `${OLD}.plist`), 'utf8') !== before.plist,
+        ),
+      ).toBe(true);
       for (const point of interrupted) {
         for (const finish of ['restore', 'upgrade'] as const) {
-          const where = `killed after ${point.after}, then ${finish}`;
+          const where = `killed after ${point.after} (record ${point.step}), then ${finish}`;
           await returnTo(point);
+          // Once the record says the database is back, whatever is in it stays.
+          const kept = point.step === 'returned' ? 1 : 0;
+          if (kept === 1) storeATurnNothingElseHolds();
           const result = await (finish === 'restore' ? scratch.restore() : scratch.upgrade());
           expect(result, where).toMatchObject({ outcome: 'restored', label: OLD });
-          expect(state(), where).toMatchObject({ schemaVersion: OLD_SCHEMA, events: before.events });
+          expect(state(), where).toMatchObject({
+            schemaVersion: OLD_SCHEMA,
+            events: before.events + kept,
+          });
+          expect(turnsNothingElseHolds(), where).toBe(kept);
           expect(scratch.plistOf(OLD), where).toBe(before.plist);
           await expectOneHealthyAgent(OLD, where);
         }

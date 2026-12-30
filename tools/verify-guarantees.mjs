@@ -1452,7 +1452,7 @@ export const GUARANTEES = [
     id: 'restore-killed-settles',
     rule: 'A return to the old version that is killed is finished as a return, never as the upgrade.',
     where: OWNER_UPGRADE,
-    violation: [text(UPGRADE, "  if (record.step !== 'restoring') writeRecord(record, 'restoring');\n", '')],
+    violation: [text(UPGRADE, "  if (!goingBack(record)) writeRecord(record, 'restoring');\n", '')],
     tests: [UPGRADES],
     proof: 'a return to the old version is finished by running restore or upgrade again',
   },
