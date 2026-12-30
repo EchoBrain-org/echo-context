@@ -617,6 +617,11 @@ backed up, whether that upgrade completed, failed or was interrupted. Run it
 again if it is killed. It needs the previous release prefix to still exist, so
 keep that folder until the next upgrade.
 
+A return to 0.1.0-beta.11 or an earlier release lasts only until the disk's
+device number changes, which a reboot can do: those releases then refuse their
+own database, and the agent's output is discarded, so nothing shows. `upgrade`
+again rather than stay on one.
+
 Turns captured since the upgrade are not in the backup. The previous version
 resumes from the capture checkpoints in the backup and reads the session files
 again from there, so every such turn whose session file is still on disk is
