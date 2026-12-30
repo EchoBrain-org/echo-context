@@ -1143,8 +1143,8 @@ export const GUARANTEES = [
     violation: [
       text(
         GROUPS,
-        "    return (atom.assistant_text ?? '').trimEnd().endsWith('?') ? atom.id : undefined;",
-        "    if ((atom.assistant_text ?? '').trimEnd().endsWith('?')) return atom.id;",
+        "  return said?.assistant_text?.trimEnd().endsWith('?') === true ? said.id : undefined;",
+        "  return (said?.assistant_text?.trimEnd().endsWith('?') === true ? said : newestFirst.find((atom) => atom.assistant_text?.trimEnd().endsWith('?') === true))?.id;",
       ),
     ],
     tests: [DISCOVERY],

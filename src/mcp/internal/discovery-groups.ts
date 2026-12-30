@@ -34,7 +34,7 @@ export interface DiscoveryGroup {
   /** Project groups: the thread groups its rows form. */
   thread_count?: number;
   /** Thread groups: the newest turn a person started, when the assistant's
-   * text in it ends with a question mark. Nothing in the window answers it. */
+   * last text in it ends with a question mark. Nothing in the window answers it. */
   unanswered_question_atom_id?: string;
   /** Starts immediately after representative_atom_ids. Concatenating the
    * representatives with every member page yields complete membership once. */
@@ -134,7 +134,12 @@ function compareNewest(
     right.time.occurred_at,
     left.time.occurred_at,
   );
-  return byTime === 0 ? left.id.localeCompare(right.id) : byTime;
+  if (byTime !== 0) return byTime;
+  const byStored = compareTimestampInstants(
+    right.time.stored_at ?? right.time.occurred_at,
+    left.time.stored_at ?? left.time.occurred_at,
+  );
+  return byStored === 0 ? left.id.localeCompare(right.id) : byStored;
 }
 
 function representatives(
@@ -225,16 +230,23 @@ function compareOldest(left: NormalizedContextEvent, right: NormalizedContextEve
 }
 
 /** A fact about the rows, not a judgement of them: the last turn a person
- * started in this thread, if the assistant's text in it ends with a question
- * mark. A later turn by that person would be the last one instead. */
+ * started in this thread, if the last text the assistant wrote in it ends
+ * with a question mark. A later turn by that person would be the last one
+ * instead. */
 function unansweredQuestion(oldestFirst: readonly NormalizedContextEvent[]): string | undefined {
-  for (let i = oldestFirst.length - 1; i >= 0; i -= 1) {
-    const atom = oldestFirst[i]!;
+  const newestFirst = [...oldestFirst].reverse();
+  const last = newestFirst.find((atom) => {
     const initiator = atom.conversation?.initiator;
-    if (initiator === 'agent' || initiator === 'system') continue;
-    return (atom.assistant_text ?? '').trimEnd().endsWith('?') ? atom.id : undefined;
-  }
-  return undefined;
+    return initiator !== 'agent' && initiator !== 'system';
+  });
+  if (last === undefined) return undefined;
+  const turn = turnKey(last);
+  const said = newestFirst.find(
+    (atom) =>
+      (turn === undefined ? atom === last : turnKey(atom) === turn) &&
+      (atom.assistant_text ?? '').trim().length > 0,
+  );
+  return said?.assistant_text?.trimEnd().endsWith('?') === true ? said.id : undefined;
 }
 
 /** Every atom is in exactly one group: the one its own stored identity names.

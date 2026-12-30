@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   buildDiscoveryGroups,
@@ -9,6 +10,8 @@ import type { ConversationRef, NormalizedContextEvent } from '../../src/normaliz
 interface RowSpec {
   id: string;
   at: string;
+  /** The row's stored timestamp, where it differs from `at`. */
+  stored?: string;
   app?: string;
   /** Workspace root; omitted for a row that stored no project. */
   root?: string;
@@ -20,7 +23,7 @@ function row(spec: RowSpec): NormalizedContextEvent {
   const app = spec.app ?? spec.conversation?.provider ?? 'git';
   return {
     id: spec.id,
-    time: { occurred_at: spec.at },
+    time: { occurred_at: spec.at, ...(spec.stored !== undefined ? { stored_at: spec.stored } : {}) },
     source: { app, raw_pointer: `fixture:${spec.id}` },
     ...(spec.output !== undefined ? { assistant_text: spec.output } : {}),
     provenance: { raw_payload_hash: spec.id },
@@ -239,6 +242,37 @@ describe('the unanswered question of a thread', () => {
     ];
     expect(field(atoms, 'project')).toEqual([undefined]);
     expect(field(atoms)).toEqual([undefined, 'asked']);
+  });
+
+  it('is the same for a long reply stored as parts, whichever id each part has', () => {
+    // Parts of one record share its time; only the stored timestamp orders them.
+    const answers = Array.from({ length: 8 }, (_, i) => {
+      const hash = (part: string) => createHash('sha256').update(`${part}-${i}`).digest('hex');
+      const T8 = thread('claude_code', `parts-${i}`, {
+        logical_turn_id: `turn-${i}`,
+        observation_kind: 'original',
+      });
+      const part = (id: string, second: number, output: string): NormalizedContextEvent =>
+        row({
+          id,
+          at: '2026-07-01T10:01:00.000Z',
+          stored: `2026-07-01T10:01:0${second}.000Z`,
+          root: '/work/q',
+          conversation: T8,
+          output,
+        });
+      const end = hash('end');
+      return field([part(hash('long'), 1, 'long text'), part(end, 2, 'end. Shall I?')])[0] === end;
+    });
+    expect(answers).toEqual(Array.from({ length: 8 }, () => true));
+  });
+
+  it('is the same for one turn stored as one row or with its tool calls in a later segment', () => {
+    const one = thread('claude_code', 'q', { logical_turn_id: 'turn-1', observation_kind: 'original' });
+    expect(field([turn('whole', 1, 'Shall I?', one)])).toEqual(['whole']);
+    expect(field([turn('text', 1, 'Shall I?', one), turn('tools', 2, '', one)])).toEqual(['text']);
+    // A later turn by the person that only ran tools is still their last turn.
+    expect(field([turn('text', 1, 'Shall I?'), turn('next', 2, '')])).toEqual([undefined]);
   });
 
   it('does not move the group', () => {

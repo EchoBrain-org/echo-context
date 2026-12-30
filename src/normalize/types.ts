@@ -18,6 +18,9 @@ export interface NormalizedContextEvent {
 export interface TimeRef {
   occurred_at: string;
   observed_at?: string;
+  /** The row's stored timestamp, on a row that holds a turn. Capture makes it
+   * strictly increase within a file, so it orders rows that share a time. */
+  stored_at?: string;
 }
 
 export interface SourceRef {

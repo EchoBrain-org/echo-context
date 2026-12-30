@@ -10,7 +10,10 @@ describe('claude-code adapter', () => {
   it('reads the app, the source, the session and the assistant text, and nothing else of the row', () => {
     expect(out).toEqual({
       id: claudeCodeFixture.id,
-      time: { occurred_at: claudeCodeFixture.timestamp },
+      time: {
+        occurred_at: claudeCodeFixture.timestamp,
+        stored_at: claudeCodeFixture.timestamp,
+      },
       source: { app: 'claude_code', raw_pointer: claudeCodeFixture.source },
       assistant_text: 'There are 16 total items in the demo backlog.',
       provenance: { raw_payload_hash: expect.stringMatching(/^[0-9a-f]{64}$/) },
@@ -58,6 +61,7 @@ describe('claude-code adapter', () => {
     expect(normalized.time).toEqual({
       occurred_at: '2026-05-07T06:00:00.000Z',
       observed_at: '2026-05-07T06:03:42.830Z',
+      stored_at: event.timestamp,
     });
     expect(normalized.conversation).toMatchObject({
       logical_turn_id: 'turn-u1',

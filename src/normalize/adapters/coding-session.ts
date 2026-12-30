@@ -32,6 +32,7 @@ export function codingSessionAdapter(reader: CodingSessionReader): Adapter {
       time: {
         occurred_at: getString(meta, 'occurred_at') ?? event.timestamp,
         ...(observedAt !== undefined ? { observed_at: observedAt } : {}),
+        stored_at: event.timestamp,
       },
       source: { app: reader.app, raw_pointer: event.source },
       assistant_text: pair.assistant,

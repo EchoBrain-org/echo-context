@@ -55,6 +55,7 @@ describe('codex adapter', () => {
     expect(normalized.time).toEqual({
       occurred_at: '2026-05-07T05:40:00.000Z',
       observed_at: '2026-05-07T05:42:03.649Z',
+      stored_at: event.timestamp,
     });
     expect(normalized.conversation).toMatchObject({
       logical_turn_id: 'turn-a1',

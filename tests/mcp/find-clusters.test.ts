@@ -310,4 +310,27 @@ describe('find_clusters: the unanswered question of a thread', () => {
     const earlier = await findClusters(storage, { ...DAY, until: '2026-05-09T10:30:00.000Z' });
     expect(earlier.groups.map((group) => group.unanswered_question_atom_id)).toEqual([undefined, asked]);
   });
+
+  it('reads a long reply stored as parts in the order they were stored', async () => {
+    const storage = new TestStorage();
+    const ends: string[] = [];
+    for (let i = 0; i < 8; i += 1) {
+      // Parts of one record share its time and its end offset.
+      const part = (second: number, assistant: string, partsAfter: number) =>
+        storage.append(
+          claudeTurn(`parts-${i}`, `2026-05-09T10:00:0${second}.000Z`, { assistant }, {
+            logical_turn_id: `turn-${i}`,
+            occurred_at: '2026-05-09T10:00:00.000Z',
+            byte_offset: 999,
+            ...(partsAfter > 0 ? { parts_after: partsAfter } : {}),
+          }),
+        );
+      await part(1, `long text ${i}`, 1);
+      ends.push(await part(2, 'end. Shall I?', 0));
+    }
+    const result = await findClusters(storage, DAY);
+    expect(result.groups.map((group) => group.unanswered_question_atom_id).sort()).toEqual(
+      [...ends].sort(),
+    );
+  });
 });
