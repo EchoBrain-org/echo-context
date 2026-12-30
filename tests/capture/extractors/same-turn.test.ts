@@ -1,8 +1,10 @@
 import { rmSync } from "node:fs";
 import { join } from "node:path";
+import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { storeJsonlTurn } from "../../../src/capture/extractors/_shared.js";
 import { createExtractorFilesystemPolicy } from "../../../src/capture/pipeline.js";
+import { normalizePathLikeSource } from "../../../src/storage/source-match.js";
 import { SqliteStorage } from "../../../src/storage/sqlite.js";
 import { tmpDir } from "../../fixtures/jsonl.js";
 import { captureStdout } from "../../fixtures/stdout.js";
@@ -243,6 +245,36 @@ describe("a re-read asks whether a turn is already stored", () => {
     expect(await rows()).toBe(41);
   });
 
+  it("stores a turn, new or not, when its file has more stored events than are kept in mind", async () => {
+    const kept = 100_000;
+    const fill = new Database(join(dir, "context.db"));
+    const insert = fill.prepare(
+      "INSERT INTO events (id, source, source_key, timestamp, content, metadata) VALUES (?, ?, ?, ?, ?, '{}')",
+    );
+    fill.transaction(() => {
+      for (let n = 0; n < kept; n += 1) {
+        insert.run(
+          `filler-${n}`,
+          SOURCE,
+          normalizePathLikeSource(SOURCE),
+          new Date(Date.parse(AT) - 3_600_000 - n).toISOString(),
+          `USER: old ${n}\n\nASSISTANT: old`,
+        );
+      }
+    })();
+    fill.close();
+    await firstRead();
+    expect(await rows()).toBe(kept + 1);
+
+    await reread();
+    await reread({
+      content: "USER: something new\n\nASSISTANT: done",
+      timestamp: later(60_000),
+      metadata: { ...WHOLE, logical_turn_id: "turn-2" },
+    });
+    expect(await rows()).toBe(kept + 3);
+  }, 120_000);
+
   describe("both the turn and the stored event carry a turn id", () => {
     it("stores a turn with its own id that repeats another turn's words within a second", async () => {
       const previous = await firstRead();
@@ -299,6 +331,16 @@ describe("a re-read asks whether a turn is already stored", () => {
       await firstRead({ metadata: bare }, later(899));
       await reread({ metadata: bare });
       expect(await rows()).toBe(1);
+    });
+
+    it("knows a turn stored seconds ahead of its own time while the events before it are still there", async () => {
+      // Stored a millisecond after each of 5,000 events that share its time.
+      await firstRead({ metadata: bare }, later(4_999));
+      await reread({ metadata: bare }, later(4_999));
+      expect(await rows()).toBe(1);
+      // Without those events it is more than a second from its own time.
+      await reread({ metadata: bare });
+      expect(await rows()).toBe(2);
     });
 
     it("stores the second of two turns that say the same within a second, appended after the first", async () => {
