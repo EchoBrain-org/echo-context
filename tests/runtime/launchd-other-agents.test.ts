@@ -1,0 +1,96 @@
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import { NEW, OLD, useScratchHome } from '../fixtures/launchd-scratch-home.js';
+import {
+  authorityReceiptPath,
+  readAuthorityReceipt,
+} from '../../src/runtime/authority-receipt.js';
+import { fakeLaunchd } from '../fixtures/fake-launchd.js';
+
+const DEADLINE_MS = 1_500;
+const THIRD = 'test.echo.context.third';
+const CANDIDATE = 'test.echo.context.candidate';
+
+describe('another launch agent that uses the same port', () => {
+  const scratch = useScratchHome(DEADLINE_MS);
+
+  /** An agent left by an earlier version: its plist is in the folder, it is
+   * enabled, and it is not loaded. */
+  function leaveThirdAgent(): void {
+    writeFileSync(
+      scratch.plistPath(THIRD),
+      readFileSync(scratch.plistPath(OLD), 'utf8').replaceAll(OLD, THIRD),
+    );
+  }
+
+  it('refuses a cutover while a third agent can start, names it, and changes nothing', async () => {
+    await scratch.installOld();
+    leaveThirdAgent();
+
+    await expect(scratch.cutover()).rejects.toThrow(
+      new RegExp(
+        `launch agent ${THIRD} also uses port ${scratch.newConfig.port}.*` +
+          `launchctl bootout gui/\\d+/${THIRD}; launchctl disable gui/\\d+/${THIRD}`,
+      ),
+    );
+    expect(fakeLaunchd.running()).toEqual([OLD]);
+    expect(fakeLaunchd.isHealthy(OLD)).toBe(true);
+    expect(existsSync(authorityReceiptPath(scratch.newConfig.home))).toBe(false);
+    expect(existsSync(scratch.plistPath(NEW))).toBe(false);
+
+    fakeLaunchd.disabled.add(THIRD);
+    await scratch.cutover();
+    expect(readAuthorityReceipt(scratch.newConfig.home).status).toBe('active_next');
+    await fakeLaunchd.rebootAndLogin();
+    expect(fakeLaunchd.loaded()).toEqual([NEW]);
+  }, 60_000);
+
+  it('refuses to install a candidate on the port the live agent uses, and leaves nothing behind', async () => {
+    await scratch.installOld();
+
+    await expect(scratch.installAs(CANDIDATE)).rejects.toThrow(
+      new RegExp(`launch agent ${OLD} also uses port ${scratch.newConfig.port}`),
+    );
+    expect(existsSync(scratch.plistPath(CANDIDATE))).toBe(false);
+    expect(fakeLaunchd.running()).toEqual([OLD]);
+
+    await fakeLaunchd.rebootAndLogin();
+    expect(fakeLaunchd.loaded()).toEqual([OLD]);
+    expect(fakeLaunchd.isHealthy(OLD)).toBe(true);
+  }, 60_000);
+
+  it('refuses to install over a running agent that was disabled by hand', async () => {
+    await scratch.installOld();
+    fakeLaunchd.disabled.add(OLD);
+
+    await expect(scratch.installAs(CANDIDATE)).rejects.toThrow(
+      new RegExp(`launch agent ${OLD} also uses port`),
+    );
+    expect(existsSync(scratch.plistPath(CANDIDATE))).toBe(false);
+  }, 60_000);
+
+  it('refuses to install the old label again while the new agent can start', async () => {
+    await scratch.installOld();
+    await scratch.cutover();
+    fakeLaunchd.bootout(NEW);
+
+    await expect(scratch.installAs(OLD, true)).rejects.toThrow(
+      new RegExp(`launch agent ${NEW} also uses port`),
+    );
+
+    await fakeLaunchd.rebootAndLogin();
+    expect(fakeLaunchd.loaded()).toEqual([NEW]);
+  }, 60_000);
+
+  it('disables a new label whose failed install cannot be proven stopped', async () => {
+    // A daemon started from a shell holds the port, so the agent never
+    // becomes healthy and the port never becomes free.
+    await fakeLaunchd.runByHand(scratch.newConfig.port);
+
+    await expect(scratch.installAs(CANDIDATE)).rejects.toThrow(/install rollback failed/);
+    expect(fakeLaunchd.disabled.has(CANDIDATE)).toBe(true);
+
+    await fakeLaunchd.rebootAndLogin();
+    expect(fakeLaunchd.loaded()).toEqual([]);
+  }, 60_000);
+});

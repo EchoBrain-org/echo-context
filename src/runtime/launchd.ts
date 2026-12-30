@@ -2,6 +2,7 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   unlinkSync,
@@ -594,6 +595,33 @@ function launchdAgentIsDisabled(label: string): boolean {
   );
 }
 
+/** Refuse while another agent of this package names the same port and can
+ * start at login or is running now: whichever launchd loads first takes the
+ * port, and the commands here manage only the labels they are given. */
+function assertNoOtherAgentOnPort(port: number, managed: readonly string[]): void {
+  const folder = join(homedir(), 'Library', 'LaunchAgents');
+  if (!existsSync(folder)) return;
+  for (const file of readdirSync(folder).sort()) {
+    if (!file.endsWith('.plist')) continue;
+    const raw = readFileSync(join(folder, file), 'utf8');
+    const label = /<key>Label<\/key>\s*<string>([^<]+)<\/string>/.exec(raw)?.[1];
+    if (
+      label === undefined ||
+      managed.includes(label) ||
+      !new RegExp(`<key>ECHO_CONTEXT_PORT</key>\\s*<string>${port}</string>`).test(raw)
+    ) {
+      continue;
+    }
+    if (!launchdAgentIsDisabled(label) || serviceIsRunning(label)) {
+      const target = `${launchDomain()}/${label}`;
+      throw new Error(
+        `launch agent ${label} also uses port ${port} and can start; ` +
+          `stop and disable it first: launchctl bootout ${target}; launchctl disable ${target}`,
+      );
+    }
+  }
+}
+
 async function ensureLaunchdAgentStarted(
   label: string,
   plistPath: string,
@@ -1048,6 +1076,14 @@ async function installLaunchdAgentUnlocked(
     } catch (recoveryErr) {
       recoveryErrors.push(`candidate bootout: ${errorMessage(recoveryErr)}`);
     }
+    if (!candidateStopped && previousPlist === null) {
+      // Its plist stays on disk, so it would start at the next login.
+      try {
+        disableLaunchdAgent(label);
+      } catch (recoveryErr) {
+        recoveryErrors.push(`candidate disable: ${errorMessage(recoveryErr)}`);
+      }
+    }
     if (candidateStopped) {
       try {
         if (previousPlist !== null) {
@@ -1104,6 +1140,7 @@ export async function installLaunchdAgent(
           `stop and disable it first: launchctl bootout ${target}; launchctl disable ${target}`,
       );
     }
+    assertNoOtherAgentOnPort(options.config.port, [label]);
     const installed = await installLaunchdAgentUnlocked(options);
     if (supersedes !== undefined) {
       writeAuthorityReceipt(options.config.home, {
@@ -1394,6 +1431,7 @@ async function cutoverLaunchdAgentUnlocked(
   if (resolve(options.legacyDbPath) === resolve(options.config.dbPath)) {
     throw new Error('legacy and next database paths must differ');
   }
+  assertNoOtherAgentOnPort(options.config.port, [nextLabel, options.legacyLabel]);
   assertContextDatabase(options.config.dbPath);
   const artifact = verifyExpectedArtifact(
     options.cliPath,

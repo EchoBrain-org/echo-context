@@ -107,6 +107,9 @@ export interface ScratchHome {
   readonly newConfig: ContextRuntimeConfig;
   installOld: () => Promise<unknown>;
   installNew: () => Promise<unknown>;
+  /** Install the new version's agent under another label, same port. */
+  installAs: (label: string, replace?: boolean) => Promise<unknown>;
+  plistPath: (label: string) => string;
   cutover: (replace?: boolean) => Promise<unknown>;
   rollback: () => ReturnType<typeof rollbackLaunchdCutover>;
   recover: () => ReturnType<typeof recoverLaunchdAuthority>;
@@ -183,6 +186,8 @@ export function useScratchHome(deadlineMs: number): ScratchHome {
     },
     installOld: () => install(OLD, oldConfig, false),
     installNew: () => install(NEW, newConfig, true),
+    installAs: (label, replace = false) => install(label, newConfig, replace),
+    plistPath: (label) => join(home, 'Library', 'LaunchAgents', `${label}.plist`),
     cutover: (replace = false) =>
       cutoverLaunchdAgent({
         ...ARTIFACT,
