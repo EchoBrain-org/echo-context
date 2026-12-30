@@ -19,7 +19,7 @@ import { normalizeEvent } from "../../src/context-adapters/normalization.js";
 import { waitForNewTurns } from "../../src/mcp/tools/wait-for-new-turns.js";
 import { projectLogicalTurns } from "../../src/normalize/logical-turns.js";
 import type { CaptureEvent, EventId } from "../../src/storage/interface.js";
-import { MemoryStorage } from "../../src/storage/memory.js";
+import { TestStorage } from "../fixtures/storage.js";
 import {
   resetAllowlist,
   restoreFsPaths,
@@ -29,7 +29,7 @@ import { tmpDir } from "../fixtures/jsonl.js";
 import { captureStdout } from "../fixtures/stdout.js";
 
 /** A waiter per source, polling after every append. */
-class WaitedStorage extends MemoryStorage {
+class WaitedStorage extends TestStorage {
   readonly handed = new Set<string>();
   /** Events stamped no later than the event stored before them from their file. */
   readonly outOfOrder: string[] = [];
@@ -51,7 +51,7 @@ class WaitedStorage extends MemoryStorage {
 
   override async append(
     event: Omit<CaptureEvent, "id">,
-    options?: Parameters<MemoryStorage["append"]>[1],
+    options?: Parameters<TestStorage["append"]>[1],
   ): Promise<EventId> {
     const id = await super.append(event, options);
     const at = Date.parse(event.timestamp);
@@ -460,7 +460,7 @@ describe("the segment design", () => {
       transcripts: claudeTranscripts,
       file: (run: string, name = `${S1}.jsonl`) =>
         join(dir, run, ".claude/projects/my-proj", name),
-      start: (storage: MemoryStorage, run: string) =>
+      start: (storage: TestStorage, run: string) =>
         startClaudeCodeExtractor(storage, {
           projectsPrefix: `${join(dir, run, ".claude/projects")}/`,
         }),
@@ -474,7 +474,7 @@ describe("the segment design", () => {
           ".codex/sessions/2026/07/20",
           name ?? "rollout-2026-07-20T10-00-00-FIRST.jsonl",
         ),
-      start: (storage: MemoryStorage, run: string) =>
+      start: (storage: TestStorage, run: string) =>
         startCodexExtractor(storage, {
           sessionsPrefix: `${join(dir, run, ".codex/sessions")}/`,
         }),

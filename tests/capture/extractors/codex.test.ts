@@ -24,7 +24,7 @@ import {
 } from "../../../src/capture/extractors/_shared.js";
 import { projectLogicalTurns } from "../../../src/normalize/logical-turns.js";
 import type { CaptureEvent, EventId } from "../../../src/storage/interface.js";
-import { MemoryStorage } from "../../../src/storage/memory.js";
+import { TestStorage } from "../../fixtures/storage.js";
 import {
   resetAllowlist,
   restoreFsPaths,
@@ -41,7 +41,7 @@ import { expectExactRawJsonlFragments } from "../../fixtures/raw-jsonl-fragments
 
 /** Storage whose append throws once for the event whose content contains the
  *  marker — simulates a mid-batch storage failure inside handleJsonlChange. */
-class MidBatchFailingStorage extends MemoryStorage {
+class MidBatchFailingStorage extends TestStorage {
   private failedOnce = false;
 
   constructor(private readonly failContentMarker: string) {
@@ -60,7 +60,7 @@ class MidBatchFailingStorage extends MemoryStorage {
 /** Rewrites the source after its parsed-page proof has passed but before the
  * candidate append completes. Keeping the rewrite inside append makes the
  * otherwise tiny validation/storage TOCTOU window deterministic. */
-class SameInodeRewriteDuringAppendStorage extends MemoryStorage {
+class SameInodeRewriteDuringAppendStorage extends TestStorage {
   private rewritten = false;
 
   constructor(
@@ -72,7 +72,7 @@ class SameInodeRewriteDuringAppendStorage extends MemoryStorage {
 
   override async append(
     event: Omit<CaptureEvent, "id">,
-    options?: Parameters<MemoryStorage["append"]>[1],
+    options?: Parameters<TestStorage["append"]>[1],
   ): Promise<EventId> {
     if (!this.rewritten) {
       this.rewritten = true;
@@ -85,7 +85,7 @@ class SameInodeRewriteDuringAppendStorage extends MemoryStorage {
 /** Combines a rewrite with an ordinary storage failure on turn two. The
  * extractor must prefer the source-change signal, rewind the whole parsed
  * page, and retry under a new generation. */
-class SameInodeRewriteAndFailStorage extends MemoryStorage {
+class SameInodeRewriteAndFailStorage extends TestStorage {
   private appendCount = 0;
 
   constructor(
@@ -97,7 +97,7 @@ class SameInodeRewriteAndFailStorage extends MemoryStorage {
 
   override async append(
     event: Omit<CaptureEvent, "id">,
-    options?: Parameters<MemoryStorage["append"]>[1],
+    options?: Parameters<TestStorage["append"]>[1],
   ): Promise<EventId> {
     this.appendCount += 1;
     if (this.appendCount === 2) {
@@ -110,7 +110,7 @@ class SameInodeRewriteAndFailStorage extends MemoryStorage {
 
 /** Persists a candidate and then throws before its per-turn checkpoint. This
  * models a process dying in the append-to-checkpoint crash window. */
-class AppendThenFailStorage extends MemoryStorage {
+class AppendThenFailStorage extends TestStorage {
   private failing = true;
 
   constructor(private readonly marker: string) {
@@ -123,7 +123,7 @@ class AppendThenFailStorage extends MemoryStorage {
 
   override async append(
     event: Omit<CaptureEvent, "id">,
-    options?: Parameters<MemoryStorage["append"]>[1],
+    options?: Parameters<TestStorage["append"]>[1],
   ): Promise<EventId> {
     const id = await super.append(event, options);
     if (this.failing && event.content.includes(this.marker)) {
@@ -136,7 +136,7 @@ class AppendThenFailStorage extends MemoryStorage {
 /** Accepts one event, appends only beyond the parsed page, then reports the
  * transient source-change signal a snapshot check would produce if it raced
  * that append between its two stats. */
-class BenignAppendThenSignalStorage extends MemoryStorage {
+class BenignAppendThenSignalStorage extends TestStorage {
   private signaled = false;
 
   constructor(
@@ -148,7 +148,7 @@ class BenignAppendThenSignalStorage extends MemoryStorage {
 
   override async append(
     event: Omit<CaptureEvent, "id">,
-    options?: Parameters<MemoryStorage["append"]>[1],
+    options?: Parameters<TestStorage["append"]>[1],
   ): Promise<EventId> {
     const id = await super.append(event, options);
     if (!this.signaled) {
@@ -163,7 +163,7 @@ class BenignAppendThenSignalStorage extends MemoryStorage {
 /** Rewrites only the unread suffix immediately after turn zero's checkpoint
  * reaches storage. The wrapper's post-save prefix check succeeds; the next
  * turn's wider proof then forces recovery from the latest durable boundary. */
-class RewriteAfterFirstTurnCheckpointStorage extends MemoryStorage {
+class RewriteAfterFirstTurnCheckpointStorage extends TestStorage {
   private rewritten = false;
 
   constructor(
@@ -174,7 +174,7 @@ class RewriteAfterFirstTurnCheckpointStorage extends MemoryStorage {
   }
 
   override async upsertCaptureCheckpoint(
-    input: Parameters<MemoryStorage["upsertCaptureCheckpoint"]>[0],
+    input: Parameters<TestStorage["upsertCaptureCheckpoint"]>[0],
   ) {
     const checkpoint = await super.upsertCaptureCheckpoint(input);
     if (
@@ -2680,7 +2680,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
   let dir: string;
   let sessionsPrefix: string;
   let path: string;
-  let storage: MemoryStorage;
+  let storage: TestStorage;
   let handle: CodexExtractorHandle | null = null;
   let originalFsPaths: string[];
   let captured: ReturnType<typeof captureStdout>;
@@ -2694,7 +2694,7 @@ describe("startCodexExtractor (lifecycle + integration)", () => {
       sessionsPrefix,
       "2026/05/01/rollout-2026-05-01T10-00-00-019de2b0-6551-7682-a51b-2affaa0a7bbf.jsonl",
     );
-    storage = new MemoryStorage();
+    storage = new TestStorage();
     captured = captureStdout();
     (CAPTURED_SOURCES.fs_paths as unknown as string[]).push(sessionsPrefix);
   });

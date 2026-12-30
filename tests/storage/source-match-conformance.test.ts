@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { CaptureEvent, Storage } from '../../src/storage/interface.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import type { CaptureEvent } from '../../src/storage/interface.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 
 function eventInput(overrides: Partial<Omit<CaptureEvent, 'id'>> = {}): Omit<CaptureEvent, 'id'> {
@@ -12,22 +11,15 @@ function eventInput(overrides: Partial<Omit<CaptureEvent, 'id'>> = {}): Omit<Cap
   };
 }
 
-// The same table of source / source_prefix cases runs against both storage
-// adapters. MemoryStorage's normalization semantics are the contract.
-const backends = [
-  { name: 'MemoryStorage', create: (): Storage => new MemoryStorage() },
-  { name: 'SqliteStorage', create: (): Storage => new SqliteStorage(':memory:') },
-];
-
-describe.each(backends)('source matching conformance — $name', ({ create }) => {
-  let store: Storage;
+describe('source matching', () => {
+  let store: SqliteStorage;
 
   beforeEach(() => {
-    store = create();
+    store = new SqliteStorage(':memory:');
   });
 
   afterEach(() => {
-    if (store instanceof SqliteStorage) store.close();
+    store.close();
   });
 
   it('rejects source + source_prefix together (mutually exclusive by contract)', async () => {
@@ -64,7 +56,7 @@ describe.each(backends)('source matching conformance — $name', ({ create }) =>
   });
 
   describe('rows of one app', () => {
-    it('tells every historical app by its source in both adapters', async () => {
+    it('tells every historical app by its source', async () => {
       const cases = [
         ['cursor', 'fs:/home/Library/Application Support/Cursor/session.jsonl'],
         ['claude_code', 'fs:/home/.claude/projects/session.jsonl'],
@@ -231,7 +223,7 @@ describe.each(backends)('source matching conformance — $name', ({ create }) =>
     });
   });
 
-  describe('canonical inputs (regression anchors — already pass on both adapters)', () => {
+  describe('canonical inputs', () => {
     it('exact non-path-like source match stays exact', async () => {
       await store.append(eventInput({ source: 'fs:cursor', content: 'cur' }));
       await store.append(

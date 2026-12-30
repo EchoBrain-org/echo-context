@@ -6,7 +6,7 @@ import {
   SEARCH_SCAN_PAGE_ROWS,
   searchMemories,
 } from '../../src/mcp/tools/search-memories.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 import {
   STORAGE_MAX_SCANNED_ROWS,
@@ -18,7 +18,7 @@ function timestampForRank(rank: number): string {
   return new Date(Date.UTC(2026, 0, 2, 0, 0, 0) - rank * 1_000).toISOString();
 }
 
-async function seedByteBoundaryPage(storage: MemoryStorage): Promise<{
+async function seedByteBoundaryPage(storage: TestStorage): Promise<{
   ids: string[];
   needleId: string;
 }> {
@@ -51,7 +51,7 @@ describe('search_memories bounded storage scan', () => {
   });
 
   it('finds a sparse match through keyset pages and gives every storage read a row limit', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     for (let rank = 0; rank < 300; rank += 1) {
       await storage.append({
         source: `fs:${homedir()}/.codex/sessions/session.jsonl`,
@@ -72,7 +72,7 @@ describe('search_memories bounded storage scan', () => {
   });
 
   it('scans a long range to its end in one call, one row-limited page at a time', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     const fullPages = 20;
     const total = SEARCH_SCAN_PAGE_ROWS * fullPages + 25;
     for (let rank = 0; rank < total; rank += 1) {
@@ -99,7 +99,7 @@ describe('search_memories bounded storage scan', () => {
   });
 
   it('reads the same pages and keeps one result of matches, however large the limit', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     for (let rank = 0; rank < SEARCH_SCAN_PAGE_ROWS * 4; rank += 1) {
       await storage.append({
         source: 'git:/repo',
@@ -125,7 +125,7 @@ describe('search_memories bounded storage scan', () => {
   });
 
   it('finds a match behind 16 MiB of non-matching rows in one call', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     const { needleId } = await seedByteBoundaryPage(storage);
 
     const result = await searchMemories(storage, { query: 'needle', limit: 1 });
@@ -136,7 +136,7 @@ describe('search_memories bounded storage scan', () => {
   });
 
   it('resumes past an empty storage scan window within the same call', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     const needleId = await storage.append({
       source: 'git:/needle/repo',
       timestamp: timestampForRank(1),
@@ -170,7 +170,7 @@ describe('search_memories bounded storage scan', () => {
   });
 
   it('stops between pages when the request is cancelled', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     for (let rank = 0; rank < SEARCH_SCAN_PAGE_ROWS * 3; rank += 1) {
       await storage.append({
         source: 'git:/repo',
@@ -192,7 +192,7 @@ describe('search_memories bounded storage scan', () => {
   });
 
   it('hydrates storage-scan matches in bounded exact-fetch chunks', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     const ids: string[] = [];
     for (let rank = 0; rank < 101; rank += 1) {
       ids.push(
@@ -222,7 +222,7 @@ describe('search_memories bounded storage scan', () => {
   });
 
   it.each([
-    ['memory', () => new MemoryStorage()],
+    ['memory', () => new TestStorage()],
     ['sqlite', () => new SqliteStorage(':memory:')],
   ] as const)('does not load or return raw fragments (%s)', async (_name, open) => {
     const storage = open();
@@ -252,7 +252,7 @@ describe('search_memories bounded storage scan', () => {
   });
 
   it('keeps recency-only work to one limit-plus-one storage query', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     for (let rank = 0; rank < 100; rank += 1) {
       await storage.append({
         source: `fs:${homedir()}/.codex/sessions/session.jsonl`,

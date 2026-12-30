@@ -22,7 +22,7 @@ import {
   MAX_SEGMENT_TEXT_CHARS,
 } from "../../../src/capture/extractors/_shared.js";
 import type { CaptureEvent, EventId } from "../../../src/storage/interface.js";
-import { MemoryStorage } from "../../../src/storage/memory.js";
+import { TestStorage } from "../../fixtures/storage.js";
 import {
   resetAllowlist,
   restoreFsPaths,
@@ -39,7 +39,7 @@ import { expectExactRawJsonlFragments } from "../../fixtures/raw-jsonl-fragments
 
 /** Storage whose append throws once for the event whose content contains the
  *  marker — simulates a mid-batch storage failure inside handleJsonlChange. */
-class MidBatchFailingStorage extends MemoryStorage {
+class MidBatchFailingStorage extends TestStorage {
   private failedOnce = false;
 
   constructor(private readonly failContentMarker: string) {
@@ -55,7 +55,7 @@ class MidBatchFailingStorage extends MemoryStorage {
   }
 }
 
-class SameInodeRewriteDuringAppendStorage extends MemoryStorage {
+class SameInodeRewriteDuringAppendStorage extends TestStorage {
   private rewritten = false;
 
   constructor(
@@ -74,7 +74,7 @@ class SameInodeRewriteDuringAppendStorage extends MemoryStorage {
   }
 }
 
-class AppendThenFailStorage extends MemoryStorage {
+class AppendThenFailStorage extends TestStorage {
   private failing = true;
 
   constructor(private readonly marker: string) {
@@ -87,7 +87,7 @@ class AppendThenFailStorage extends MemoryStorage {
 
   override async append(
     event: Omit<CaptureEvent, "id">,
-    options?: Parameters<MemoryStorage["append"]>[1],
+    options?: Parameters<TestStorage["append"]>[1],
   ): Promise<EventId> {
     const id = await super.append(event, options);
     if (this.failing && event.content.includes(this.marker)) {
@@ -100,7 +100,7 @@ class AppendThenFailStorage extends MemoryStorage {
 /** Accepts one event, appends only beyond the parsed page, then reports the
  * transient source-change signal a snapshot check would produce if it raced
  * that append between its two stats. */
-class BenignAppendThenSignalStorage extends MemoryStorage {
+class BenignAppendThenSignalStorage extends TestStorage {
   private signaled = false;
 
   constructor(
@@ -112,7 +112,7 @@ class BenignAppendThenSignalStorage extends MemoryStorage {
 
   override async append(
     event: Omit<CaptureEvent, "id">,
-    options?: Parameters<MemoryStorage["append"]>[1],
+    options?: Parameters<TestStorage["append"]>[1],
   ): Promise<EventId> {
     const id = await super.append(event, options);
     if (!this.signaled) {
@@ -127,7 +127,7 @@ class BenignAppendThenSignalStorage extends MemoryStorage {
 /** Rewrites only the unread suffix immediately after turn zero's checkpoint
  * reaches storage. The wrapper's post-save prefix check succeeds; the next
  * turn's wider proof then forces recovery from the latest durable boundary. */
-class RewriteAfterFirstTurnCheckpointStorage extends MemoryStorage {
+class RewriteAfterFirstTurnCheckpointStorage extends TestStorage {
   private rewritten = false;
 
   constructor(
@@ -138,7 +138,7 @@ class RewriteAfterFirstTurnCheckpointStorage extends MemoryStorage {
   }
 
   override async upsertCaptureCheckpoint(
-    input: Parameters<MemoryStorage["upsertCaptureCheckpoint"]>[0],
+    input: Parameters<TestStorage["upsertCaptureCheckpoint"]>[0],
   ) {
     const checkpoint = await super.upsertCaptureCheckpoint(input);
     if (
@@ -1513,7 +1513,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
   let dir: string;
   let projectsPrefix: string;
   let projDir: string;
-  let storage: MemoryStorage;
+  let storage: TestStorage;
   let handle: ClaudeCodeExtractorHandle | null = null;
   let originalFsPaths: string[];
   let captured: ReturnType<typeof captureStdout>;
@@ -1524,7 +1524,7 @@ describe("startClaudeCodeExtractor (lifecycle + integration)", () => {
     projectsPrefix = `${dir}/projects/`;
     projDir = join(projectsPrefix, "my-proj");
     mkdirSync(projDir, { recursive: true });
-    storage = new MemoryStorage();
+    storage = new TestStorage();
     captured = captureStdout();
     (CAPTURED_SOURCES.fs_paths as unknown as string[]).push(`${dir}/`);
   });

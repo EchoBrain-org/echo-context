@@ -2,7 +2,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { startMcpServer, type McpServerHandle } from '../../../src/mcp/server.js';
-import { MemoryStorage } from '../../../src/storage/memory.js';
+import { TestStorage } from '../../fixtures/storage.js';
 import { captureStdout } from '../../fixtures/stdout.js';
 
 interface ToolContent {
@@ -41,11 +41,11 @@ async function withClient<T>(
 describe('echo_ping (item 025: outputSchema + structuredContent + readOnlyHint)', () => {
   let handle: McpServerHandle | null = null;
   let restoreStdout: () => void;
-  let store: MemoryStorage;
+  let store: TestStorage;
 
   beforeEach(() => {
     ({ restore: restoreStdout } = captureStdout());
-    store = new MemoryStorage();
+    store = new TestStorage();
   });
 
   afterEach(async () => {

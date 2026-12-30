@@ -6,7 +6,7 @@ import {
 } from '../../src/mcp/tools/find-clusters.js';
 import { getAtoms } from '../../src/mcp/tools/get-atoms.js';
 import type { Storage } from '../../src/storage/interface.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 import { buildForkStormFixture } from '../../tools/benchmark-context-topology.js';
 
 const SINCE = '2026-07-22T10:00:00.000Z';
@@ -14,7 +14,7 @@ const UNTIL = '2026-07-22T14:00:00.000Z';
 const PROJECT_ROOT = '/workspace/routing';
 
 async function appendRoutingTurn(
-  store: MemoryStorage,
+  store: TestStorage,
   input: {
     provider: 'codex' | 'claude_code';
     occurredAt: string;
@@ -167,7 +167,7 @@ describe('find_clusters grouped routing contract', () => {
   });
 
   it('groups root and child activity together without crossing provider boundaries', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await appendRoutingTurn(store, {
       provider: 'codex',
       occurredAt: '2026-07-22T10:01:00.000Z',
@@ -236,7 +236,7 @@ describe('find_clusters grouped routing contract', () => {
   });
 
   it('does not advertise a repo route when retained roots disagree', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     for (const [index, root] of ['/workspace/one', '/workspace/two'].entries()) {
       await appendRoutingTurn(store, {
         provider: 'codex',
@@ -266,7 +266,7 @@ describe('find_clusters grouped routing contract', () => {
   });
 
   it('does not advertise a repo route that disagrees with the authoritative project key', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await appendRoutingTurn(store, {
       provider: 'codex',
       occurredAt: '2026-07-22T10:01:00.000Z',
@@ -292,7 +292,7 @@ describe('find_clusters grouped routing contract', () => {
       }),
     ]);
 
-    const structurallyUnnormalized = new MemoryStorage();
+    const structurallyUnnormalized = new TestStorage();
     await appendRoutingTurn(structurallyUnnormalized, {
       provider: 'codex',
       occurredAt: '2026-07-22T10:01:00.000Z',
@@ -318,8 +318,8 @@ describe('find_clusters grouped routing contract', () => {
 
   it('paginates every group exactly once and fails closed when the snapshot changes', async () => {
     const GROUPS = 300;
-    const buildManyProjects = async (): Promise<{ store: MemoryStorage }> => {
-      const store = new MemoryStorage();
+    const buildManyProjects = async (): Promise<{ store: TestStorage }> => {
+      const store = new TestStorage();
       for (let index = 0; index < GROUPS; index += 1) {
         await appendRoutingTurn(store, {
           provider: 'codex',
@@ -452,7 +452,7 @@ describe('find_clusters grouped routing contract', () => {
   });
 
   it('pages every admitted group even when the ranked view drops turns', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     for (let index = 0; index < 510; index += 1) {
       await appendRoutingTurn(store, {
         provider: 'codex',

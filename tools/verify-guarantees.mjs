@@ -406,7 +406,7 @@ export const GUARANTEES = [
       ),
     ],
     tests: [LEDGER],
-    proof: 'SQLite storage keeps the first write when an event is replayed',
+    proof: 'storage keeps the first write when an event is replayed',
   },
   {
     id: 'ledger-conflict-updates',
@@ -422,20 +422,6 @@ export const GUARANTEES = [
     ],
     tests: [LEDGER],
     proof: 'keeps every stored row unchanged through restarts',
-  },
-  {
-    id: 'ledger-memory-storage',
-    rule: 'The in-memory storage the tests use keeps the first write too.',
-    where: README_LEDGER,
-    violation: [
-      atStart(
-        'src/storage/memory.ts',
-        'MemoryStorage.append',
-        '{ const key = $1?.dedupeKey; const at = key === undefined ? -1 : this.events.findIndex((event) => event.id === eventIdForDedupeKey(key)); if (at >= 0) this.events.splice(at, 1); }',
-      ),
-    ],
-    tests: [LEDGER],
-    proof: 'in-memory storage keeps the first write when an event is replayed',
   },
 
   // Bounded memory.
@@ -776,11 +762,6 @@ export const GUARANTEES = [
       atStart(
         SQLITE,
         'SqliteStorage.upsertCaptureCheckpoint',
-        `${ALWAYS} return { ...$0, partition: $0.partition ?? '', state: $0.state ?? {} };`,
-      ),
-      atStart(
-        'src/storage/memory.ts',
-        'MemoryStorage.upsertCaptureCheckpoint',
         `${ALWAYS} return { ...$0, partition: $0.partition ?? '', state: $0.state ?? {} };`,
       ),
     ],

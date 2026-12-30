@@ -1,7 +1,7 @@
 import { request } from 'node:http';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { startMcpServer, type McpServerHandle } from '../../src/mcp/server.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 
 interface Route {
   method: 'GET' | 'POST';
@@ -50,10 +50,10 @@ const ROUTES: Route[] = [
 
 describe('Host header validation', () => {
   let handle: McpServerHandle;
-  let storage: MemoryStorage;
+  let storage: TestStorage;
 
   beforeEach(async () => {
-    storage = new MemoryStorage();
+    storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
   });
 

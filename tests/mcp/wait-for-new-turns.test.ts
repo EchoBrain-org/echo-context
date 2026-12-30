@@ -4,7 +4,7 @@ import {
   waitForNewTurns,
   WAIT_PER_POLL_LIMIT_PER_SOURCE,
 } from '../../src/mcp/tools/wait-for-new-turns.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 import type { CaptureEvent } from '../../src/storage/interface.js';
 
@@ -43,14 +43,14 @@ describe('wait_for_new_turns — source resolution', () => {
 
 describe('wait_for_new_turns — validation', () => {
   it('rejects empty sources', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await expect(
       waitForNewTurns(store, { sources: [], since: '2026-05-09T00:00:00.000Z' }),
     ).rejects.toThrow(/non-empty/);
   });
 
   it('watches as many sources as the caller names', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const sources = Array.from({ length: 12 }, (_, i) => `fs:/x-${i}`);
     const ids: string[] = [];
     for (const [i, source] of sources.entries()) {
@@ -71,14 +71,14 @@ describe('wait_for_new_turns — validation', () => {
   });
 
   it('rejects malformed since', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await expect(
       waitForNewTurns(store, { sources: ['fs:/x'], since: 'not-a-date' }),
     ).rejects.toThrow(/ISO 8601/);
   });
 
   it('stops immediately when the caller cancels', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const controller = new AbortController();
     controller.abort(new Error('test cancellation'));
     await expect(
@@ -91,14 +91,14 @@ describe('wait_for_new_turns — validation', () => {
   });
 
   it('rejects invalid ISO calendar since', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await expect(
       waitForNewTurns(store, { sources: ['fs:/x'], since: '2026-05-99T00:00:00.000Z' }),
     ).rejects.toThrow(/wait_for_new_turns: since must be a valid ISO 8601 timestamp/);
   });
 
   it('accepts timeout=0 (no wait, immediate return)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const startMs = Date.now();
     const r = await waitForNewTurns(
       store,
@@ -115,7 +115,7 @@ describe('wait_for_new_turns — validation', () => {
 
 describe('wait_for_new_turns — happy path', () => {
   it('returns immediately when content already exists newer than `since`', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append(ev('fs:/A', '2026-05-09T10:01:00.000Z'));
     const r = await waitForNewTurns(
       store,
@@ -133,7 +133,7 @@ describe('wait_for_new_turns — happy path', () => {
   });
 
   it('STRICT-after `since`: rows AT the boundary timestamp are dropped (acceptance #3)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const boundary = '2026-05-09T10:00:00.000Z';
     await store.append(ev('fs:/A', boundary, 'boundary turn (must be dropped)'));
     await store.append(ev('fs:/A', '2026-05-09T10:00:01.000Z', 'after turn (must be kept)'));
@@ -148,7 +148,7 @@ describe('wait_for_new_turns — happy path', () => {
   });
 
   it('STRICT-after `since` with +0900 offset excludes the boundary turn', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append(ev('fs:/A', '2026-05-09T14:00:00.000Z', 'boundary turn (must be dropped)'));
     await store.append(ev('fs:/A', '2026-05-09T14:00:01.000Z', 'after turn (must be kept)'));
     const r = await waitForNewTurns(
@@ -162,7 +162,7 @@ describe('wait_for_new_turns — happy path', () => {
   });
 
   it('times out with empty turn_ids + timed_out=true when no content lands', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const r = await waitForNewTurns(
       store,
       { sources: ['fs:/A'], since: '2026-05-09T10:00:00.000Z', timeout: 0 },
@@ -174,7 +174,7 @@ describe('wait_for_new_turns — happy path', () => {
   });
 
   it('wakes when content lands during the wait (poll loop)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     setTimeout(() => {
       void store.append(ev('fs:/A', '2026-05-09T10:01:00.000Z', 'late arrival'));
     }, 30);
@@ -189,7 +189,7 @@ describe('wait_for_new_turns — happy path', () => {
   });
 
   it('source_app PREFIX match catches content under the app prefix (NOT just MRU exact-source)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append(
       ev(
         `fs:${process.env['HOME'] ?? ''}/Library/Application Support/Cursor/sess-1.vscdb`,
@@ -251,7 +251,7 @@ describe('wait_for_new_turns — logical-observation freshness', () => {
   });
 
   it('does not wake for a newly observed inherited copy of old logical work', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const since = '2026-05-09T10:00:00.000Z';
     await store.append(
       ev('fs:/fork.jsonl', '2026-05-09T10:05:00.000Z', 'copied parent turn', {
@@ -274,7 +274,7 @@ describe('wait_for_new_turns — logical-observation freshness', () => {
   });
 
   it('skips a full inherited candidate window and wakes on genuine work behind it', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const source = 'fs:/fork.jsonl';
     const baseMs = Date.parse('2026-05-09T10:00:00.000Z');
     for (let index = 1; index <= WAIT_PER_POLL_LIMIT_PER_SOURCE; index += 1) {
@@ -316,7 +316,7 @@ describe('wait_for_new_turns — logical-observation freshness', () => {
   });
 
   it('keeps legacy, unknown, and malformed observation markers wake-eligible', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const source = 'fs:/legacy.jsonl';
     const legacyId = await store.append(
       ev(source, '2026-05-09T10:01:00.000Z', 'legacy without marker'),
@@ -348,7 +348,7 @@ describe('wait_for_new_turns — logical-observation freshness', () => {
 
 describe('wait_for_new_turns — stateless (acceptance #3 — 3 parallel calls with disjoint sources)', () => {
   it('3 parallel calls with disjoint `sources[]` are independent of each other (no cross-talk)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append(ev('fs:/A', '2026-05-09T10:01:00.000Z', 'A turn'));
     await store.append(ev('fs:/B', '2026-05-09T10:02:00.000Z', 'B turn'));
     await store.append(ev('fs:/C', '2026-05-09T10:03:00.000Z', 'C turn'));
@@ -369,7 +369,7 @@ describe('wait_for_new_turns — stateless (acceptance #3 — 3 parallel calls w
   });
 
   it('a second invocation with same sources returns the same result (idempotent — no per-call state)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append(ev('fs:/A', '2026-05-09T10:01:00.000Z', 'A turn'));
     const since = '2026-05-09T10:00:00.000Z';
     const r1 = await waitForNewTurns(
@@ -388,7 +388,7 @@ describe('wait_for_new_turns — stateless (acceptance #3 — 3 parallel calls w
 
 describe('wait_for_new_turns repo_path (item 037 / AC5)', () => {
   it('AC5: baseline (no repo_path) returns all matching turns', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append({
       source: 'fs:/A',
       timestamp: '2026-05-09T10:01:00.000Z',
@@ -404,7 +404,7 @@ describe('wait_for_new_turns repo_path (item 037 / AC5)', () => {
   });
 
   it('AC5: filters per-source results by metadata.repo_root', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append({
       source: 'fs:/A',
       timestamp: '2026-05-09T10:01:00.000Z',
@@ -432,7 +432,7 @@ describe('wait_for_new_turns repo_path (item 037 / AC5)', () => {
   });
 
   it('AC5: rejects non-absolute repo_path with a clear error', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await expect(
       waitForNewTurns(
         store,
@@ -448,7 +448,7 @@ describe('wait_for_new_turns repo_path (item 037 / AC5)', () => {
   });
 
   it('AC5: trailing-slash normalises to no-slash form', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append({
       source: 'fs:/A',
       timestamp: '2026-05-09T10:01:00.000Z',
@@ -472,7 +472,7 @@ describe('wait_for_new_turns repo_path (item 037 / AC5)', () => {
 
 describe('wait_for_new_turns — AC4 IDs-only response shape', () => {
   it('(a) returned `turn_ids` carries the matched atom ids in chronological (ASC) delivery order', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const idA = await store.append({
       source: 'fs:/A',
       timestamp: '2026-05-09T10:01:00.000Z',
@@ -497,7 +497,7 @@ describe('wait_for_new_turns — AC4 IDs-only response shape', () => {
   });
 
   it('(b) no `content`, `metadata`, or `truncations` fields appear on the response', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append({
       source: 'fs:/A',
       timestamp: '2026-05-09T10:01:00.000Z',
@@ -524,7 +524,7 @@ describe('wait_for_new_turns — AC4 IDs-only response shape', () => {
   });
 
   it('(c) integration: wait → get_atoms round-trip recovers the same atom bodies a single-call wait_for_new_turns would have returned pre-038', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const idA = await store.append({
       source: 'fs:/A',
       timestamp: '2026-05-09T10:01:00.000Z',
@@ -549,7 +549,7 @@ describe('wait_for_new_turns — AC4 IDs-only response shape', () => {
 
 describe('wait_for_new_turns — Fix ⑤ lossless chaining (next_since + overflow paging)', () => {
   it('chaining-with-ingest-lag: a turn whose event-time predates the wall-clock return moment, appended after the response, is returned by the chained call', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const tsA = '2026-05-09T10:01:00.000Z';
     const idA = await store.append(ev('fs:/A', tsA, 'turn A'));
 
@@ -574,7 +574,7 @@ describe('wait_for_new_turns — Fix ⑤ lossless chaining (next_since + overflo
   });
 
   it('burst of 25: first call returns the OLDEST 20 + overflow warning; chained call returns the remaining 5', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const ids: string[] = [];
     for (let i = 1; i <= 25; i++) {
       const ts = `2026-05-09T10:00:${String(i).padStart(2, '0')}.000Z`;
@@ -602,7 +602,7 @@ describe('wait_for_new_turns — Fix ⑤ lossless chaining (next_since + overflo
   });
 
   it('timeout-empty: next_since echoes the canonicalized caller `since`, not a fresh clock value', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const r = await waitForNewTurns(
       store,
       { sources: ['fs:/A'], since: '2026-05-09T23:00:00.000+0900', timeout: 0 },
@@ -614,7 +614,7 @@ describe('wait_for_new_turns — Fix ⑤ lossless chaining (next_since + overflo
   });
 
   it('same-timestamp group at the page boundary is never split (page may exceed the cap by the tie count)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const ids: string[] = [];
     for (let i = 1; i <= 19; i++) {
       const ts = `2026-05-09T10:00:${String(i).padStart(2, '0')}.000Z`;
@@ -651,7 +651,7 @@ describe('wait_for_new_turns — Fix ⑤ lossless chaining (next_since + overflo
   // 22 of the group. A tie group that cannot be proven complete is held back
   // whole.
   it('window-truncated boundary tie group is held back whole; chaining delivers all 49 turns', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const olderIds: string[] = [];
     for (let i = 1; i <= 19; i++) {
       const ts = `2026-05-09T10:00:${String(i).padStart(2, '0')}.000Z`;
@@ -683,7 +683,7 @@ describe('wait_for_new_turns — Fix ⑤ lossless chaining (next_since + overflo
   });
 
   it('a single same-ms group larger than the per-source window is the documented lossy floor — and warns explicitly', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const tieTs = '2026-05-09T10:00:30.000Z';
     for (let i = 0; i < 45; i++) {
       await store.append(ev('fs:/A', tieTs, `giant tie member ${i}`));
@@ -707,7 +707,7 @@ describe('wait_for_new_turns — Fix ⑤ lossless chaining (next_since + overflo
 
 describe('wait_for_new_turns — timezone trap (B3): offset required + next_since clamp', () => {
   it('offset-less `since` is rejected in-process too', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await expect(
       waitForNewTurns(
         store,
@@ -718,7 +718,7 @@ describe('wait_for_new_turns — timezone trap (B3): offset required + next_sinc
   });
 
   it('timed-out echo of a future `since` is clamped to server now with a warning', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const fixedNow = new Date('2026-07-28T12:00:00.000Z');
     const r = await waitForNewTurns(
       store,
@@ -731,7 +731,7 @@ describe('wait_for_new_turns — timezone trap (B3): offset required + next_sinc
   });
 
   it('a returned turn timestamped beyond server now clamps next_since too', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append(ev('fs:/A', '2026-07-28T14:00:00.000Z', 'clock-skewed turn'));
     const fixedNow = new Date('2026-07-28T12:00:00.000Z');
     const r = await waitForNewTurns(
@@ -745,7 +745,7 @@ describe('wait_for_new_turns — timezone trap (B3): offset required + next_sinc
   });
 
   it('past-since behavior is unchanged: no clamp warning, next_since still echoes since', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const r = await waitForNewTurns(
       store,
       { sources: ['fs:/A'], since: '2026-05-09T10:00:00.000Z', timeout: 0 },

@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { gate } from '../../src/capture/gate.js';
 import { processCandidate } from '../../src/capture/pipeline.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 import { PACKAGE_SMOKE_CAPTURE } from '../../tools/package-smoke-fixture.mjs';
 
 describe('package smoke failure reporting', () => {
@@ -14,7 +14,7 @@ describe('package smoke failure reporting', () => {
       accepted: true,
       reason: 'allowlisted',
     });
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     await expect(
       processCandidate(PACKAGE_SMOKE_CAPTURE, storage),
     ).resolves.toMatchObject({

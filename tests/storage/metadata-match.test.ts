@@ -1,35 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { CaptureEvent, Storage } from '../../src/storage/interface.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import type { CaptureEvent } from '../../src/storage/interface.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 
-interface Adapter {
-  name: string;
-  create: () => Storage;
-  close?: (store: Storage) => void;
-}
-
-const ADAPTERS: Adapter[] = [
-  {
-    name: 'MemoryStorage',
-    create: () => new MemoryStorage(),
-  },
-  {
-    name: 'SqliteStorage',
-    create: () => new SqliteStorage(':memory:'),
-    close: (s) => (s as SqliteStorage).close(),
-  },
-];
-
-describe.each(ADAPTERS)('QueryFilter.metadata_match parity ($name)', ({ create, close }) => {
-  let store: Storage;
+describe('QueryFilter.metadata_match', () => {
+  let store: SqliteStorage;
 
   beforeEach(() => {
-    store = create();
+    store = new SqliteStorage(':memory:');
   });
 
   afterEach(() => {
-    close?.(store);
+    store.close();
   });
 
   async function seed(events: ReadonlyArray<Omit<CaptureEvent, 'id'>>): Promise<void> {

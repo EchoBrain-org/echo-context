@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Storage } from '../../src/storage/interface.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 import { waitFor } from '../fixtures/jsonl.js';
 import { captureOutput } from '../fixtures/output.js';
@@ -48,11 +47,8 @@ describe('the event ledger is append-only', () => {
     return store;
   };
 
-  it.each([
-    ['SQLite', () => open(new SqliteStorage(sqlitePath()))],
-    ['in-memory', () => open(new MemoryStorage())],
-  ])('%s storage keeps the first write when an event is replayed', async (_name, create) => {
-    const store = create();
+  it('storage keeps the first write when an event is replayed', async () => {
+    const store = open(new SqliteStorage(sqlitePath()));
 
     const id = await store.append(first, { dedupeKey: 'turn-1' });
     const other = await store.append({ ...first, content: 'another turn' }, { dedupeKey: 'turn-2' });

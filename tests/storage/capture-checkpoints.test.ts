@@ -16,7 +16,6 @@ import type {
   CaptureCheckpointInput,
   Storage,
 } from "../../src/storage/interface.js";
-import { MemoryStorage } from "../../src/storage/memory.js";
 import { loadMigrations } from "../../src/storage/migrate.js";
 import { SqliteStorage } from "../../src/storage/sqlite.js";
 
@@ -184,11 +183,6 @@ function checkpointContract(name: string, create: () => StorageHarness): void {
     });
   });
 }
-
-checkpointContract("MemoryStorage", () => ({
-  storage: new MemoryStorage(),
-  close: () => undefined,
-}));
 
 checkpointContract("SqliteStorage", () => {
   const storage = new SqliteStorage(":memory:");

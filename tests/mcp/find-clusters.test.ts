@@ -3,7 +3,7 @@ import { RESULT_BYTE_CEILING } from '../../src/mcp/wire-shape/caps.js';
 import {
   findClusters,
 } from '../../src/mcp/tools/find-clusters.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 import { normalizeEvent } from '../../src/context-adapters/normalization.js';
 import { buildRecentWorkContext } from '../../src/trace/index.js';
 import type { CaptureEvent } from '../../src/storage/interface.js';
@@ -50,7 +50,7 @@ describe('find_clusters', () => {
   it('returns FULL atom_ids per cluster — fails the skeleton-wire 50-cap when cluster size > 50 (the load-bearing fix)', async () => {
     // All atoms share one file artifact within the cluster-gap window, so they
     // form one cluster.
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const sharedFile = `${PROJECT_ECHO}/src/big.ts`;
     const N = 75;
     for (let i = 0; i < N; i++) {
@@ -71,7 +71,7 @@ describe('find_clusters', () => {
   });
 
   it('graph-membership equality with the un-clipped trace builder (acceptance #1)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const fileA = `${PROJECT_ECHO}/src/a.ts`;
     const fileB = `${PROJECT_ECHO}/src/b.ts`;
     for (let i = 0; i < 5; i++) {
@@ -124,7 +124,7 @@ describe('find_clusters', () => {
   });
 
   it('cost target — < 10k chars envelope on a 24h-lookback, multi-cluster fixture', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const baseHour = 10;
     for (let cluster = 0; cluster < 5; cluster++) {
       const file = `${PROJECT_ECHO}/src/feature_${cluster}.ts`;
@@ -149,7 +149,7 @@ describe('find_clusters', () => {
   });
 
   it('result_caps mirrors the trace builder truncation summary (renamed from `truncation`)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const file = `${PROJECT_ECHO}/src/y.ts`;
     for (let i = 0; i < 8; i++) {
       await store.append(
@@ -170,7 +170,7 @@ describe('find_clusters', () => {
   });
 
   it('does not invent labels from opaque conversation UUIDs', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const sessionId = '11111111-2222-3333-4444-555555555555';
     for (let i = 0; i < 2; i++) {
       await store.append({
@@ -194,7 +194,7 @@ describe('find_clusters', () => {
   });
 
   it('a large cluster carries its full ID list and every open-loop hint', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const sharedFile = `${PROJECT_ECHO}/src/giant.ts`;
     const startMs = Date.parse('2026-05-09T10:00:00.000Z');
     const N = 510;
@@ -231,7 +231,7 @@ describe('find_clusters', () => {
   });
 
   it('leaves out whole lowest-ranked clusters when the response exceeds the ceiling, and says so', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const CLUSTERS = 60;
     const ATOMS_PER_CLUSTER = 15;
     for (let cluster = 0; cluster < CLUSTERS; cluster++) {
@@ -270,7 +270,7 @@ describe('find_clusters', () => {
   });
 
   it('a cluster larger than one result is left out with a pointer to group_by, which pages every ID', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const sharedFile = `${PROJECT_ECHO}/src/over-ceiling.ts`;
     const startMs = Date.parse('2026-05-09T10:00:00.000Z');
     const N = 900;
@@ -302,7 +302,7 @@ describe('find_clusters', () => {
   });
 
   it('AC4: repo_path passes through to recent_work_context and scopes the candidate set', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const targetRepo = '/Users/x/Desktop/Project_echo';
     const otherRepo = '/Users/x/Desktop/Other';
     const targetFile = `${targetRepo}/src/a.ts`;
@@ -349,7 +349,7 @@ describe('find_clusters', () => {
   });
 
   it('AC4: query.repo_path is null in baseline (no repo_path passed)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const r = await findClusters(store, {
       since: '2026-05-09T09:00:00.000Z',
       until: '2026-05-09T12:00:00.000Z',
@@ -358,7 +358,7 @@ describe('find_clusters', () => {
   });
 
   it('AC4: trailing-slash repo_path normalises to no-slash form', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const targetRepo = '/Users/x/Project_echo';
     for (let i = 0; i < 2; i++) {
       const ts = `2026-05-09T10:${(i * 5).toString().padStart(2, '0')}:00.000Z`;
@@ -388,7 +388,7 @@ describe('find_clusters', () => {
 
 describe('Item 038 / AC3 — find_clusters({repo_path}) inherits 037 forwarding', () => {
   it('cross-source scopes by metadata.repo_root through the new internal engine', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const repoA = PROJECT_ECHO;
     const repoB = '/Users/redacted/Desktop/Other_repo';
     for (let i = 0; i < 3; i++) {
@@ -422,8 +422,8 @@ describe('Item 038 / AC3 — find_clusters({repo_path}) inherits 037 forwarding'
 describe('find_clusters — cluster engine contract', () => {
   const file = `${PROJECT_ECHO}/src/gap.ts`;
 
-  async function sixHoursApart(): Promise<MemoryStorage> {
-    const store = new MemoryStorage();
+  async function sixHoursApart(): Promise<TestStorage> {
+    const store = new TestStorage();
     await store.append(claudeCodeTurn(1, file, '2026-05-09T02:00:00.000Z'));
     await store.append(claudeCodeTurn(2, file, '2026-05-09T08:00:00.000Z'));
     return store;
@@ -450,12 +450,12 @@ describe('find_clusters — cluster engine contract', () => {
 
   it('rejects a relative repo_path', async () => {
     await expect(
-      findClusters(new MemoryStorage(), { repo_path: 'Desktop/Project_echo' }),
+      findClusters(new TestStorage(), { repo_path: 'Desktop/Project_echo' }),
     ).rejects.toThrow(/repo_path/);
   });
 
   it('rejects offset-less timestamps and accepts explicit offsets', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await expect(
       findClusters(store, { since: '2026-05-09T00:00:00', until: '2026-05-10T00:00:00.000Z' }),
     ).rejects.toThrow(/since must be a valid ISO 8601 timestamp with an explicit offset/);
@@ -470,7 +470,7 @@ describe('find_clusters — cluster engine contract', () => {
   });
 
   it('counts every source in the window', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     for (let i = 0; i < 3; i++) {
       await store.append(claudeCodeTurn(i, file, `2026-05-09T10:0${i}:00.000Z`));
     }
@@ -485,7 +485,7 @@ describe('find_clusters — cluster engine contract', () => {
   it('keeps raw file-watcher events from crowding turns out of the retained input', async () => {
     // More newer raw events than the retained-observation cap admits. If they were not
     // excluded at the query, the three older turns would never be read.
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     for (let i = 0; i < 3; i++) {
       await store.append(claudeCodeTurn(i, file, `2026-05-09T10:0${i}:00.000Z`));
     }

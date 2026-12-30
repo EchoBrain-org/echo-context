@@ -8,7 +8,7 @@ import {
   type SearchResult,
 } from '../../../src/mcp/tools/search-memories.js';
 import { startMcpServer, type McpServerHandle } from '../../../src/mcp/server.js';
-import { MemoryStorage } from '../../../src/storage/memory.js';
+import { TestStorage } from '../../fixtures/storage.js';
 import type { CaptureEvent } from '../../../src/storage/interface.js';
 import { captureStdout } from '../../fixtures/stdout.js';
 
@@ -34,7 +34,7 @@ async function withClient<T>(url: string, fn: (client: Client) => Promise<T>): P
 }
 
 // 3 cursor-chat + 3 claude-code + 2 git events, with varied timestamps and content.
-async function seedFixtureEvents(store: MemoryStorage): Promise<void> {
+async function seedFixtureEvents(store: TestStorage): Promise<void> {
   const events: Omit<CaptureEvent, 'id'>[] = [
     {
       source: 'cursor-chat:workspace-a',
@@ -85,10 +85,10 @@ async function seedFixtureEvents(store: MemoryStorage): Promise<void> {
 }
 
 describe('searchMemories (pure handler)', () => {
-  let store: MemoryStorage;
+  let store: TestStorage;
 
   beforeEach(async () => {
-    store = new MemoryStorage();
+    store = new TestStorage();
     await seedFixtureEvents(store);
   });
 
@@ -210,7 +210,7 @@ describe('searchMemories (pure handler)', () => {
   });
 
   it('filter-before-slice: out-of-overfetch substring match is still returned (item 022 Bug D)', async () => {
-    const fresh = new MemoryStorage();
+    const fresh = new TestStorage();
     // 30 events; the 25th-newest carries a unique substring, so the content
     // filter must run before the slice.
     for (let i = 0; i < 30; i++) {
@@ -237,7 +237,7 @@ describe('searchMemories (pure handler)', () => {
   });
 
   it('recency-only path returns DESC top-N regardless of fixture size', async () => {
-    const big = new MemoryStorage();
+    const big = new TestStorage();
     for (let i = 0; i < 250; i++) {
       const ts = new Date(Date.UTC(2026, 0, 1, 0, i, 0)).toISOString();
       await big.append({
@@ -253,7 +253,7 @@ describe('searchMemories (pure handler)', () => {
   });
 
   it('a limit above 50 pages through every match with query and without', async () => {
-    const big = new MemoryStorage();
+    const big = new TestStorage();
     for (let i = 0; i < 250; i++) {
       await big.append({
         source: 'git:bulk',
@@ -286,7 +286,7 @@ describe('searchMemories (pure handler)', () => {
 
 describe('searchMemories — matches come back as stored', () => {
   it('a short turn is returned verbatim with no bytes_elided field', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append({
       source: 'fs:tiny',
       timestamp: '2026-05-08T22:00:00.000Z',
@@ -300,7 +300,7 @@ describe('searchMemories — matches come back as stored', () => {
   });
 
   it('a turn that fits one result is returned whole', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const big = 'HEAD_SENTINEL_' + 'a'.repeat(70_000) + '_TAIL_SENTINEL';
     await store.append({
       source: 'fs:big.jsonl',
@@ -318,7 +318,7 @@ describe('searchMemories — matches come back as stored', () => {
   });
 
   it('one match with a ~300 KB tool output in metadata.tool_calls comes back as a stub under the ceiling', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const id = await store.append({
       source: 'fs:build.jsonl',
       timestamp: '2026-05-08T22:00:00.000Z',
@@ -355,7 +355,7 @@ describe('searchMemories — matches come back as stored', () => {
   });
 
   it('a turn larger than one result comes back as an identity stub that get_atoms can hydrate', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const id = await store.append({
       source: 'fs:big.jsonl',
       timestamp: '2026-05-08T22:00:00.000Z',
@@ -381,7 +381,7 @@ describe('searchMemories — matches come back as stored', () => {
   });
 
   it('every page stays under the result ceiling on a 10× ~100KB-match fixture, and the cursor reaches all ten (the 15:54 PDT failure mode)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     for (let i = 0; i < 10; i++) {
       await store.append({
         source: `fs:codex-${i}.jsonl`,
@@ -408,7 +408,7 @@ describe('searchMemories — matches come back as stored', () => {
   });
 
   it('returns tool_calls and every metadata key as stored, paging by the result ceiling', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const toolCalls = Array.from({ length: 10 }, (_, j) => ({
       name: 'exec_command',
       args: 'a'.repeat(2_000),
@@ -452,7 +452,7 @@ describe('searchMemories — matches come back as stored', () => {
 
 describe('searchMemories — whole-response UTF-8 budget', () => {
   it('pages every emoji-heavy match exactly once when the response budget trims pages', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const ids: string[] = [];
     const timestamp = '2026-05-08T23:30:00.000Z';
     for (let i = 0; i < 50; i += 1) {
@@ -488,7 +488,7 @@ describe('searchMemories — whole-response UTF-8 budget', () => {
   });
 
   it('returns an escape-heavy source whole and bounds the echo of it', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const hugeSource = 'fs:/' + '\\"'.repeat(7_000);
     const id = await store.append({
       source: hugeSource,
@@ -513,7 +513,7 @@ describe('searchMemories — whole-response UTF-8 budget', () => {
 
 describe('searchMemories — historical raw filesystem events are excluded', () => {
   it('source_app cursor returns stored semantic atoms, not legacy raw notifications', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const HOME = process.env['HOME'] ?? '/tmp';
     const cursorPrefix = `fs:${HOME}/Library/Application Support/Cursor/`;
     const wsRoot = `${cursorPrefix}User/workspaceStorage/abc/`;
@@ -552,7 +552,7 @@ describe('searchMemories — historical raw filesystem events are excluded', () 
   });
 
   it('no source_app: fs exclusion still applies (whole-store substring search)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append({
       source: 'fs:/some/path.jsonl',
       timestamp: '2026-05-08T22:00:00.000Z',
@@ -576,7 +576,7 @@ describe('searchMemories — historical raw filesystem events are excluded', () 
 // Offset-less timestamps parse as local time; every tool rejects them.
 describe('searchMemories — warnings and timestamp offsets', () => {
   it('warnings is always present (empty when no advisories)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append({
       source: 'fs:x',
       timestamp: '2026-05-08T22:00:00.000Z',
@@ -588,7 +588,7 @@ describe('searchMemories — warnings and timestamp offsets', () => {
   });
 
   it('rejects an offset-less `since` or `until`', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await expect(searchMemories(store, { since: '2026-05-08T22:00:00' })).rejects.toThrow(
       /since must be a valid ISO 8601 timestamp with an explicit offset/,
     );
@@ -598,7 +598,7 @@ describe('searchMemories — warnings and timestamp offsets', () => {
   });
 
   it('does NOT emit when both inputs carry a TZ marker (Z, +HH:MM)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const r = await searchMemories(store, {
       since: '2026-05-08T22:00:00.000Z',
       until: '2026-05-08T23:00:00+00:00',
@@ -610,11 +610,11 @@ describe('searchMemories — warnings and timestamp offsets', () => {
 describe('search_memories (end-to-end via MCP server)', () => {
   let handle: McpServerHandle | null = null;
   let restoreStdout: () => void;
-  let store: MemoryStorage;
+  let store: TestStorage;
 
   beforeEach(async () => {
     ({ restore: restoreStdout } = captureStdout());
-    store = new MemoryStorage();
+    store = new TestStorage();
     await seedFixtureEvents(store);
   });
 
@@ -709,11 +709,11 @@ describe('search_memories (end-to-end via MCP server)', () => {
 describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + cursor)', () => {
   let handle: McpServerHandle | null = null;
   let restoreStdout: () => void;
-  let store: MemoryStorage;
+  let store: TestStorage;
 
   beforeEach(async () => {
     ({ restore: restoreStdout } = captureStdout());
-    store = new MemoryStorage();
+    store = new TestStorage();
     await seedFixtureEvents(store);
   });
 
@@ -767,7 +767,7 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
 
   it('source_app maps to the same matches as the equivalent FS source_prefix', async () => {
     handle = await startMcpServer(store, { port: 0 });
-    const fresh = new MemoryStorage();
+    const fresh = new TestStorage();
     const HOME = (await import('node:os')).homedir();
     const codexPrefix = `fs:${HOME}/.codex/sessions/`;
     await fresh.append({
@@ -810,7 +810,7 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
   });
 
   it("source_app='granola' maps to api:granola atoms", async () => {
-    const fresh = new MemoryStorage();
+    const fresh = new TestStorage();
     await fresh.append({
       source: 'api:granola',
       timestamp: '2026-06-21T10:00:00.000Z',
@@ -844,7 +844,7 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
   });
 
   it('metadata_match supports scalar equality and array membership for Granola signals', async () => {
-    const fresh = new MemoryStorage();
+    const fresh = new TestStorage();
     const oldDecisionId = await fresh.append({
       source: 'derived:granola-signals',
       timestamp: '2026-06-21T10:00:00.000Z',
@@ -921,7 +921,7 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
   });
 
   it('metadata_match granola_atom_type keeps the summary-only lane queryable', async () => {
-    const fresh = new MemoryStorage();
+    const fresh = new TestStorage();
     await fresh.append({
       source: 'api:granola',
       timestamp: '2026-06-21T10:00:00.000Z',
@@ -960,7 +960,7 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
   });
 
   it('paginates a 60-row recency-only result via next_cursor (no query)', async () => {
-    const fresh = new MemoryStorage();
+    const fresh = new TestStorage();
     for (let i = 0; i < 60; i++) {
       const ts = new Date(Date.UTC(2026, 0, 1, 0, i, 0)).toISOString();
       await fresh.append({
@@ -990,7 +990,7 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
   });
 
   it('same-millisecond ties paginate stably without skip or duplicate', async () => {
-    const fresh = new MemoryStorage();
+    const fresh = new TestStorage();
     const ts = '2026-05-08T12:00:00.000Z';
     for (const c of ['a', 'b', 'c', 'd', 'e']) {
       await fresh.append({
@@ -1021,7 +1021,7 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
 
   it('substring-query path paginates by post-filter slice (preserves item 022 invariant)', async () => {
     // Seed 30 events; 6 contain 'needle' at recency ranks 1, 5, 12, 18, 24, 28.
-    const fresh = new MemoryStorage();
+    const fresh = new TestStorage();
     const NEEDLE_RANKS = new Set([1, 5, 12, 18, 24, 28]);
     for (let i = 0; i < 30; i++) {
       const ts = new Date(Date.UTC(2026, 0, 1, 0, 30 - i, 0)).toISOString();
@@ -1062,7 +1062,7 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
   });
 
   it('cursor + until apply both: cursor is inner page boundary, until is outer bound', async () => {
-    const fresh = new MemoryStorage();
+    const fresh = new TestStorage();
     for (let i = 0; i < 10; i++) {
       const ts = new Date(Date.UTC(2026, 0, 1, 0, i, 0)).toISOString();
       await fresh.append({
@@ -1153,7 +1153,7 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
   });
 
   it('AC3: repo_path filters results to atoms whose metadata.repo_root matches', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append({
       source: 'fs:/cursor/a',
       timestamp: '2026-05-10T10:00:00.000Z',
@@ -1179,7 +1179,7 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
   });
 
   it('AC3: query_echo.repo_path is null when not passed (baseline)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append({
       source: 'fs:/cursor/a',
       timestamp: '2026-05-10T10:00:00.000Z',
@@ -1190,7 +1190,7 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
   });
 
   it('AC3: repo_path joins AND with source_app', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append({
       source: `fs:${process.env['HOME']}/Library/Application Support/Cursor/sess-A`,
       timestamp: '2026-05-10T10:00:00.000Z',
@@ -1211,7 +1211,7 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
   });
 
   it('AC3: repo_path joins AND with since/until', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append({
       source: 'fs:/x',
       timestamp: '2026-05-09T10:00:00.000Z',
@@ -1233,14 +1233,14 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
   });
 
   it('AC3: rejects non-absolute repo_path with a clear error', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await expect(searchMemories(store, { repo_path: 'relative/path' })).rejects.toThrow(
       /repo_path must be absolute/,
     );
   });
 
   it('AC3: repo_path with trailing slash normalises before storage lookup', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append({
       source: 'fs:/x',
       timestamp: '2026-05-10T10:00:00.000Z',
@@ -1256,7 +1256,7 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
 
   it('substring-query path: every storage scan is row-bounded', async () => {
     const calls: Array<Record<string, unknown>> = [];
-    const inner = new MemoryStorage();
+    const inner = new TestStorage();
     for (let i = 0; i < 30; i++) {
       const ts = new Date(Date.UTC(2026, 0, 1, 0, 30 - i, 0)).toISOString();
       await inner.append({
@@ -1286,12 +1286,12 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
 });
 
 describe('searchMemories — AC0 source (exact) + metadata_match', () => {
-  function seedSiblingSources(): Promise<MemoryStorage> {
-    const store = new MemoryStorage();
+  function seedSiblingSources(): Promise<TestStorage> {
+    const store = new TestStorage();
     // Two sibling sources sharing a common prefix; an exact-source filter
     // must hit only one of them, while a prefix filter hits both.
     const ts = (i: number): string => new Date(Date.UTC(2026, 4, 11, 10, i, 0)).toISOString();
-    return (async (): Promise<MemoryStorage> => {
+    return (async (): Promise<TestStorage> => {
       for (let i = 0; i < 4; i++) {
         await store.append({
           source: 'fs:/Users/x/.codex/sessions/rollout-A.jsonl',
@@ -1341,7 +1341,7 @@ describe('searchMemories — AC0 source (exact) + metadata_match', () => {
   });
 
   it('(d) `metadata_match: {composer_id: X}` filters correctly', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append({
       source: 'fs:/cursor/state.vscdb',
       timestamp: '2026-05-11T10:00:00.000Z',
@@ -1362,7 +1362,7 @@ describe('searchMemories — AC0 source (exact) + metadata_match', () => {
   });
 
   it('(e) non-whitelisted metadata_match key → isError with dynamically-interpolated whitelist message', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append({
       source: 'fs:/anything',
       timestamp: '2026-05-11T10:00:00.000Z',
@@ -1407,7 +1407,7 @@ describe('searchMemories — AC0 source (exact) + metadata_match', () => {
   });
 
   it('(h) `repo_path` + conflicting `metadata_match.repo_root` → isError', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append({
       source: 'fs:/x',
       timestamp: '2026-05-11T10:00:00.000Z',
@@ -1430,7 +1430,7 @@ describe('searchMemories — AC0 source (exact) + metadata_match', () => {
   });
 
   it('(i) `repo_path` + non-conflicting `metadata_match: {composer_id: X}` → merged correctly (both flow to storage)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append({
       source: 'fs:/cursor/state.vscdb',
       timestamp: '2026-05-11T10:00:00.000Z',
@@ -1458,7 +1458,7 @@ describe('searchMemories — AC0 source (exact) + metadata_match', () => {
   });
 
   it('(j) next_cursor pagination works with `source` exact filter (source-agnostic)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     for (let i = 0; i < 12; i++) {
       await store.append({
         source: 'fs:/x.jsonl',
@@ -1497,7 +1497,7 @@ describe('searchMemories — AC0 source (exact) + metadata_match', () => {
 
 describe('item 115 AC2 — search-memories consumes filterToCurrentSignalRuns', () => {
   it('excludes orphan signals from a failed manifest append through the tool path', async () => {
-    const fresh = new MemoryStorage();
+    const fresh = new TestStorage();
     // run-1 appended a signal atom, then the manifest append "failed" — the
     // orphan atom is referenced by no manifest.
     const orphanId = await fresh.append({

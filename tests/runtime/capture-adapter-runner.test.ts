@@ -6,7 +6,7 @@ import type {
 import type { CaptureAdapterRegistration } from '../../src/context-adapters/contracts.js';
 import { createCaptureAdapterRunner } from '../../src/runtime/capture-adapter-runner.js';
 import { HealthTracker } from '../../src/runtime/health.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 
 function healthyState(): ExtractorHealth {
   return {
@@ -61,7 +61,7 @@ describe('capture adapter runner', () => {
     ]);
     const health = new HealthTracker();
 
-    await expect(runner.start(new MemoryStorage(), health)).resolves.toBe(
+    await expect(runner.start(new TestStorage(), health)).resolves.toBe(
       false,
     );
     await runner.stop();
@@ -84,7 +84,7 @@ describe('capture adapter runner', () => {
     ]);
     const health = new HealthTracker();
 
-    await runner.start(new MemoryStorage(), health);
+    await runner.start(new TestStorage(), health);
 
     expect(order).toEqual(['start:enabled', 'caught-up:enabled']);
     expect(health.snapshot().components['disabled']).toMatchObject({
@@ -108,7 +108,7 @@ describe('capture adapter runner', () => {
       registration('source', order, { health: adapterHealth }),
     ]);
     const health = new HealthTracker({ initialStatus: 'healthy' });
-    await runner.start(new MemoryStorage(), health);
+    await runner.start(new TestStorage(), health);
     health.transition('healthy');
 
     const observed = runner.observe(health.snapshot());
@@ -141,7 +141,7 @@ describe('capture adapter runner', () => {
         },
       },
     );
-    await runner.start(new MemoryStorage(), new HealthTracker());
+    await runner.start(new TestStorage(), new HealthTracker());
 
     await runner.stop();
     await runner.stop();

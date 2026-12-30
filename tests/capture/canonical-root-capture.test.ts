@@ -34,7 +34,7 @@ import type {
   CaptureEvent,
   EventId,
 } from "../../src/storage/interface.js";
-import { MemoryStorage } from "../../src/storage/memory.js";
+import { TestStorage } from "../fixtures/storage.js";
 import {
   resetAllowlist,
   restoreFsPaths,
@@ -59,7 +59,7 @@ interface CodexLine {
   payload: Record<string, unknown>;
 }
 
-class RetargetAfterFirstAppendStorage extends MemoryStorage {
+class RetargetAfterFirstAppendStorage extends TestStorage {
   private retargeted = false;
 
   constructor(private readonly retarget: () => void) {
@@ -180,7 +180,7 @@ describe("canonical_root capture stamping", () => {
     const projectDir = join(projectsPrefix, "repo");
     mkdirSync(projectDir, { recursive: true });
     (CAPTURED_SOURCES.fs_paths as unknown as string[]).push(`${root}/`);
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     claudeHandle = await startClaudeCodeExtractor(storage, { projectsPrefix });
 
     writeJsonl(join(projectDir, "session.jsonl"), [
@@ -207,7 +207,7 @@ describe("canonical_root capture stamping", () => {
     const sessionDir = join(sessionsPrefix, "2026/06/07");
     mkdirSync(sessionDir, { recursive: true });
     (CAPTURED_SOURCES.fs_paths as unknown as string[]).push(sessionsPrefix);
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     codexHandle = await startCodexExtractor(storage, { sessionsPrefix });
 
     writeJsonl(join(sessionDir, "rollout-2026-06-07T12-00-00-demo.jsonl"), [
@@ -316,7 +316,7 @@ describe("canonical_root capture stamping", () => {
     const sessionDir = join(sessionsPrefix, "2026/06/07");
     mkdirSync(sessionDir, { recursive: true });
     (CAPTURED_SOURCES.fs_paths as unknown as string[]).push(sessionsPrefix);
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     codexHandle = await startCodexExtractor(storage, { sessionsPrefix });
 
     writeJsonl(

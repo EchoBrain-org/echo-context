@@ -3,7 +3,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { resetRecentMcpCallLogForTests } from '../../src/mcp/request-log.js';
 import { startMcpServer, type McpServerHandle } from '../../src/mcp/server.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 import { captureStdout } from '../fixtures/stdout.js';
 
 interface JsonRpcEnvelope {
@@ -91,7 +91,7 @@ describe('GET /mcp/recent-calls', () => {
   });
 
   it('logs every runtime-registered tool through the wrapper', async () => {
-    handle = await startMcpServer(new MemoryStorage(), { port: 0 });
+    handle = await startMcpServer(new TestStorage(), { port: 0 });
     const baseUrl = new URL(handle.url).origin;
     const tools = await withClient(handle.url, async (client) => client.listTools());
     const toolNames = tools.tools.map((tool) => tool.name).sort();
@@ -128,7 +128,7 @@ describe('GET /mcp/recent-calls', () => {
   }, 15_000);
 
   it('filters recent calls by status and keeps HEAD /mcp as method-not-allowed', async () => {
-    handle = await startMcpServer(new MemoryStorage(), { port: 0 });
+    handle = await startMcpServer(new TestStorage(), { port: 0 });
     const baseUrl = new URL(handle.url).origin;
 
     const head = await fetch(handle.url, { method: 'HEAD' });

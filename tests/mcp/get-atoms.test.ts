@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { getAtoms, getAtomsPage, GET_ATOMS_MAX_IDS } from '../../src/mcp/tools/get-atoms.js';
 import { RESULT_BYTE_CEILING } from '../../src/mcp/wire-shape/caps.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 import type { CaptureEvent } from '../../src/storage/interface.js';
 
 function evShape(
@@ -22,7 +22,7 @@ const PAGE_FILLING_BODY = 'b'.repeat(16_000);
 
 describe('get_atoms', () => {
   it('returns atoms in REQUESTED ORDER, regardless of insertion order', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const id1 = await store.append(evShape(1));
     const id2 = await store.append(evShape(2));
     const id3 = await store.append(evShape(3));
@@ -34,7 +34,7 @@ describe('get_atoms', () => {
   });
 
   it('missing IDs are reported in atoms_missing_ids (in requested order)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const id1 = await store.append(evShape(1));
     const fakeId = '00000000-0000-0000-0000-000000000000';
 
@@ -45,7 +45,7 @@ describe('get_atoms', () => {
   });
 
   it('a turn that fits one result is verbatim, alone or first on a shared page', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const body = 'v'.repeat(70_000);
     const id = await store.append(evShape(1, { content: body }));
     const other = await store.append(evShape(2));
@@ -60,7 +60,7 @@ describe('get_atoms', () => {
   });
 
   it('a single turn larger than one result stays clipped, bounded, and points at its source', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const id = await store.append(evShape(1, { content: 'w'.repeat(200_000) }));
 
     const solo = await getAtoms(store, { atom_ids: [id] });
@@ -82,7 +82,7 @@ describe('get_atoms', () => {
   );
 
   it.each(BODIES)('a single requested ID is never lost: %s', async (_label, body) => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const id = await store.append(evShape(1, { content: body }));
     for (const fields of [undefined, ['content']]) {
       const solo = await getAtoms(store, { atom_ids: [id], fields });
@@ -100,7 +100,7 @@ describe('get_atoms', () => {
   });
 
   it.each(BODIES)('a multi-ID page never loses a turn silently: %s', async (_label, body) => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const ids = [
       await store.append(evShape(1)),
       await store.append(evShape(2, { content: body })),
@@ -127,7 +127,7 @@ describe('get_atoms', () => {
   });
 
   it('the first turn of a page is clipped to the room left by the longest ID echo, never dropped', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const metadata = Object.fromEntries(
       Array.from({ length: 40 }, (_, i) => [`k${i}`, 'm'.repeat(90)]),
     );
@@ -149,14 +149,14 @@ describe('get_atoms', () => {
   });
 
   it('truncations is always present (empty when nothing clipped)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const id1 = await store.append(evShape(1));
     const r = await getAtoms(store, { atom_ids: [id1] });
     expect(r.atoms[0]!.truncations).toEqual([]);
   });
 
   it('returns a turn whole when it fits a page; clips only a turn too large for one page', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const whole = 'HEAD_' + 'x'.repeat(50_000) + '_TAIL';
     const fits = await store.append(evShape(1, { content: whole }));
     const tooLarge = await store.append(
@@ -174,7 +174,7 @@ describe('get_atoms', () => {
   });
 
   it('returns metadata as stored: tool_calls, large values and every key', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const metadata = {
       session_id: 'abc',
       tool_calls: Array.from({ length: 10 }, (_, i) => ({
@@ -193,7 +193,7 @@ describe('get_atoms', () => {
   });
 
   it('one atom with a ~300 KB tool output in metadata.tool_calls stays under the ceiling and marks the clip', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const id1 = await store.append(
       evShape(1, {
         content: 'ran the build',
@@ -223,7 +223,7 @@ describe('get_atoms', () => {
   });
 
   it('an atom whose metadata is larger than one result keeps its small keys; fields gives content the whole result', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const body = 'c'.repeat(60_000);
     const id1 = await store.append(
       evShape(1, {
@@ -248,7 +248,7 @@ describe('get_atoms', () => {
   });
 
   it('fields[] projection narrows atoms + emits "fields_omitted" in truncations', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const id1 = await store.append(evShape(1, { metadata: { session_id: 'abc' } }));
     const r = await getAtoms(store, { atom_ids: [id1], fields: ['content'] });
     expect(r.atoms[0]!.content).toBeDefined();
@@ -257,18 +257,18 @@ describe('get_atoms', () => {
   });
 
   it('rejects empty atom_ids', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await expect(getAtoms(store, { atom_ids: [] })).rejects.toThrow(/non-empty/);
   });
 
   it('rejects atom_ids > MAX', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const ids = Array.from({ length: GET_ATOMS_MAX_IDS + 1 }, (_, i) => `id-${i}`);
     await expect(getAtoms(store, { atom_ids: ids })).rejects.toThrow(/max/);
   });
 
   it('deterministic prefix-drop on response budget overflow — drops the overflow atom AND every remaining requested ID (NOT a hole in the middle)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     // 50 whole turns of ~16KB each, so the running envelope crosses the ceiling
     // somewhere in the middle.
     const ids: string[] = [];
@@ -300,7 +300,7 @@ describe('get_atoms', () => {
   });
 
   it('next_cursor recovers every byte-budget-deferred atom exactly once', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const ids: string[] = [];
     for (let i = 0; i < 50; i++) {
       ids.push(
@@ -338,7 +338,7 @@ describe('get_atoms', () => {
   });
 
   it('keeps later atoms reachable after an escape-heavy source descriptor', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const source = 'fs:/' + '\\"'.repeat(7_000);
     const hugeSourceId = await store.append({
       source,
@@ -362,7 +362,7 @@ describe('get_atoms', () => {
   });
 
   it('continuation reports missing IDs once and rejects changed request options', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const ids: string[] = [];
     for (let i = 0; i < 48; i++) {
       ids.push(
@@ -429,7 +429,7 @@ describe('get_atoms', () => {
   });
 
   it('next_cursor preserves newest_first de-duplication and timestamp order', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const ids: string[] = [];
     for (let i = 0; i < 30; i++) {
       ids.push(
@@ -466,7 +466,7 @@ describe('get_atoms', () => {
   });
 
   it('REGRESSION (post-build review): final envelope respects the ceiling even with many missing IDs after a near-ceiling accepted prefix', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     // 10 atoms whose projected bodies sit just under the ceiling together,
     // requested with 40 missing UUIDs.
     const realIds: string[] = [];
@@ -498,7 +498,7 @@ describe('get_atoms', () => {
   });
 
   it('stays under the ceiling when missing IDs are expensive to JSON-escape', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const realId = await store.append(evShape(1, { content: 'c'.repeat(45_000) }));
     const ids = Array.from(
       { length: GET_ATOMS_MAX_IDS - 1 },
@@ -520,7 +520,7 @@ describe('get_atoms', () => {
 
   describe("prefer='newest_first' (item 032)", () => {
     it('sorts returned atoms by timestamp DESCENDING (newest first)', async () => {
-      const store = new MemoryStorage();
+      const store = new TestStorage();
       const ids: string[] = [];
       for (let i = 0; i < 5; i++) {
         ids.push(await store.append(evShape(i)));
@@ -535,7 +535,7 @@ describe('get_atoms', () => {
     });
 
     it('missing IDs are appended at the END of iteration order under newest_first', async () => {
-      const store = new MemoryStorage();
+      const store = new TestStorage();
       const id1 = await store.append(evShape(1));
       const id2 = await store.append(evShape(2));
       const fake = '00000000-0000-0000-0000-000000000000';
@@ -548,7 +548,7 @@ describe('get_atoms', () => {
     });
 
     it('duplicate IDs in input are de-duplicated to first occurrence (NEW opt-in behavior, R2-3)', async () => {
-      const store = new MemoryStorage();
+      const store = new TestStorage();
       const id1 = await store.append(evShape(1));
       const id2 = await store.append(evShape(2));
       const r = await getAtoms(store, {
@@ -560,7 +560,7 @@ describe('get_atoms', () => {
     });
 
     it("prefer='as_requested' (default) preserves the existing duplicate-returns-duplicates contract (R2-3 asymmetry)", async () => {
-      const store = new MemoryStorage();
+      const store = new TestStorage();
       const id1 = await store.append(evShape(1));
       const r = await getAtoms(store, { atom_ids: [id1, id1, id1] });
       expect(r.atoms.length).toBeGreaterThanOrEqual(1);
@@ -570,7 +570,7 @@ describe('get_atoms', () => {
     it('AC4 demotion-of-drops: budget overflow drops the OLDEST atoms (and missing IDs) first, NOT the newest', async () => {
       // 8 atoms with mixed timestamps plus 2 missing IDs; the budget fits about
       // 4 atoms.
-      const store = new MemoryStorage();
+      const store = new TestStorage();
       const heavyMeta = {
         session_id: 's',
         tool_calls: Array.from({ length: 30 }, () => ({
@@ -623,7 +623,7 @@ describe('get_atoms', () => {
     });
 
     it('envelope ceiling still enforced under newest_first', async () => {
-      const store = new MemoryStorage();
+      const store = new TestStorage();
       const ids: string[] = [];
       for (let i = 0; i < 50; i++) {
         const id = await store.append(
@@ -650,7 +650,7 @@ describe('get_atoms', () => {
   });
 
   it('a missing ID in the middle does not disturb the returned order', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const realIds: string[] = [];
     for (let i = 0; i < 5; i++) {
       realIds.push(await store.append(evShape(i)));

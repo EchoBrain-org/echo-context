@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { startMcpServer, type McpServerHandle } from '../../src/mcp/server.js';
 import { resolveContextRuntimeConfig } from '../../src/runtime/config.js';
 import { startContextRuntime } from '../../src/runtime/context-runtime.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 import { captureOutput } from '../fixtures/output.js';
 import {
   createScratchHome,
@@ -79,7 +79,7 @@ describe('the daemon listens on loopback only', () => {
   });
 
   it.each(['127.0.0.1', '::1', 'localhost'])('listens on %s when asked to', async (host) => {
-    server = await startMcpServer(new MemoryStorage(), { port: 0, host });
+    server = await startMcpServer(new TestStorage(), { port: 0, host });
 
     const sockets = listeningSockets();
     expect(sockets.length).toBeGreaterThan(0);
@@ -88,7 +88,7 @@ describe('the daemon listens on loopback only', () => {
 
   it.each(NOT_LOOPBACK)('a server asked to listen on "%s" refuses and opens no socket', async (host) => {
     await expect(
-      startMcpServer(new MemoryStorage(), { port: 0, host }).then((handle) => {
+      startMcpServer(new TestStorage(), { port: 0, host }).then((handle) => {
         server = handle;
       }),
     ).rejects.toThrow(/loopback/);

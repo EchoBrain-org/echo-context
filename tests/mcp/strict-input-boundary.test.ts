@@ -7,7 +7,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { startMcpServer, type McpServerHandle } from '../../src/mcp/server.js';
 import { FIND_CLUSTERS_DESCRIPTION } from '../../src/mcp/tools/find-clusters.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 import { captureStdout } from '../fixtures/stdout.js';
 
 interface ToolContent {
@@ -58,7 +58,7 @@ const SINCE = '2026-07-22T10:00:00.000Z';
 const UNTIL = '2026-07-22T14:00:00.000Z';
 
 async function seedProjectTurn(
-  store: MemoryStorage,
+  store: TestStorage,
   root: string,
   turnId: string,
   ts: string,
@@ -114,7 +114,7 @@ describe('MCP boundary — unknown-key rejection (B2)', () => {
   });
 
   it('every registered tool rejects an unknown top-level key, naming it', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     await withClient(handle.url, async (client) => {
@@ -137,7 +137,7 @@ describe('MCP boundary — unknown-key rejection (B2)', () => {
   });
 
   it('find_clusters membership_cursor/next_cursor input keys get trap-specific guidance naming `cursor`', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     await withClient(handle.url, async (client) => {
@@ -153,7 +153,7 @@ describe('MCP boundary — unknown-key rejection (B2)', () => {
   });
 
   it('valid cursor-only continuation still works through the strict boundary', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     await seedProjectTurn(storage, '/workspace/alpha', 'turn-a', '2026-07-22T10:30:00.000Z');
     await seedProjectTurn(storage, '/workspace/alpha', 'turn-b', '2026-07-22T11:00:00.000Z');
     handle = await startMcpServer(storage, { port: 0 });
@@ -186,7 +186,7 @@ describe('MCP boundary — unknown-key rejection (B2)', () => {
   });
 
   it('publishes additionalProperties:false for all six tools', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     const tools = await withClient(handle.url, async (client) => client.listTools());
@@ -215,7 +215,7 @@ describe('MCP boundary — wait_for_new_turns timezone trap (B3)', () => {
   });
 
   it('every published since/until pattern requires an explicit offset', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     const tools = await withClient(handle.url, async (client) => client.listTools());
@@ -242,7 +242,7 @@ describe('MCP boundary — wait_for_new_turns timezone trap (B3)', () => {
   });
 
   it('rejects an offset-less since at the boundary', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     await withClient(handle.url, async (client) => {
@@ -258,7 +258,7 @@ describe('MCP boundary — wait_for_new_turns timezone trap (B3)', () => {
   });
 
   it('expresses the non-empty sources/source_prefix disjunction as schema anyOf', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     const tools = await withClient(handle.url, async (client) => client.listTools());

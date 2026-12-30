@@ -2,7 +2,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { startMcpServer, type McpServerHandle } from '../../src/mcp/server.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 import { captureStdout } from '../fixtures/stdout.js';
 
 interface PingResult {
@@ -48,7 +48,7 @@ describe('startMcpServer', () => {
   });
 
   it('boots on an ephemeral port and exposes a stable url shape', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     expect(handle.port).toBeGreaterThan(0);
@@ -56,7 +56,7 @@ describe('startMcpServer', () => {
   });
 
   it('lists echo_ping via tools/list', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     const tools = await withClient(handle.url, async (client) => client.listTools());
@@ -67,7 +67,7 @@ describe('startMcpServer', () => {
   });
 
   it('echo_ping returns pong + received message + iso timestamp', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     const result = (await withClient(handle.url, async (client) =>
@@ -87,7 +87,7 @@ describe('startMcpServer', () => {
   });
 
   it('echo_ping handles a missing message argument', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     const result = (await withClient(handle.url, async (client) =>
@@ -105,7 +105,7 @@ describe('startMcpServer', () => {
   });
 
   it('tools/call find_clusters view=compact passes structuredContent validation', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     for (let i = 0; i < 2; i++) {
       await storage.append({
         source: `fs:/Users/redacted/.claude/projects/demo/session.jsonl`,
@@ -138,7 +138,7 @@ describe('startMcpServer', () => {
   });
 
   it('tools/call find_clusters group_by=project validates the grouped union shape', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     await storage.append({
       source: 'fs:/repo/.codex/sessions/2026/05/20/rollout.jsonl',
       timestamp: '2026-05-20T10:00:00.000Z',
@@ -185,7 +185,7 @@ describe('startMcpServer', () => {
   });
 
   it('tools/call get_atoms view=compact passes structuredContent validation', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     const id = await storage.append({
       source: 'fs:/Users/dev/.codex/sessions/2026/05/20/rollout.jsonl',
       timestamp: '2026-05-20T10:00:00.000Z',
@@ -219,7 +219,7 @@ describe('startMcpServer', () => {
   });
 
   it('stop() closes the listener so subsequent connections fail', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
     const url = handle.url;
     await handle.stop();
@@ -237,7 +237,7 @@ describe('startMcpServer', () => {
   it('logs `started` with port + url + host', async () => {
     const { writes, restore } = captureStdout();
     try {
-      const storage = new MemoryStorage();
+      const storage = new TestStorage();
       handle = await startMcpServer(storage, { port: 0 });
       const startedLine = writes.find((line) => {
         try {
@@ -279,7 +279,7 @@ describe('startMcpServer', () => {
   }
 
   it('tools/call echo_ping with a stale Mcp-Session-Id and no prior initialize succeeds (HTTP 200)', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     const resp = await rawPost(
@@ -313,7 +313,7 @@ describe('startMcpServer', () => {
   });
 
   it('initialize over raw HTTP returns application/json and no Mcp-Session-Id header', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     const resp = await rawPost(handle.url, {
@@ -342,7 +342,7 @@ describe('startMcpServer', () => {
   });
 
   it('GET /mcp returns 405 with Allow: POST and a JSON-RPC-style error body', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     for (const headers of [undefined, { 'Mcp-Session-Id': 'whatever' } as Record<string, string>]) {
@@ -363,7 +363,7 @@ describe('startMcpServer', () => {
   });
 
   it('DELETE /mcp returns 405 with Allow: POST and a JSON-RPC-style error body', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     for (const headers of [undefined, { 'Mcp-Session-Id': 'whatever' } as Record<string, string>]) {
@@ -384,7 +384,7 @@ describe('startMcpServer', () => {
   });
 
   it('advertised URL is http://127.0.0.1:<port>/mcp (loopback only)', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
     expect(handle.url).toBe(`http://127.0.0.1:${handle.port}/mcp`);
   });

@@ -11,12 +11,12 @@ import { searchMemories } from '../../src/mcp/tools/search-memories.js';
 import { waitForNewTurns } from '../../src/mcp/tools/wait-for-new-turns.js';
 import { StorageScanBudgetExceededError } from '../../src/storage/budgets.js';
 import type { CaptureEvent, QueryFilter } from '../../src/storage/interface.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 
 /** Models SQLite reaching an 8,192-row sparse descriptor window while
- * retaining MemoryStorage's deterministic payload/query behavior afterward. */
-class SparseWindowStorage extends MemoryStorage {
+ * retaining TestStorage's deterministic payload/query behavior afterward. */
+class SparseWindowStorage extends TestStorage {
   queryCalls = 0;
 
   constructor(
@@ -43,7 +43,7 @@ class SparseWindowStorage extends MemoryStorage {
 
 /** Counts the storage reads open at once. A read's rows are held until the
  * caller has reduced them, so reads that overlap hold several pages. */
-class OverlapCountingStorage extends MemoryStorage {
+class OverlapCountingStorage extends TestStorage {
   open = 0;
   mostOpen = 0;
 
@@ -135,7 +135,7 @@ function codexTurn(input: {
 const LARGE_TURN_CONTENT = `USER: ${'x'.repeat(4 * 1024 * 1024 - 16 * 1024)}\n\nASSISTANT: inherited`;
 
 async function appendLargeInheritedTurns(
-  storage: MemoryStorage | SqliteStorage,
+  storage: TestStorage | SqliteStorage,
   count: number,
   projectKey?: string,
 ): Promise<string[]> {
@@ -510,7 +510,7 @@ describe('bounded sparse-scan MCP consumers', () => {
   });
 
   it('does not treat a delayed malformed observation as in-window evidence', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     const contextId = await storage.append(
       codexTurn({
         logicalId: 'valid-on-time',
@@ -569,7 +569,7 @@ describe('bounded sparse-scan MCP consumers', () => {
   });
 
   it('treats until as an exclusive logical-occurrence boundary', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     await storage.append(
       codexTurn({
         logicalId: 'at-until',
@@ -587,8 +587,8 @@ describe('bounded sparse-scan MCP consumers', () => {
     expect(result.clusters).toEqual([]);
   });
 
-  it('includes a delayed MemoryStorage observation by occurrence time', async () => {
-    const storage = new MemoryStorage();
+  it('includes a delayed TestStorage observation by occurrence time', async () => {
+    const storage = new TestStorage();
     const delayedId = await storage.append(
       codexTurn({
         logicalId: 'delayed-memory',
@@ -632,7 +632,7 @@ describe('bounded sparse-scan MCP consumers', () => {
   });
 
   it('does not let 4,001 newer observations starve a historical on-time target', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     const targetId = await storage.append(
       codexTurn({
         logicalId: 'historical-target',
@@ -664,7 +664,7 @@ describe('bounded sparse-scan MCP consumers', () => {
   });
 
   it('reaches old rows in a repository\'s subdirectories, each under the directory it stored', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     const first = codexTurn({
       logicalId: 'legacy-subdir-a',
       timestamp: '2026-05-09T09:10:00.000Z',
@@ -695,7 +695,7 @@ describe('bounded sparse-scan MCP consumers', () => {
   });
 
   it('does not rewrite project fields that are already explicit', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     const explicit = codexTurn({
       logicalId: 'explicit-project',
       timestamp: '2026-05-09T09:10:00.000Z',
@@ -719,7 +719,7 @@ describe('bounded sparse-scan MCP consumers', () => {
   });
 
   it('cluster discovery caps retained raw observations during an inherited-copy flood', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     for (let index = 0; index <= CLUSTER_MAX_RAW_OBSERVATIONS; index += 1) {
       await storage.append({
         source: 'fs:/repo/.codex/sessions/inherited-flood.jsonl',
@@ -759,7 +759,7 @@ describe('bounded sparse-scan MCP consumers', () => {
   });
 
   it('cluster discovery caps retained raw bytes even when row count is small', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     const rowsNeeded =
       Math.ceil(
         CLUSTER_MAX_RAW_STORED_BYTES / Buffer.byteLength(LARGE_TURN_CONTENT),

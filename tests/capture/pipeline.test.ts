@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { canonicalizeTimestamp, processCandidate } from '../../src/capture/pipeline.js';
 import { CAPTURED_SOURCES } from '../../src/capture/sources.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 import { resetAllowlist } from '../fixtures/allowlist.js';
 import { captureStdout } from '../fixtures/stdout.js';
 
@@ -17,10 +17,10 @@ function validEvent(overrides: Record<string, unknown> = {}): Record<string, unk
 }
 
 describe('processCandidate', () => {
-  let storage: MemoryStorage;
+  let storage: TestStorage;
 
   beforeEach(() => {
-    storage = new MemoryStorage();
+    storage = new TestStorage();
     ({ restore: restoreStdout } = captureStdout());
   });
 
@@ -140,8 +140,8 @@ describe('processCandidate', () => {
       const apis = CAPTURED_SOURCES.apis as unknown as string[];
       apis.push('github');
 
-      const a = new MemoryStorage();
-      const b = new MemoryStorage();
+      const a = new TestStorage();
+      const b = new TestStorage();
 
       await processCandidate(validEvent({ source: 'api:github' }), a);
       expect(await a.count()).toBe(1);

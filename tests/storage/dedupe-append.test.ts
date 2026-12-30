@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { CaptureEvent, Storage } from '../../src/storage/interface.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 
 const EVENT: Omit<CaptureEvent, 'id'> = {
@@ -40,8 +40,8 @@ describe('append replay dedupe', () => {
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
-  it('is idempotent and first-write-wins in MemoryStorage', async () => {
-    await assertReplayContract(new MemoryStorage());
+  it('is idempotent and first-write-wins', async () => {
+    await assertReplayContract(new TestStorage());
   });
 
   it('survives a SQLite close/reopen crash boundary', async () => {
@@ -71,7 +71,7 @@ describe('append replay dedupe', () => {
   });
 
   it('validates dedupe key shape before inserting', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     await expect(storage.append(EVENT, { dedupeKey: '' })).rejects.toThrow(/must not be empty/);
     await expect(storage.append(EVENT, { dedupeKey: 'x'.repeat(1_025) })).rejects.toThrow(
       /exceeds 1024/,
