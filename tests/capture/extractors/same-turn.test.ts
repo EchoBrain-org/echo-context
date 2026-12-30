@@ -314,13 +314,13 @@ describe("a re-read asks whether a turn is already stored", () => {
     });
 
     it.each([
-      ["the stored event", bare, WHOLE, 1_001],
-      ["the stored event", bare, WHOLE, -1_001],
-      ["the turn", WHOLE, bare, 1_001],
-      ["the turn", WHOLE, bare, -1_001],
-      ["both", bare, bare, 1_001],
-      ["both", bare, bare, -1_001],
-    ])("stores the turn when %s has no id and the turn's time is %i ms away", async (_, stored, turn, away) => {
+      ["the stored event", 1_001, bare, WHOLE],
+      ["the stored event", -1_001, bare, WHOLE],
+      ["the turn", 1_001, WHOLE, bare],
+      ["the turn", -1_001, WHOLE, bare],
+      ["both", 1_001, bare, bare],
+      ["both", -1_001, bare, bare],
+    ])("stores the turn when %s has no id and the turn's time is %i ms away", async (_, away, stored, turn) => {
       await firstRead({ metadata: stored });
       await reread({ metadata: turn, timestamp: later(away) });
       expect(await rows()).toBe(2);
