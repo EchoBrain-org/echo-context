@@ -5,6 +5,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  ECHO_RESOLVE_MRU_DESCRIPTION,
   echoResolveMru,
   type EchoResolveMruResult,
 } from '../../../src/mcp/tools/echo-resolve-mru.js';
@@ -470,8 +471,7 @@ describe('echoResolveMru — registered-handler integration', () => {
     const tools = await withClient(handle.url, async (c) => c.listTools());
     const advertised = tools.tools.find((t) => t.name === 'echo_resolve_mru');
     expect(advertised).toBeDefined();
-    expect(advertised!.description).toMatch(/most-recently-active/i);
-    expect(advertised!.description).toMatch(/descriptor/);
+    expect(advertised!.description).toBe(ECHO_RESOLVE_MRU_DESCRIPTION);
   });
 
   it('AC2 closure — tools/list no longer advertises tail_session', async () => {

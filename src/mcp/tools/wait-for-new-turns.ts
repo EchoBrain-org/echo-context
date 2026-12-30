@@ -15,7 +15,7 @@ import {
   resolveRepoPath,
   type ResolvedRepoPath,
 } from '../util/repo-path.js';
-import { SOURCE_APP_NAMES, SOURCE_APPS_PROSE } from '../../context-adapters/registry.js';
+import { SOURCE_APP_NAMES, SOURCE_APPS_LIST } from '../../context-adapters/registry.js';
 
 const SCHEMA_VERSION = 1;
 
@@ -33,10 +33,10 @@ export const WAIT_PER_POLL_LIMIT_PER_SOURCE = 2 * WAIT_MAX_RETURNED_TURNS + 1;
 const SOURCE_APP_SET = new Set<string>(SOURCE_APP_NAMES);
 
 export const WAIT_FOR_NEW_TURNS_DESCRIPTION =
-  'Long-poll for new context atoms. Provide non-empty `sources`, non-empty `source_prefix`, or both. In `sources`, app names (' +
-  SOURCE_APPS_PROSE +
-  ') match every captured source for that app; other strings are exact sources. `source_prefix` is additive, so combining it with `sources` returns their union. Duplicate selectors are de-duplicated.\n\n' +
-  '`since` is exclusive and must carry an explicit UTC offset (`Z` or `±HH:MM`) — offset-less timestamps are rejected, because a local-time misparse feeds a future watermark into the `next_since` loop and silently hides every new turn. The response contains oldest-first `turn_ids`; fetch bodies with `get_atoms`. Always pass the returned `next_since` into the next call, including after an empty timeout. At most 20 IDs normally return per wake, with warnings for a backlog or a split timestamp tie. `timeout` defaults to 30 seconds and is capped at 60. Client cancellation stops polling promptly.';
+  'Wait for rows stored after `since` (exclusive; it must carry an offset, `Z` or `±HH:MM`). Name what to watch with `sources` (app names: ' +
+  SOURCE_APPS_LIST +
+  '; any other string is an exact source), `source_prefix`, or both; `repo_path` keeps one project.\n\n' +
+  'Returns up to 20 `turn_ids`, oldest first, to read with `get_atoms`, and `next_since`: pass it as the next `since`, also after a timeout. `timeout` is in seconds: default 30, at most 60.';
 
 export interface WaitForNewTurnsParams {
   /** At least one of `sources` or `source_prefix` must be non-empty. */
@@ -351,20 +351,14 @@ export function registerWaitForNewTurns(server: McpServer, storage: Storage): vo
             .min(1)
             .max(4096)
             .optional()
-            .describe(
-              'Prefix filter. When combined with sources, results are the union. At least one non-empty selector is required.',
-            ),
-          since: isoStringWithOffset.describe(
-            'Exclusive watermark. Must carry an explicit offset (Z or ±HH:MM); offset-less timestamps are rejected.',
-          ),
+            .describe('Watched in addition to `sources`.'),
+          since: isoStringWithOffset,
           timeout: z.number().int().min(0).max(WAIT_MAX_TIMEOUT_SECONDS).optional(),
           repo_path: z
             .string()
             .max(4096)
             .optional()
-            .describe(
-              'Absolute project root. AND-filters each source query by canonical project identity.',
-            ),
+            .describe('Absolute project root.'),
         },
         {
           jsonSchemaExtras: {

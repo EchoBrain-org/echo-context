@@ -29,11 +29,10 @@ import { CursorDecodeError, decodeCursor, encodeCursor } from './_cursor.js';
 export { CursorDecodeError, decodeCursor, encodeCursor, type DecodedCursor } from './_cursor.js';
 
 export const SEARCH_MEMORIES_DESCRIPTION =
-  "Search the user's captured ECHO memories with case-insensitive literal substring matching; this is NOT a semantic search. Use exact phrases, paths, SHAs, IDs, or error text. Results are newest first.\n\n" +
-  'Choose at most one source selector: `source` (one exact captured source), `source_prefix` (all sources beginning with a prefix), or `source_app` (' +
+  'Find stored rows whose text contains `query`: a literal, case-insensitive substring, not a semantic search. Use exact phrases, paths, SHAs, IDs or error text. Newest first.\n\n' +
+  'Narrow with at most one of `source` (exact), `source_prefix` or `source_app` (' +
   SOURCE_APPS_PROSE +
-  '). `repo_path` and `metadata_match` add AND filters.\n\n' +
-  'Each call scans back through the requested range until it has `limit` matches, the result is full, or the range ends. Pass `next_cursor` back unchanged as `cursor` for more; `next_cursor: null` means the range ended, but a manifest-cap warning can still make older Granola coverage incomplete. `limit` defaults to 10. Matches carry content and metadata as stored; a match larger than one result comes back as an ID with `truncations: ["content", "metadata"]` for `get_atoms`.';
+  '), and with `repo_path`, `since`/`until` and `metadata_match`. A match is the row’s content and its short metadata fields (ids, paths, times); `metadata_omitted` names the rest, such as tool calls and thinking, which `get_atoms` returns. For more, repeat the call with `cursor` set to `next_cursor` until it is null. `limit` defaults to 10.';
 
 export const DEFAULT_LIMIT = 10;
 export const SEARCH_QUERY_ECHO_BYTE_CEILING = 4_096;
@@ -562,9 +561,7 @@ export function registerSearchMemories(server: McpServer, storage: Storage): voi
           .string()
           .max(4096)
           .optional()
-          .describe(
-            'Exact captured-source filter. Pass only one of source, source_prefix, or source_app.',
-          ),
+          .describe('Exact source. Pass only one of source, source_prefix, or source_app.'),
         since: isoStringWithOffset.optional(),
         until: isoStringWithOffset.optional(),
         cursor: z.string().max(4096).optional(),
@@ -573,16 +570,12 @@ export function registerSearchMemories(server: McpServer, storage: Storage): voi
           .array(z.enum(['content', 'metadata']))
           .max(2)
           .optional()
-          .describe(
-            'Omit for content plus identifying metadata. Name `metadata` for whole metadata, as `get_atoms` returns it.',
-          ),
+          .describe('Name `metadata` to get whole metadata here, as `get_atoms` returns it.'),
         repo_path: z
           .string()
           .max(4096)
           .optional()
-          .describe(
-            'Absolute project root. AND-filters atoms by canonical project identity; conflicting explicit metadata_match.repo_root is rejected.',
-          ),
+          .describe('Absolute project root.'),
         metadata_match: z
           .record(
             z.string(),
@@ -592,9 +585,7 @@ export function registerSearchMemories(server: McpServer, storage: Storage): voi
             ]),
           )
           .optional()
-          .describe(
-            'AND-joined allow-listed metadata filters. A string means equality; an array means membership.',
-          ),
+          .describe('Metadata fields that must match: a string is equality, an array is any of.'),
       }),
       outputSchema: searchMemoriesOutputSchema,
       annotations: { readOnlyHint: true },

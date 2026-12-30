@@ -127,7 +127,10 @@ long turn is stored as several segments, each a row with its own ID that
 `get_atoms` returns. A segment is known by where it ends in its source file and
 what it says there: the same place read twice is one segment whichever read
 stored it, the same words further on are another, and a turn whose text, tool
-calls or thinking changed in place is listed once for each version. A copy in
+calls or thinking changed in place is listed once for each version. Of two
+versions, the later read is the row with the higher `source_generation` in
+its metadata; a first read has none. If a turn changed back to an earlier
+text nothing new was stored, so the later read is then not the current text. A copy in
 another file, and a row stored before places were recorded, is known by its
 text.
 
@@ -188,10 +191,25 @@ collapse, canonical project scope, seven thread groups, complete
 `find_clusters` → `get_atoms` hydration, wire size, and bounded latency under
 a 10× inherited-copy stress case.
 
-`get_atoms` returns whole turns, capped at 50 requested IDs and 80,000 response bytes. When
-that byte budget defers existing atoms, repeat the same IDs and projection
-options with `next_cursor`. `atoms_missing_ids` do not exist; `atoms_deferred`
-existing atoms wait behind `next_cursor`.
+## Search and reading
+
+`search_memories` finds rows by a literal substring. A match carries the row's
+content and its short scalar metadata (ids, paths, times) and names the other
+metadata keys in `metadata_omitted`; `fields: ["content", "metadata"]` returns
+whole metadata instead. A page holds as many matches as fit one 80,000-byte
+result and `next_cursor` continues it.
+
+`get_atoms` returns rows as stored, up to 100 IDs a call. It reads each row's
+id and timestamp first and its body only when the page has reached it, so a
+call holds one stored row and one result at a time however many IDs it is
+given. When the page fills, repeat the same IDs and options with
+`next_cursor`. `atoms_missing_ids` do not exist; `atoms_deferred` existing
+atoms wait behind `next_cursor`. An atom larger than one result comes back
+clipped and marked in `truncations`; sending that ID alone with `offset: 0`
+and following `next_offset` returns all of its JSON text, piece by piece.
+
+The daemon serves `/mcp`, `/healthz` and `/mcp/recent-calls`, each only to a
+request whose Host is its own loopback address, and no other path.
 
 ## Agent instruction ownership
 

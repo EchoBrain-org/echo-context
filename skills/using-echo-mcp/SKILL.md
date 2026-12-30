@@ -9,11 +9,13 @@ Use the `echo` MCP server. The `echo-memory` server is a separate, write-capable
 
 ## Find the evidence
 
-- For a repository handoff, use `find_clusters({group_by: "project", repo_path: "/absolute/repo/root"})`. For a discussion, group by `"thread"` and use the known time window. Read representative IDs with `get_atoms`; request metadata when you need thread lineage.
-- For a literal phrase, SHA, path, or error, use `search_memories` with the narrowest known source, repo, or dates. Matching is literal, not semantic. For a named app's latest session, `echo_resolve_mru` gives a source and filter to pass to search.
+- For a repository handoff, use `find_clusters({group_by: "project", repo_path: "/absolute/repo/root"})`. For a discussion, use the known time window: groups are threads unless you ask for projects. Groups are newest first and every turn is in exactly one. Read a group's representative IDs with `get_atoms`. A thread's `unanswered_question_atom_id` is its last turn by a person, when the assistant ended it on a question.
+- For a literal phrase, SHA, path, or error, use `search_memories` with the narrowest known source, repo, or dates. Matching is literal, not semantic. A match is the row's text and identifying metadata; `get_atoms` returns the rest, such as tool calls and thinking. For a named app's latest session, `echo_resolve_mru` gives a source and filter to pass to search.
 - To watch for new turns, use `wait_for_new_turns` with a source selector and a `since` that carries an offset. Poll from the returned `next_since`, including after a timeout. On `[NEXT_SINCE_CLAMP]`, retry from the intended non-future time. Use `echo_ping` for connectivity.
 
-Results carry whole turns, so the first read is normally the text. A turn still marked `truncations: ["content"]` after `get_atoms` with only its ID is larger than one result; read its `source`. A long turn is stored as several segments that share one logical turn ID, and a watch can return segments of a turn that is still open.
+`get_atoms` returns whole rows. An atom marked in `truncations` is larger than one result and was clipped: send its ID alone with `offset: 0` and follow `next_offset` to read all of its JSON text.
+
+A long turn is stored as several segments that share one logical turn ID, and a watch can return segments of a turn that is still open. A turn that changed in place is listed once for each version: the later read is the one with the higher `source_generation` in its metadata, and a first read has none. If a turn changed back to an earlier text nothing new was stored, so the later read is then not the current text.
 
 Stop when the evidence answers the question. For exhaustive coverage, continue the relevant pages.
 

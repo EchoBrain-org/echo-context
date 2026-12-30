@@ -3,6 +3,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { RESULT_BYTE_CEILING } from '../../../src/mcp/wire-shape/caps.js';
 import {
+  SEARCH_MEMORIES_DESCRIPTION,
   SEARCH_SCAN_PAGE_ROWS,
   searchMemories,
   type SearchResult,
@@ -228,13 +229,6 @@ describe('searchMemories (pure handler)', () => {
     });
     expect(r.total_returned).toBe(1);
     expect(r.matches[0]!.content).toBe('needle-out-of-overfetch');
-  });
-
-  it('description clarifies substring (not semantic) search (item 022 Bug E)', async () => {
-    const { SEARCH_MEMORIES_DESCRIPTION } =
-      await import('../../../src/mcp/tools/search-memories.js');
-    expect(SEARCH_MEMORIES_DESCRIPTION).toMatch(/case-insensitive literal substring/);
-    expect(SEARCH_MEMORIES_DESCRIPTION).toMatch(/NOT a semantic/);
   });
 
   it('recency-only path returns DESC top-N regardless of fixture size', async () => {
@@ -717,7 +711,7 @@ describe('search_memories (end-to-end via MCP server)', () => {
     const tools = await withClient(handle.url, async (c) => c.listTools());
     const found = tools.tools.find((t) => t.name === 'search_memories');
     expect(found).toBeDefined();
-    expect(found?.description).toContain("Search the user's captured ECHO memories");
+    expect(found?.description).toBe(SEARCH_MEMORIES_DESCRIPTION);
   });
 
   it('invokes search_memories and returns filtered, DESC-sorted results', async () => {

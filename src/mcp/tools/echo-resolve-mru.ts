@@ -11,13 +11,13 @@ import {
   resolveRepoPath,
   type ResolvedRepoPath,
 } from '../util/repo-path.js';
-import { SOURCE_APP_NAMES, SOURCE_APPS_PROSE } from '../../context-adapters/registry.js';
+import { SOURCE_APP_NAMES, SOURCE_APPS_LIST } from '../../context-adapters/registry.js';
 import { strictInputSchema } from '../util/strict-input.js';
 
 export const ECHO_RESOLVE_MRU_DESCRIPTION =
-  'Resolve each requested app or exact source to one most-recently-active exact source; no bodies are fetched. App names (' +
-  SOURCE_APPS_PROSE +
-  ') search across that app, while other strings are exact-source lookups. Optional `repo_path` restricts eligible activity. Each non-null result is a `search_memories` descriptor: pass its `source` and spread its `filter`. This tool selects one newest source; use `wait_for_new_turns` when you need to watch all sessions for an app.';
+  'Find the most recently active source for each entry of `sources`: an app name (' +
+  SOURCE_APPS_LIST +
+  ') or an exact source. `repo_path` keeps one project. Each result is null or a `source` and a `filter` to pass to `search_memories`. To watch every session of an app, use `wait_for_new_turns`.';
 
 /** `filter` holds the scoping predicates callers spread into `search_memories`. */
 export interface ResolvedSourceDescriptor {
@@ -207,9 +207,7 @@ export function registerEchoResolveMru(server: McpServer, storage: Storage): voi
           .string()
           .max(4096)
           .optional()
-          .describe(
-            'Absolute project root. Restricts eligible activity by canonical project identity, with bounded legacy path fallback.',
-          ),
+          .describe('Absolute project root.'),
       }),
       outputSchema: echoResolveMruOutputSchema,
       annotations: { readOnlyHint: true },

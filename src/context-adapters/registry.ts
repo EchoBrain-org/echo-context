@@ -58,8 +58,11 @@ export const SOURCE_APP_NAMES = PROVIDERS.map((provider) => provider.app) as [st
 const quoted = (apps: readonly ProviderDefinition<CaptureRuntimeConfig>[]): string =>
   apps.map((provider) => `\`${provider.app}\``).join(', ');
 
+/** The app names, for a description that only needs to name them. */
+export const SOURCE_APPS_LIST = quoted(PROVIDERS);
+
 /** The app names as a tool description lists them. */
-export const SOURCE_APPS_PROSE = `${quoted(PROVIDERS)}; this runtime captures ${quoted(
+export const SOURCE_APPS_PROSE = `${SOURCE_APPS_LIST}; this runtime captures ${quoted(
   PROVIDERS.filter((provider) => provider.capture !== undefined),
 )}, and the rest are historical records`;
 

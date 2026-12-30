@@ -1,7 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
-export type RecentMcpCallStatus = 'pending' | 'ok' | 'error' | 'killed_during_shutdown';
+export type RecentMcpCallStatus = 'pending' | 'ok' | 'error';
 
 export interface RecentMcpCall {
   ts: number;
@@ -150,13 +150,13 @@ function projectArgs(tool: string, args: unknown): Record<string, unknown> {
         cursor_present: isPresent(obj['cursor']),
         repo_path_present: isPresent(obj['repo_path']),
         metadata_match_key_count: keyCount(obj['metadata_match']),
+        fields_count: arrayLength(obj['fields']),
       };
     case 'find_clusters':
       return {
         ...base,
         since: stringValue(obj['since']),
         until: stringValue(obj['until']),
-        window_hours: numberValue(obj['window_hours']),
         repo_path_present: isPresent(obj['repo_path']),
         group_by: stringValue(obj['group_by']),
         representative_limit: numberValue(obj['representative_limit']),
@@ -169,6 +169,7 @@ function projectArgs(tool: string, args: unknown): Record<string, unknown> {
         fields_count: arrayLength(obj['fields']),
         prefer: stringValue(obj['prefer']),
         cursor_present: isPresent(obj['cursor']),
+        offset: numberValue(obj['offset']),
       };
     case 'echo_ping':
       return { ...base, message_length: stringLength(obj['message']) };
@@ -211,9 +212,7 @@ function projectResult(tool: string, result: unknown): Record<string, unknown> {
     case 'find_clusters':
       return {
         result_type: 'find_clusters',
-        cluster_count: arrayLength(structured['clusters']),
         group_count: arrayLength(structured['groups']),
-        atom_id_count: nestedArrayTotal(structured['clusters'], 'atom_ids'),
         representative_atom_id_count: nestedArrayTotal(
           structured['groups'],
           'representative_atom_ids',
