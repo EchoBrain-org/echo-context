@@ -3,8 +3,13 @@
 // installs from a file, so the package bundles its dependencies and these
 // comparisons show that the bundle is the pinned tree.
 
-import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const BUNDLE_PINS = 'bundled-dependencies.json';
 
 /** `node_modules/...` path to `{ version, integrity }` for every package the
  * shrinkwrap installs without `--include=dev`. */
@@ -93,4 +98,90 @@ export function assertBuildTreeIsPinned(root) {
       `node_modules is not the tree npm-shrinkwrap.json pins; run \`npm ci\`:\n  ${differences.join('\n  ')}`,
     );
   }
+}
+
+/** Every file npm would pack from the bundled dependencies, as the artifact
+ * manifest lists a file: path, size and SHA-256, in ordinal path order. npm
+ * decides which files those are, by each package's own `files`. */
+export function bundledDependencyFiles(root) {
+  const npmCli = process.env.npm_execpath;
+  const listed = spawnSync(
+    npmCli === undefined ? 'npm' : process.execPath,
+    [...(npmCli === undefined ? [] : [npmCli]), 'pack', '--dry-run', '--json', '--ignore-scripts'],
+    { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+  );
+  if (listed.status !== 0) {
+    throw new Error(`npm could not list the files it would pack: ${listed.stderr || listed.error}`);
+  }
+  return JSON.parse(listed.stdout)[0]
+    .files.map((file) => file.path)
+    .filter((path) => path.startsWith('node_modules/'))
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    .map((path) => {
+      const content = readFileSync(join(root, path));
+      return {
+        path,
+        bytes: content.byteLength,
+        sha256: createHash('sha256').update(content).digest('hex'),
+      };
+    });
+}
+
+/** `node_modules/...` package path to the count and digest of the files it
+ * bundles. A file belongs to the deepest pinned package that holds it. */
+export function bundlePins(root, files) {
+  const packages = [...pinnedProductionPackages(join(root, 'npm-shrinkwrap.json')).keys()].sort(
+    (a, b) => b.length - a.length,
+  );
+  const byPackage = new Map();
+  for (const file of files) {
+    const owner = packages.find((path) => file.path.startsWith(`${path}/`));
+    if (owner === undefined) throw new Error(`${file.path} belongs to no pinned package`);
+    byPackage.set(owner, [...(byPackage.get(owner) ?? []), file]);
+  }
+  return Object.fromEntries(
+    [...byPackage]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([path, owned]) => [
+        path,
+        {
+          files: owned.length,
+          sha256: createHash('sha256').update(JSON.stringify(owned)).digest('hex'),
+        },
+      ]),
+  );
+}
+
+/** Refuse to build a package whose bundled files are not, byte for byte, the
+ * ones the repository pins: the shrinkwrap pins what npm fetched, and nothing
+ * else would notice a file changed in node_modules afterwards. */
+export function assertBundleIsPinned(root, files) {
+  const pinned = JSON.parse(readFileSync(join(root, BUNDLE_PINS), 'utf8'));
+  const found = bundlePins(root, files);
+  const differences = [...new Set([...Object.keys(pinned), ...Object.keys(found)])]
+    .sort()
+    .filter((path) => JSON.stringify(pinned[path]) !== JSON.stringify(found[path]))
+    .map(
+      (path) =>
+        `${path}: ${found[path] === undefined ? 'absent' : `${found[path].files} files, ${found[path].sha256}`}` +
+        `, pinned ${pinned[path] === undefined ? 'nothing' : `${pinned[path].files} files, ${pinned[path].sha256}`}`,
+    );
+  if (differences.length > 0) {
+    throw new Error(
+      `the bundled dependencies are not the ones ${BUNDLE_PINS} pins; run \`npm ci\`, or after ` +
+        `a reviewed change of npm-shrinkwrap.json pin the new bundle with ` +
+        `\`node tools/pinned-dependencies.mjs --pin\`:\n  ${differences.join('\n  ')}`,
+    );
+  }
+}
+
+if (resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
+  if (process.argv[2] !== '--pin') {
+    throw new Error('usage: node tools/pinned-dependencies.mjs --pin');
+  }
+  const root = dirname(dirname(fileURLToPath(import.meta.url)));
+  assertBuildTreeIsPinned(root);
+  const pins = bundlePins(root, bundledDependencyFiles(root));
+  writeFileSync(join(root, BUNDLE_PINS), `${JSON.stringify(pins, null, 2)}\n`);
+  process.stdout.write(`pinned ${Object.keys(pins).length} bundled packages in ${BUNDLE_PINS}\n`);
 }

@@ -442,9 +442,23 @@ file would otherwise get whatever versions its ranges allow that day. The
 build refuses unless `node_modules` is the tree `npm-shrinkwrap.json` pins
 (install it with `npm ci`, as a real folder: npm bundles only part of a linked
 one), and the package smoke refuses a tarball that lacks a pinned package and
-an installed tree that differs from the shrinkwrap in either direction. The
-native SQLite module is bundled as source; npm runs its install script, which
-fetches or builds the binary for the platform.
+an installed tree that differs from the shrinkwrap in either direction.
+
+The shrinkwrap pins what npm fetched; `bundled-dependencies.json` pins what is
+bundled, as a count and digest of each dependency's files as npm would pack
+them. The build refuses, naming the package, when a file under `node_modules`
+is not the pinned one, and lists every bundled file in the artifact manifest,
+so the artifact digest covers them. After a reviewed change of the
+shrinkwrap, run `npm ci` and `node tools/pinned-dependencies.mjs --pin`, and
+commit both.
+
+The native SQLite module is bundled as source; npm runs its install script,
+which downloads the prebuilt binary for the platform or builds it. Nothing
+pins that binary before the release is installed: not the shrinkwrap, whose
+integrity is of the source package, nor the artifact digest. From the one
+installation `beta:stage` makes it is covered by the promotion receipt, whose
+installed-tree digest holds its content, and so by the reviewed receipt digest
+and by every `install`, `upgrade` and start.
 
 Create a GitHub draft from those exact local bytes, substituting the absolute
 `release_root` emitted above:
