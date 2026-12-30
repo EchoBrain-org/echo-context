@@ -552,7 +552,7 @@ export const GUARANTEES = [
     id: 'rewrite-stored',
     rule: 'A turn rewritten in place is stored again, not dropped as a duplicate.',
     where: OWNER_REPLAY,
-    violation: [atStart(SHARED, 'turnKey', "$1 = { ...$1, content: '' };")],
+    violation: [atStart(SHARED, 'saidKey', "$0 = { ...$0, content: '' };")],
     tests: [REREAD],
     proof: 'stores only the changed turn',
   },
@@ -563,8 +563,8 @@ export const GUARANTEES = [
     violation: [
       atStart(
         SHARED,
-        'turnKey',
-        '$1 = { ...$1, metadata: { ...$1.metadata, tool_calls: null, thinking: null } };',
+        'saidKey',
+        '$0 = { ...$0, metadata: { ...$0.metadata, tool_calls: null, thinking: null } };',
       ),
     ],
     tests: [REREAD],
