@@ -210,7 +210,9 @@ export async function startMcpServer(
     }
   }
 
-  const httpServer: HttpServer = createServer((req, res) => {
+  // Node looks for requests past their deadline only this often; its
+  // default of 30 s would make the 5 s deadlines below 30.
+  const httpServer: HttpServer = createServer({ connectionsCheckingInterval: 1_000 }, (req, res) => {
     void (async () => {
       // Every route reads or writes stored conversations. A browser page
       // whose hostname has been rebound to this address still sends its own
