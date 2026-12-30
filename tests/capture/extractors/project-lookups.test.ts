@@ -1,9 +1,14 @@
-import { rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { startClaudeCodeExtractor } from "../../../src/capture/extractors/claude-code.js";
 import { startCodexExtractor } from "../../../src/capture/extractors/codex.js";
 import type { ExtractorHandle } from "../../../src/capture/extractors/_shared.js";
-import { resolveCanonicalRoot } from "../../../src/project-identity.js";
+import {
+  canonicalizePath,
+  resolveRoot,
+} from "../../../src/project-identity.js";
 import { tmpDir } from "../../fixtures/jsonl.js";
 import { seedClaudeSession, seedCodexSession } from "../../fixtures/sessions.js";
 import { captureStdout } from "../../fixtures/stdout.js";
@@ -14,7 +19,7 @@ vi.mock("../../../src/project-identity.js", async (original) => {
     await original<typeof import("../../../src/project-identity.js")>();
   return {
     ...actual,
-    resolveCanonicalRoot: vi.fn(actual.resolveCanonicalRoot),
+    resolveRoot: vi.fn(actual.resolveRoot),
   };
 });
 
@@ -48,7 +53,7 @@ describe.each([
     handle = null;
     captured?.restore();
     if (dir !== null) rmSync(dir, { recursive: true, force: true });
-    vi.mocked(resolveCanonicalRoot).mockClear();
+    vi.mocked(resolveRoot).mockClear();
   });
 
   it("is resolved once for the session files that ran there, not once a file", async () => {
@@ -72,7 +77,67 @@ describe.each([
       expect(event.metadata?.["project_key"]).toBe(`local:workspace:${root}`);
     }
     expect(
-      vi.mocked(resolveCanonicalRoot).mock.calls.map(([root]) => root).sort(),
+      vi.mocked(resolveRoot).mock.calls.map(([root]) => root).sort(),
     ).toEqual(["/Users/x/other", "/Users/x/proj"]);
   });
+});
+
+describe("a project that git was too slow to give", () => {
+  let dir: string | null = null;
+  let handle: ExtractorHandle | null = null;
+  let captured: ReturnType<typeof captureStdout> | null = null;
+  const path = process.env["PATH"];
+
+  afterEach(async () => {
+    await handle?.stop();
+    handle = null;
+    captured?.restore();
+    process.env["PATH"] = path;
+    if (dir !== null) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("is not remembered for the other session files that ran there", async () => {
+    dir = tmpDir("echo-project-slow-git-");
+    const repository = join(dir, "mono");
+    const packageDir = join(repository, "packages", "a");
+    mkdirSync(packageDir, { recursive: true });
+    execFileSync("git", ["init", "-q", repository]);
+    // Without git, the nearest project file names the package, not the
+    // repository.
+    writeFileSync(join(packageDir, "package.json"), "{}");
+    // A git that does not answer the first time it is asked.
+    const git = execFileSync("/usr/bin/which", ["git"]).toString().trim();
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    writeFileSync(
+      join(bin, "git"),
+      `#!/bin/sh\nif [ ! -e '${bin}/asked' ]; then touch '${bin}/asked'; exec sleep 3; fi\nexec '${git}' "$@"\n`,
+    );
+    chmodSync(join(bin, "git"), 0o755);
+    process.env["PATH"] = `${bin}:${path}`;
+    const sessions = join(dir, "sessions");
+    for (let index = 0; index < 4; index += 1) {
+      seedClaudeSession(sessions, { id: sessionId(index), cwd: packageDir, turns });
+    }
+    captured = captureStdout();
+    const storage = new TestStorage();
+
+    handle = await startClaudeCodeExtractor(storage, {
+      projectsPrefix: `${sessions}/`,
+    });
+    await handle.initialCatchUp;
+
+    const inRepository = await canonicalizePath(repository);
+    const inPackage = await canonicalizePath(packageDir);
+    const roots = (await allEvents(storage)).map(
+      (event) => event.metadata?.["canonical_root"],
+    );
+    // Only the turn resolved while git was silent has the guess.
+    expect(roots.sort()).toEqual([
+      inRepository,
+      inRepository,
+      inRepository,
+      inPackage,
+    ]);
+  }, 20_000);
 });

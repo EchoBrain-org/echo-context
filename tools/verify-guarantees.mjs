@@ -979,6 +979,14 @@ export const GUARANTEES = [
     proof: 'is resolved once for the session files that ran there',
   },
   {
+    id: 'project-guess-not-remembered',
+    rule: 'A project guessed because git gave no answer is not remembered for the other session files of that directory.',
+    where: 'Owner decision 5: "Repository identity must be the same in scoped and unscoped retrieval"',
+    violation: [text(LIFECYCLE, '  if (resolved.git_answered) {', '  {')],
+    tests: [PROJECT_LOOKUPS],
+    proof: 'is not remembered for the other session files that ran there',
+  },
+  {
     id: 'rewrite-stored',
     rule: 'A turn rewritten in place is stored again, not dropped as a duplicate.',
     where: OWNER_REPLAY,

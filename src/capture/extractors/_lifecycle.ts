@@ -1,7 +1,7 @@
 import type { Logger } from "../../logging/index.js";
 import {
   projectKeyForCanonicalRoot,
-  resolveCanonicalRoot,
+  resolveRoot,
 } from "../../project-identity.js";
 import { SOURCE_APP_FIELD } from "../../source-app.js";
 import type { Storage } from "../../storage/interface.js";
@@ -165,22 +165,25 @@ const PROJECT_IDENTITY_MS = 60_000;
 
 /** The project of a working directory. Resolving it runs `git`, so it is
  * remembered for every session file that ran there, and only for a minute:
- * a directory can become a repository after its first turn. */
+ * a directory can become a repository after its first turn. A root guessed
+ * because git gave no answer is not remembered: the next turn asks again. */
 async function projectIdentityOf(
   remembered: Map<string, RememberedProject>,
   observedRoot: string,
 ): Promise<RememberedProject["identity"]> {
   const known = remembered.get(observedRoot);
   if (known !== undefined && known.until > Date.now()) return known.identity;
-  const canonicalRoot = await resolveCanonicalRoot(observedRoot);
+  const resolved = await resolveRoot(observedRoot);
   const identity = {
-    canonical_root: canonicalRoot,
-    project_key: projectKeyForCanonicalRoot(canonicalRoot),
+    canonical_root: resolved.canonical_root,
+    project_key: projectKeyForCanonicalRoot(resolved.canonical_root),
   };
-  remembered.set(observedRoot, {
-    identity,
-    until: Date.now() + PROJECT_IDENTITY_MS,
-  });
+  if (resolved.git_answered) {
+    remembered.set(observedRoot, {
+      identity,
+      until: Date.now() + PROJECT_IDENTITY_MS,
+    });
+  }
   return identity;
 }
 

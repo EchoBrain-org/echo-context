@@ -155,7 +155,10 @@ interface CanonicalizeOptions {
   caseInsensitiveFilesystem?: boolean;
 }
 
-export async function gitToplevel(path: string): Promise<string | null> {
+/** What git says of a path: its repository's root, or null when it says the
+ * path is in none. Undefined when git gave no answer: it ran out of time or
+ * could not be run. */
+async function askGit(path: string): Promise<string | null | undefined> {
   try {
     const { stdout } = await execFileP('git', ['-C', path, 'rev-parse', '--show-toplevel'], {
       timeout: GIT_PROBE_TIMEOUT_MS,
@@ -163,23 +166,36 @@ export async function gitToplevel(path: string): Promise<string | null> {
     });
     const out = stdout.trim();
     return out.length > 0 ? out : null;
+  } catch (err) {
+    // An exit status is git's own refusal; anything else is no answer.
+    return typeof (err as { code?: unknown }).code === 'number' ? null : undefined;
+  }
+}
+
+export async function gitToplevel(path: string): Promise<string | null> {
+  return (await askGit(path)) ?? null;
+}
+
+export interface ResolvedRoot {
+  canonical_root: string;
+  /** False when git gave no answer, so the root is a guess from the folders
+   * above the path and may differ once git is asked again. */
+  git_answered: boolean;
+}
+
+export async function resolveRoot(path: string): Promise<ResolvedRoot> {
+  const toplevel = await askGit(path);
+  const gitAnswered = toplevel !== undefined;
+  try {
+    const root = toplevel ?? (await findAnchorRoot(path)) ?? path;
+    return { canonical_root: await canonicalizePath(root), git_answered: gitAnswered };
   } catch {
-    return null;
+    return { canonical_root: await canonicalizePath(path), git_answered: gitAnswered };
   }
 }
 
 export async function resolveCanonicalRoot(path: string): Promise<string> {
-  try {
-    const toplevel = await gitToplevel(path);
-    if (toplevel !== null) return canonicalizePath(toplevel);
-
-    const anchorRoot = await findAnchorRoot(path);
-    if (anchorRoot !== null) return canonicalizePath(anchorRoot);
-
-    return canonicalizePath(path);
-  } catch {
-    return canonicalizePath(path);
-  }
+  return (await resolveRoot(path)).canonical_root;
 }
 
 export async function canonicalizePath(path: string): Promise<string> {
