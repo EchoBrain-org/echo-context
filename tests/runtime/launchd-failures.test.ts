@@ -98,11 +98,18 @@ describe('a service that fails, and what the commands leave behind', () => {
 
   it('stops a new service that was healthy when a later step of the cutover failed', async () => {
     await scratch.installOld();
-    // The old agent cannot be disabled, which the cutover does last.
-    fakeLaunchd.behaviour.set(OLD, { failingVerbs: ['disable'] });
+    // The last step of a cutover records the healthy new service as accepted.
+    let newServiceWasHealthy = false;
+    fakeLaunchd.onChange = (call) => {
+      if (call === 'write cutover.json' && fakeLaunchd.isHealthy(NEW)) {
+        newServiceWasHealthy = true;
+        throw new Error('the receipt could not be written');
+      }
+    };
 
-    await expect(scratch.cutover()).rejects.toThrow(/disable failed/);
+    await expect(scratch.cutover()).rejects.toThrow(/the receipt could not be written/);
 
+    expect(newServiceWasHealthy).toBe(true);
     expect(fakeLaunchd.loaded()).toEqual([OLD]);
     expect(fakeLaunchd.isHealthy(OLD)).toBe(true);
     expect(readAuthorityReceipt(scratch.newConfig.home).status).toBe('cutover_failed');
