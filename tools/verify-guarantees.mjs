@@ -517,14 +517,20 @@ export const GUARANTEES = [
     rule: 'A stored event over the event budget is refused, never loaded, by a query and by a fetch by id.',
     where: AGENTS_MEMORY,
     violation: [
-      atStart(
-        SQLITE,
-        'SqliteStorage.loadEvent',
-        `${ALWAYS} return rowToEvent(this.payloadStmt.get($0.event_rowid) as EventRow);`,
-      ),
+      atStart(SQLITE, 'refuseOverBudget', `${ALWAYS} return;`),
     ],
     tests: [BUDGETS],
     proof: 'refuses a stored event over the event budget in a query and in a fetch by id',
+  },
+  {
+    id: 'event-budget-metadata-unread',
+    rule: 'A filter does not read metadata that is over the event budget; the row is refused.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text(SQLITE, 'COALESCE(octet_length(e.metadata), 0) > ${STORAGE_PAYLOAD_PAGE_BYTES}', '0 > ${STORAGE_PAYLOAD_PAGE_BYTES}'),
+    ],
+    tests: [BUDGETS],
+    proof: 'refuses a stored event whose metadata is over the event budget',
   },
   {
     id: 'page-scan-budget',

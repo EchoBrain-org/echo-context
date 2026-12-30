@@ -441,10 +441,17 @@ export function buildEventScan(filter: QueryFilter = {}): EventScan {
       "COALESCE(json_extract(e.metadata, '$.observation_kind'), '') != 'inherited'",
     );
   }
+  // A filter on metadata reads all of it. Metadata over the event budget is
+  // not read: the row passes as a match and is then refused by its size.
+  const postFilterSql =
+    postFilters.length === 0
+      ? "1"
+      : `CASE WHEN COALESCE(octet_length(e.metadata), 0) > ${STORAGE_PAYLOAD_PAGE_BYTES}
+              THEN 1 ELSE (${postFilters.join(" AND ")}) END`;
   const direction = descending ? "DESC" : "ASC";
   return {
     sql: `SELECT ${EVENT_DESCRIPTOR_COLUMNS_SQL},
-                 ${postFilters.length === 0 ? "1" : `(${postFilters.join(" AND ")})`} AS post_filter_matches
+                 ${postFilterSql} AS post_filter_matches
           FROM events e INDEXED BY ${index}
           ${clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : ""}
           ORDER BY e.timestamp ${direction}, e.id ${direction}`,
@@ -456,6 +463,22 @@ export function buildEventScan(filter: QueryFilter = {}): EventScan {
         ? filter.source_prefix
         : undefined,
   };
+}
+
+/** A stored row over the event budget is refused by its size, which was read
+ * without the row. */
+function refuseOverBudget(
+  descriptor: RawEventDescriptor,
+  operation: StoragePayloadOperation,
+): void {
+  if (descriptor.stored_bytes > STORAGE_PAYLOAD_PAGE_BYTES) {
+    throw new StorageBudgetExceededError({
+      code: "event_too_large",
+      operation,
+      stored_bytes: descriptor.stored_bytes,
+      budget_bytes: STORAGE_PAYLOAD_PAGE_BYTES,
+    });
+  }
 }
 
 /** Whether a query stops reading: its page has its rows, or it has inspected
@@ -628,19 +651,12 @@ export class SqliteStorage implements Storage {
     }
   }
 
-  /** Loads one row, or refuses it. The sizes were read without the row. */
+  /** Loads one row, or refuses it. */
   private loadEvent(
     descriptor: RawEventDescriptor,
     operation: StoragePayloadOperation,
   ): CaptureEvent {
-    if (descriptor.stored_bytes > STORAGE_PAYLOAD_PAGE_BYTES) {
-      throw new StorageBudgetExceededError({
-        code: "event_too_large",
-        operation,
-        stored_bytes: descriptor.stored_bytes,
-        budget_bytes: STORAGE_PAYLOAD_PAGE_BYTES,
-      });
-    }
+    refuseOverBudget(descriptor, operation);
     return rowToEvent(this.payloadStmt.get(descriptor.event_rowid) as EventRow);
   }
 
@@ -676,6 +692,7 @@ export class SqliteStorage implements Storage {
             return { events, next };
           }
           if (scan.headersOnly) {
+            refuseOverBudget(row, "query");
             events.push({ id: row.id, source: row.source, timestamp: row.timestamp, content: "" });
           } else {
             events.push(this.loadEvent(row, "query"));

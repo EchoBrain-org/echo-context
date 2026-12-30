@@ -496,6 +496,36 @@ describe('SqliteStorage hard read budgets', () => {
     storage.close();
   });
 
+  it('refuses a stored event whose metadata is over the event budget without reading the metadata', async () => {
+    const poisonPath = join(dir, 'legacy-poison-metadata.db');
+    new SqliteStorage(poisonPath).close();
+    const db = new Database(poisonPath);
+    db.prepare(
+      `INSERT INTO events (id, source, timestamp, content, metadata)
+       VALUES ('poison', 'git:poison', ?, 'small', ?)`,
+    ).run(
+      timestampAt(0),
+      JSON.stringify({ surface: 'fs', padding: 'x'.repeat(STORAGE_PAYLOAD_PAGE_BYTES) }),
+    );
+    db.close();
+    const { storage, loaded } = observed(poisonPath);
+    // A filter that reads metadata would have to read all of it to say the
+    // row does not match, so the row is refused before the filter sees it.
+    for (const filter of [
+      { exclude_metadata_surface: ['fs'] },
+      { metadata_match: { session_id: 'none' } },
+      { exclude_capture_fragments: true, headers_only: true },
+      { project_key: 'local:workspace:/elsewhere' },
+    ] satisfies QueryFilter[]) {
+      await expect(storage.query(filter), JSON.stringify(filter)).rejects.toMatchObject({
+        code: 'event_too_large',
+        operation: 'query',
+      });
+    }
+    expect(loaded()).toHaveLength(0);
+    storage.close();
+  });
+
   describe('events that together exceed a page', () => {
     // Eight events of exactly the event budget fill a page to its last byte.
     const source = 'git:large';
