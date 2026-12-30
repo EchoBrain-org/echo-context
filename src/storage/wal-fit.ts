@@ -1,4 +1,4 @@
-import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
 
 const WAL_HEADER_BYTES = 32;
@@ -6,6 +6,16 @@ const FRAME_HEADER_BYTES = 24;
 const WAL_MAGIC = [0x377f0682, 0x377f0683];
 /** SQLite keeps its file locks at this byte offset and never uses the page there. */
 const LOCK_BYTE_OFFSET = 0x40000000;
+
+/** SQLite's running log checksum over `bytes`, continued from `sum`. */
+function walChecksum(sum: [number, number], bytes: Buffer, big: boolean): [number, number] {
+  let [a, b] = sum;
+  for (let i = 0; i < bytes.length; i += 8) {
+    a = (a + (big ? bytes.readUInt32BE(i) : bytes.readUInt32LE(i)) + b) >>> 0;
+    b = (b + (big ? bytes.readUInt32BE(i + 4) : bytes.readUInt32LE(i + 4)) + a) >>> 0;
+  }
+  return [a, b];
+}
 
 /**
  * Refuse a database file whose write-ahead log was written for another file.
@@ -16,11 +26,14 @@ const LOCK_BYTE_OFFSET = 0x40000000;
  * replaced by an older one, by a copy from a backup for instance, while the
  * log of a killed process stayed beside it, and opening it would write that
  * log into the wrong file. Nothing is opened here: this reads the file's size
- * and the log's frame headers.
+ * and the log.
  */
-export function assertWalFitsDatabase(dbPath: string): void {
+export function assertWalFitsDatabase(path: string): void {
+  if (!existsSync(path)) return;
+  // SQLite keeps the log beside the file a symlink leads to.
+  const dbPath = realpathSync(path);
   const walPath = `${dbPath}-wal`;
-  if (!existsSync(dbPath) || !existsSync(walPath)) return;
+  if (!existsSync(walPath)) return;
   const wal = openSync(walPath, 'r');
   try {
     const header = Buffer.alloc(WAL_HEADER_BYTES);
@@ -32,16 +45,23 @@ export function assertWalFitsDatabase(dbPath: string): void {
     const pagesInFile = Math.floor(statSync(dbPath).size / pageSize);
     const lockPage = Math.floor(LOCK_BYTE_OFFSET / pageSize) + 1;
 
-    // Frames of the current log carry its salts and run from its start.
+    // Frames of the current log carry its salts and run from its start, as
+    // far as the checksum that runs through them holds. SQLite reads no
+    // further, and frames past that point are of commits it has discarded.
     const beyondFile = new Set<number>();
     let pagesAfterLastCommit = 0;
-    const frame = Buffer.alloc(FRAME_HEADER_BYTES);
+    const big = header.readUInt32BE(0) === WAL_MAGIC[1];
+    let sum = walChecksum([0, 0], header.subarray(0, 24), big);
+    const frame = Buffer.alloc(FRAME_HEADER_BYTES + pageSize);
     for (
       let offset = WAL_HEADER_BYTES;
-      readSync(wal, frame, 0, FRAME_HEADER_BYTES, offset) === FRAME_HEADER_BYTES &&
+      readSync(wal, frame, 0, frame.length, offset) === frame.length &&
       frame.subarray(8, 16).equals(salts);
-      offset += FRAME_HEADER_BYTES + pageSize
+      offset += frame.length
     ) {
+      sum = walChecksum(sum, frame.subarray(0, 8), big);
+      sum = walChecksum(sum, frame.subarray(FRAME_HEADER_BYTES), big);
+      if (frame.readUInt32BE(16) !== sum[0] || frame.readUInt32BE(20) !== sum[1]) break;
       const page = frame.readUInt32BE(0);
       if (page > pagesInFile) beyondFile.add(page);
       const pagesAfterCommit = frame.readUInt32BE(4);

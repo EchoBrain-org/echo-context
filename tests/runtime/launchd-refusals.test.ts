@@ -123,6 +123,16 @@ describe('what install and cutover refuse before they change anything', () => {
     log.writeUInt32BE(pageSize, 8);
     log.writeUInt32BE(1_000_000, 32);
     log.writeUInt32BE(1_000_000, 36);
+    // SQLite's checksum over the header, the frame's first words and its page.
+    const sum = [0, 0];
+    for (const [from, to] of [[0, 24], [32, 40], [56, log.length]] as const) {
+      for (let at = from; at < to; at += 8) {
+        sum[0] = (sum[0]! + log.readUInt32LE(at) + sum[1]!) >>> 0;
+        sum[1] = (sum[1]! + log.readUInt32LE(at + 4) + sum[0]) >>> 0;
+      }
+    }
+    log.writeUInt32BE(sum[0]!, 48);
+    log.writeUInt32BE(sum[1]!, 52);
     writeFileSync(`${scratch.newConfig.dbPath}-wal`, log);
 
     await expect(scratch.installNew()).rejects.toThrow(

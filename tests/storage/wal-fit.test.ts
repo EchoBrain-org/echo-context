@@ -4,10 +4,15 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
+  closeSync,
   readFileSync,
   rmSync,
+  statSync,
+  symlinkSync,
   truncateSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -116,6 +121,62 @@ describe('a write-ahead log left beside a database file', () => {
     reopened.close();
   });
 
+  it('refuses the same when the database path is a symlink, since the log lies beside the real file', async () => {
+    mkdirSync(join(dir, 'real'));
+    const real = join(dir, 'real', 'context.db');
+    const { db, add } = ledger(real);
+    add(300);
+    const backup = join(dir, 'backup.db');
+    await db.backup(backup);
+    add(600);
+    const restored = killedImage(real);
+    db.close();
+    copyFileSync(backup, restored);
+    const link = join(dir, 'context.db');
+    symlinkSync(restored, link);
+
+    expect(() => assertWalFitsDatabase(link)).toThrow(
+      /context\.db-wal does not belong to this database file/,
+    );
+    rmSync(`${restored}-wal`);
+    expect(() => assertWalFitsDatabase(link)).not.toThrow();
+  });
+
+  // A power cut can lose a block in the middle of the log. SQLite then reads
+  // the log only up to there and writes on from there, so frames of commits
+  // it has discarded stay behind the new ones, with the log's salts.
+  it('accepts a sound database whose log lost a block to a power cut, was written on, and was left by a kill', () => {
+    const path = join(dir, 'context.db');
+    const { db, add } = ledger(path);
+    db.pragma('wal_autocheckpoint = 0');
+    add(200);
+    const cut = killedImage(path);
+    db.close();
+    const blocks = Math.floor(statSync(`${cut}-wal`).size / 4_096);
+    expect(blocks).toBeGreaterThan(40);
+
+    for (let lost = blocks - 40; lost < blocks; lost += 2) {
+      const dbPath = killedImage(cut);
+      const wal = openSync(`${dbPath}-wal`, 'r+');
+      writeSync(wal, Buffer.alloc(4_096), 0, 4_096, lost * 4_096);
+      closeSync(wal);
+
+      const restarted = new Database(dbPath);
+      restarted.pragma('wal_autocheckpoint = 0');
+      // Enough to write over the frames the lost block lay in.
+      for (let n = 0; n < 3; n += 1) {
+        restarted
+          .prepare('INSERT INTO events (source, body) VALUES (?, ?)')
+          .run('fs:/sessions/after.jsonl', 'after the power cut');
+      }
+      const killed = killedImage(dbPath);
+      restarted.close();
+
+      expect(() => assertWalFitsDatabase(killed), `block ${lost} of ${blocks}`).not.toThrow();
+      expect(integrity(killed)).toBe('ok');
+    }
+  }, 60_000);
+
   it('accepts a database with no log, an empty log, and a log that is not one', () => {
     const path = join(dir, 'context.db');
     const { db, add } = ledger(path);
@@ -138,30 +199,49 @@ describe('a write-ahead log left beside a database file', () => {
     const lockPage = 0x40000000 / pageSize + 1;
     writeFileSync(path, '');
     truncateSync(path, (lockPage - 1) * pageSize);
+    // SQLite's log checksum, which runs on from the header through each frame.
+    let sum: [number, number] = [0, 0];
+    const checksum = (bytes: Buffer): void => {
+      for (let at = 0; at < bytes.length; at += 8) {
+        sum[0] = (sum[0] + bytes.readUInt32LE(at) + sum[1]) >>> 0;
+        sum[1] = (sum[1] + bytes.readUInt32LE(at + 4) + sum[0]) >>> 0;
+      }
+    };
+    const header = (): Buffer => {
+      const bytes = Buffer.alloc(32);
+      bytes.writeUInt32BE(0x377f0682, 0);
+      bytes.writeUInt32BE(3_007_000, 4);
+      bytes.writeUInt32BE(pageSize, 8);
+      bytes.writeUInt32BE(11, 16);
+      bytes.writeUInt32BE(22, 20);
+      sum = [0, 0];
+      checksum(bytes.subarray(0, 24));
+      bytes.writeUInt32BE(sum[0], 24);
+      bytes.writeUInt32BE(sum[1], 28);
+      return bytes;
+    };
     const frame = (page: number, sizeAfterCommit: number): Buffer => {
       const bytes = Buffer.alloc(24 + pageSize);
       bytes.writeUInt32BE(page, 0);
       bytes.writeUInt32BE(sizeAfterCommit, 4);
       bytes.writeUInt32BE(11, 8);
       bytes.writeUInt32BE(22, 12);
+      checksum(bytes.subarray(0, 8));
+      checksum(bytes.subarray(24));
+      bytes.writeUInt32BE(sum[0], 16);
+      bytes.writeUInt32BE(sum[1], 20);
       return bytes;
     };
-    const header = Buffer.alloc(32);
-    header.writeUInt32BE(0x377f0682, 0);
-    header.writeUInt32BE(3_007_000, 4);
-    header.writeUInt32BE(pageSize, 8);
-    header.writeUInt32BE(11, 16);
-    header.writeUInt32BE(22, 20);
 
     writeFileSync(
       `${path}-wal`,
-      Buffer.concat([header, frame(lockPage + 1, 0), frame(lockPage + 2, lockPage + 2)]),
+      Buffer.concat([header(), frame(lockPage + 1, 0), frame(lockPage + 2, lockPage + 2)]),
     );
     expect(() => assertWalFitsDatabase(path)).not.toThrow();
 
     writeFileSync(
       `${path}-wal`,
-      Buffer.concat([header, frame(lockPage + 1, 0), frame(lockPage + 3, lockPage + 3)]),
+      Buffer.concat([header(), frame(lockPage + 1, 0), frame(lockPage + 3, lockPage + 3)]),
     );
     expect(() => assertWalFitsDatabase(path)).toThrow(/does not belong to this database file/);
   });
