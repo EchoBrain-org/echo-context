@@ -232,7 +232,7 @@ function unansweredQuestion(oldestFirst: readonly NormalizedContextEvent[]): str
     const atom = oldestFirst[i]!;
     const initiator = atom.conversation?.initiator;
     if (initiator === 'agent' || initiator === 'system') continue;
-    return (atom.action.output ?? '').trimEnd().endsWith('?') ? atom.id : undefined;
+    return (atom.assistant_text ?? '').trimEnd().endsWith('?') ? atom.id : undefined;
   }
   return undefined;
 }

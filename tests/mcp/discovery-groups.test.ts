@@ -13,25 +13,17 @@ interface RowSpec {
   /** Workspace root; omitted for a row that stored no project. */
   root?: string;
   conversation?: ConversationRef;
-  input?: string;
   output?: string;
 }
 
 function row(spec: RowSpec): NormalizedContextEvent {
   const app = spec.app ?? spec.conversation?.provider ?? 'git';
   return {
-    schema_version: 1,
     id: spec.id,
     time: { occurred_at: spec.at },
     source: { app, raw_pointer: `fixture:${spec.id}` },
-    actors: [],
-    action: {
-      kind: 'message',
-      ...(spec.input !== undefined ? { input: spec.input } : {}),
-      ...(spec.output !== undefined ? { output: spec.output } : {}),
-    },
-    artifacts: [],
-    provenance: { source_event_id: spec.id, raw_payload_hash: spec.id, extractor_version: 'fixture' },
+    ...(spec.output !== undefined ? { assistant_text: spec.output } : {}),
+    provenance: { raw_payload_hash: spec.id },
     ...(spec.conversation !== undefined ? { conversation: spec.conversation } : {}),
     ...(spec.root !== undefined
       ? { project: { key: `local:workspace:${spec.root}`, canonical_root: spec.root } }
@@ -49,7 +41,6 @@ function thread(
     session_id: root,
     thread_id: root,
     root_thread_id: root,
-    thread_kind: 'root',
     initiator: 'human',
     ...extra,
   };
@@ -74,7 +65,6 @@ function mixedWindow(): NormalizedContextEvent[] {
       conversation: thread('codex', 'r1', {
         session_id: 'child',
         thread_id: 'child',
-        thread_kind: 'subagent',
         initiator: 'agent',
       }),
     }),
@@ -155,11 +145,7 @@ describe('discovery groups', () => {
     // The same rows with every text replaced: questions, TODOs, long answers.
     const loud = plain.map((atom, index) => ({
       ...atom,
-      action: {
-        ...atom.action,
-        input: index % 2 === 0 ? 'TODO follow up?' : 'x'.repeat(5_000),
-        output: index % 3 === 0 ? 'Shall I come back to this?' : 'FIXME',
-      },
+      assistant_text: index % 3 === 0 ? 'TODO: shall I come back to this?' : 'x'.repeat(5_000),
     }));
     for (const view of VIEWS) {
       const order = (atoms: NormalizedContextEvent[]): string[] =>
@@ -208,7 +194,6 @@ describe('the unanswered question of a thread', () => {
       at: `2026-07-01T10:${String(minute).padStart(2, '0')}:00.000Z`,
       root: '/work/q',
       conversation,
-      input: `ask ${id}`,
       output,
     });
   const field = (atoms: NormalizedContextEvent[], view: DiscoveryGroupBy = 'thread') =>
@@ -230,7 +215,6 @@ describe('the unanswered question of a thread', () => {
     const child = thread('claude_code', 'q', {
       session_id: 'sub',
       thread_id: 'sub',
-      thread_kind: 'subagent',
       initiator: 'agent',
     });
     expect(

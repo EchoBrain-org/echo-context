@@ -9,15 +9,12 @@ function observation(input: {
   kind?: 'original' | 'inherited' | 'unknown';
   occurredAt?: string;
   observedAt?: string;
-  content?: string;
 }) {
   return makeAtom({
     id: input.id,
     app: input.provider ?? 'codex',
     occurred_at: input.occurredAt ?? '2026-07-22T18:00:00.000Z',
     observed_at: input.observedAt,
-    input: input.content ?? 'same logical turn',
-    artifacts: [],
     conversation: {
       provider: input.provider ?? 'codex',
       session_id: `session-${input.id}`,

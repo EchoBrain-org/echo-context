@@ -1086,8 +1086,8 @@ export const GUARANTEES = [
     violation: [
       text(
         GROUPS,
-        "    return (atom.action.output ?? '').trimEnd().endsWith('?') ? atom.id : undefined;",
-        "    if ((atom.action.output ?? '').trimEnd().endsWith('?')) return atom.id;",
+        "    return (atom.assistant_text ?? '').trimEnd().endsWith('?') ? atom.id : undefined;",
+        "    if ((atom.assistant_text ?? '').trimEnd().endsWith('?')) return atom.id;",
       ),
     ],
     tests: [DISCOVERY],

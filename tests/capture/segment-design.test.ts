@@ -16,6 +16,7 @@ import {
 } from "../../src/capture/extractors/_shared.js";
 import { normalizeEvent } from "../../src/context-adapters/normalization.js";
 import { waitForNewTurns } from "../../src/mcp/tools/wait-for-new-turns.js";
+import { tryParseTurnPair } from "../../src/normalize/adapters/_shared.js";
 import { projectLogicalTurns } from "../../src/normalize/logical-turns.js";
 import type { CaptureEvent, EventId } from "../../src/storage/interface.js";
 import { allEvents, TestStorage } from "../fixtures/storage.js";
@@ -549,8 +550,9 @@ describe("the segment design", () => {
       const id = atom.conversation?.logical_turn_id;
       const turn = turns.get(id) ?? [id, "", "", []];
       turns.set(id, turn);
-      turn[1] += (atom.action.input ?? "").replaceAll("\n\n", "");
-      turn[2] += (atom.action.output ?? "").replaceAll("\n\n", "");
+      const said = tryParseTurnPair(byId.get(atom.id)!.content)!;
+      turn[1] += said.user.replaceAll("\n\n", "");
+      turn[2] += said.assistant.replaceAll("\n\n", "");
       const calls = byId.get(atom.id)!.metadata?.["tool_calls"] as
         | { call_id: string }[]
         | undefined;
