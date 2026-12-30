@@ -10,6 +10,13 @@
 //                                                            whose daemon never answers; the CLI
 //                                                            waits five minutes for each
 //   node tools/verify-operator-commands.mjs --real-launchd   against the user's launchd domain
+//   node tools/verify-operator-commands.mjs --previous PREFIX
+//                                                            upgrade from the release installed
+//                                                            and promoted in PREFIX, which is
+//                                                            only read. Without it the previous
+//                                                            version is this build promoted into
+//                                                            a second prefix, and the step that
+//                                                            needs an older schema is skipped.
 //
 // The default never calls /bin/launchctl. An interrupted run stops what it
 // started and removes its folder; a killed one is cleaned up by the next run.
@@ -42,6 +49,9 @@ import { claudeFixture, codexFixture, freePort, rpc } from './smoke-portable-onb
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const REAL_LAUNCHD = process.argv.includes('--real-launchd');
 const NEVER_HEALTHY = process.argv.includes('--never-healthy');
+const PREVIOUS_PREFIX = process.argv.includes('--previous')
+  ? process.argv[process.argv.indexOf('--previous') + 1]
+  : undefined;
 const COMMAND_TIMEOUT_MS = 120_000;
 // The CLI gives a new service five minutes to become healthy.
 const HEALTH_WAIT_TIMEOUT_MS = 420_000;
@@ -162,8 +172,8 @@ function run(command, args, { env, timeoutMs = COMMAND_TIMEOUT_MS, cwd } = {}) {
   });
 }
 
-async function cli(args, { env = {}, expectFailure = false, timeoutMs } = {}) {
-  const result = await run(cliPath, args, { env: operatorEnvironment(env), timeoutMs });
+async function cli(args, { env = {}, expectFailure = false, timeoutMs, bin = cliPath } = {}) {
+  const result = await run(bin, args, { env: operatorEnvironment(env), timeoutMs });
   const failed = result.status !== 0;
   if (failed !== expectFailure) {
     fail(
@@ -249,6 +259,26 @@ function writeSession(provider, marker) {
       : join(claudeDir, 'project', `${file}.jsonl`);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, `${lines.map((line) => JSON.stringify(line)).join('\n')}\n`);
+}
+
+/** What a database holds, read without writing to it: its schema version,
+ * whether SQLite finds it sound, and a digest of every event. */
+function ledger(dbPath) {
+  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  try {
+    const rows = db
+      .prepare('SELECT id, source, timestamp, content, metadata FROM events ORDER BY rowid')
+      .all();
+    return {
+      schema: db.pragma('user_version', { simple: true }),
+      sound: db.pragma('quick_check', { simple: true }) === 'ok',
+      events: rows.length,
+      digest: createHash('sha256').update(JSON.stringify(rows)).digest('hex'),
+      holding: (marker) => rows.filter((row) => row.content.includes(marker)).length,
+    };
+  } finally {
+    db.close();
+  }
 }
 
 function plistPath(name) {
@@ -432,6 +462,317 @@ process.stdout.write(JSON.stringify({
 }));
 `;
 
+/** upgrade and restore, from a previous release to the package built here. */
+async function upgradeSteps({ tarball, digests, port, label }) {
+  const [one, versioned, stale] = ['one', 'versioned', 'stale'].map(label);
+  const [homeOne, homeAdopted, homeSeed] = ['one', 'adopted', 'previous-seed'].map((name) =>
+    join(scratch, 'homes', name),
+  );
+  const domain = `gui/${process.getuid()}`;
+  const upgrade = (name, extra = []) => ['upgrade', '--label', name, ...extra, ...digests];
+  const record = (name) =>
+    JSON.parse(readFileSync(join(home, '.echo-context-authority', `${name}.upgrade.json`), 'utf8'));
+  const backupOf = (runtimeHome) => join(runtimeHome, 'backup', 'context.db');
+  const daemonPid = (name) => JSON.parse(readFileSync(join(fakeState, `${name}.json`), 'utf8')).pid;
+
+  let previous;
+  await step('a previous release to upgrade from', async () => {
+    let prefix = PREVIOUS_PREFIX;
+    if (prefix === undefined) {
+      prefix = join(scratch, 'previous-prefix');
+      const smoke = await run(
+        process.execPath,
+        [join(ROOT, 'tools', 'smoke-package.mjs'), tarball, '--prefix', prefix],
+        { cwd: ROOT, env: process.env },
+      );
+      if (smoke.status !== 0) fail(`package smoke of the previous prefix failed:\n${smoke.stderr}`);
+    }
+    const receiptPath = join(prefix, 'share', 'echo-context', 'promotion-receipt.json');
+    const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+    const bin = join(prefix, 'bin', 'echo-context');
+    const usage = (await run(bin, ['help'], { env: operatorEnvironment({ NODE_OPTIONS: '' }) })).stdout;
+    previous = {
+      bin,
+      version: receipt.version,
+      // Releases through 0.1.0-beta.11 install only on a copy `migrate` made.
+      copies: /\bmigrate --from\b/.test(usage),
+      digests: [
+        '--expected-artifact-digest',
+        receipt.artifactDigest,
+        '--expected-promotion-receipt-digest',
+        sha256(receiptPath),
+      ],
+    };
+    if (previous.copies) {
+      const seed = spawn(bin, ['daemon', 'run', ...runtimeOptions(homeSeed, port)], {
+        env: operatorEnvironment({ NODE_OPTIONS: '' }),
+        stdio: 'ignore',
+      });
+      children.add(seed);
+      writeFileSync(join(scratch, 'foreground.pid'), String(seed.pid));
+      await until('the previous release to create a database', () => health(port));
+      const exited = new Promise((resolveExit) => seed.once('exit', resolveExit));
+      seed.kill('SIGTERM');
+      await exited;
+      children.delete(seed);
+      rmSync(join(scratch, 'foreground.pid'), { force: true });
+    }
+  });
+
+  /** The previous release installed under `name`, serving `runtimeHome`. */
+  const installPrevious = async (name, runtimeHome) => {
+    if (previous.copies) {
+      await cli(['migrate', '--from', database(homeSeed), '--to', database(runtimeHome)], {
+        bin: previous.bin,
+      });
+    }
+    await cli(
+      ['install', '--label', name, ...runtimeOptions(runtimeHome, port), ...previous.digests],
+      { bin: previous.bin },
+    );
+    check(await servedBy(port, name), `the previous release is not serving under ${name}`);
+  };
+
+  const captured = (runtimeHome, marker) => () => ledger(database(runtimeHome)).holding(marker) > 0;
+
+  /** Exactly one of this run's agents is loaded, it is the one serving, and
+   * its database is sound and at the schema its binary writes. */
+  const expectServing = async (name, runtimeHome, version) => {
+    await until(`${name} to serve`, () => servedBy(port, name));
+    const details = await health(port);
+    check(details.version === version, `${name} serves ${details.version}, not ${version}`);
+    const others = labels.filter((other) => other !== name && loaded(other));
+    check(others.length === 0, `also loaded: ${others.join(' ')}`);
+    check(listeners(port).length === 1, `listeners on the port: ${listeners(port).join(', ')}`);
+    check(ledger(database(runtimeHome)).sound, 'the database fails quick_check');
+  };
+  const newVersion = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version;
+
+  let before;
+  let newSchema;
+  await step('the previous release is installed under the one label and has captured turns', async () => {
+    await installPrevious(one, homeOne);
+    writeSession('codex', 'upgrade-codex-before');
+    writeSession('claude', 'upgrade-claude-before');
+    await until('the previous release to store the Codex turn', captured(homeOne, 'upgrade-codex-before'));
+    await until('the previous release to store the Claude turn', captured(homeOne, 'upgrade-claude-before'));
+    before = ledger(database(homeOne));
+  });
+
+  if (!REAL_LAUNCHD) {
+    await step('upgrade is refused, with the service still running, when the backup cannot be written', async () => {
+      const readOnly = join(scratch, 'read-only');
+      mkdirSync(readOnly, { mode: 0o500 });
+      const pid = daemonPid(one);
+      const refused = await cli(upgrade(one, ['--backup-dir', readOnly]), { expectFailure: true });
+      check(/cannot be written/.test(refused.stderr), `unexpected refusal: ${refused.stderr}`);
+      check(daemonPid(one) === pid && alive(pid), 'the refused upgrade stopped the service');
+      check(!existsSync(join(home, '.echo-context-authority', `${one}.upgrade.json`)), 'a refused upgrade left a record');
+    });
+  }
+
+  await step('upgrade: rows unchanged, the new version healthy, capture resumes without re-reading', async () => {
+    const result = JSON.parse((await cli(upgrade(one))).stdout);
+    check(result.outcome === 'upgraded', `outcome ${result.outcome}`);
+    await expectServing(one, homeOne, newVersion);
+    const after = ledger(database(homeOne));
+    newSchema = after.schema;
+    check(after.digest === before.digest, `the upgrade changed the stored events: ${before.events} before, ${after.events} after`);
+    check(record(one).step === 'done', `the record says ${record(one).step}`);
+    const backup = ledger(backupOf(homeOne));
+    check(backup.sound && backup.digest === before.digest && backup.schema === before.schema, 'the backup is not the database as the previous release left it');
+    writeSession('claude', 'upgrade-claude-after');
+    await until('the new version to store a new turn', captured(homeOne, 'upgrade-claude-after'));
+    const resumed = ledger(database(homeOne));
+    check(
+      resumed.events === before.events + resumed.holding('upgrade-claude-after') &&
+        resumed.holding('upgrade-codex-before') === before.holding('upgrade-codex-before'),
+      `capture re-read history: ${before.events} events before, ${resumed.events} after one new turn`,
+    );
+    const again = JSON.parse((await cli(upgrade(one))).stdout);
+    check(again.outcome === 'unchanged', `a second upgrade did ${again.outcome}`);
+    check(ledger(backupOf(homeOne)).digest === before.digest, 'a second upgrade replaced the backup');
+    checkNoCredentialWritten();
+  });
+
+  await step('restore: the previous release on its backup, and the turns captured since are captured again', async () => {
+    const result = JSON.parse((await cli(['restore', '--label', one])).stdout);
+    check(result.outcome === 'restored', `outcome ${result.outcome}`);
+    await expectServing(one, homeOne, previous.version);
+    await until('the previous release to capture the later turn again', captured(homeOne, 'upgrade-claude-after'));
+    const restored = ledger(database(homeOne));
+    check(restored.schema === before.schema, `schema ${restored.schema} after the restore`);
+    check(
+      restored.events === before.events + restored.holding('upgrade-claude-after') &&
+        restored.holding('upgrade-codex-before') === before.holding('upgrade-codex-before') &&
+        restored.holding('upgrade-claude-before') === before.holding('upgrade-claude-before'),
+      `the restore lost or repeated history: ${before.events} before, ${restored.events} after`,
+    );
+    before = restored;
+  });
+
+  if (!REAL_LAUNCHD) {
+    /** Kill the upgrade when it has done the work of `at` and not yet recorded it. */
+    const killedUpgrade = async (at) => {
+      const killed = await run(cliPath, upgrade(one), {
+        env: operatorEnvironment({ FAKE_LAUNCHD_FAULT: `kill-at-${at}:${one}` }),
+      });
+      check(killed.signal === 'SIGKILL', `the upgrade was not killed at ${at}: ${killed.stderr}`);
+    };
+    const finishByUpgrade = async () => {
+      const result = JSON.parse((await cli(upgrade(one))).stdout);
+      check(result.outcome === 'upgraded', `outcome ${result.outcome}: ${result.error}`);
+      await expectServing(one, homeOne, newVersion);
+      check(ledger(database(homeOne)).digest === before.digest, 'the finished upgrade changed the stored events');
+      check(record(one).step === 'done', `the record says ${record(one).step}`);
+    };
+    const backToPrevious = async (options) => {
+      const result = JSON.parse((await cli(['restore', '--label', one], options)).stdout);
+      check(result.outcome === 'restored', `outcome ${result.outcome}`);
+      await expectServing(one, homeOne, previous.version);
+      const restored = ledger(database(homeOne));
+      check(restored.schema === before.schema && restored.digest === before.digest, 'the restore did not return the database as the previous release left it');
+    };
+
+    await step('upgrade killed after the stop: run again, it finishes', async () => {
+      await killedUpgrade('stopped');
+      check((await health(port)) === undefined, 'something serves after the kill');
+      await finishByUpgrade();
+      await backToPrevious();
+    });
+
+    await step('upgrade killed after the backup: restore returns to the previous release', async () => {
+      await killedUpgrade('backed_up');
+      check(ledger(backupOf(homeOne)).digest === before.digest, 'the backup was not complete at the kill');
+      await backToPrevious();
+    });
+
+    await step('upgrade killed after the migration: run again, it finishes', async () => {
+      await killedUpgrade('migrated');
+      await finishByUpgrade();
+      await backToPrevious();
+    });
+
+    await step('upgrade killed after the new plist: restore returns to the previous release', async () => {
+      await killedUpgrade('installed');
+      await backToPrevious();
+    });
+
+    await step('upgrade killed after the start, and the restore after it killed too: each run again finishes', async () => {
+      await killedUpgrade('done');
+      check((await health(port)) !== undefined, 'the new version was not serving at the kill');
+      await finishByUpgrade();
+      const killed = await run(cliPath, ['restore', '--label', one], {
+        env: operatorEnvironment({ FAKE_LAUNCHD_FAULT: `kill-at-restored:${one}` }),
+      });
+      check(killed.signal === 'SIGKILL', `the restore was not killed: ${killed.stderr}`);
+      check(record(one).step === 'restoring', `the record says ${record(one).step}`);
+      await backToPrevious();
+    });
+
+    await step('upgrade whose new version never becomes healthy returns to the previous release', async () => {
+      const failed = await cli(upgrade(one, ['--health-timeout', '6']), {
+        env: { FAKE_LAUNCHD_FAULT: `never-answers:${one}` },
+        expectFailure: true,
+      });
+      const result = JSON.parse(failed.stdout);
+      check(result.outcome === 'restored' && /did not become exact-artifact healthy/.test(result.error), `unexpected result: ${failed.stdout}`);
+      await expectServing(one, homeOne, previous.version);
+      check(ledger(database(homeOne)).digest === before.digest, 'the failed upgrade lost or changed a row');
+    });
+
+    if (before.schema < newSchema) {
+      await step('upgrade whose migration fails returns to the previous release on its backup', async () => {
+        // The table the next migration creates is already there, as when
+        // 0.1.0-beta.9 met a table it meant to create.
+        const live = new Database(database(homeOne));
+        live.exec('CREATE TABLE context_database (unexpected)');
+        live.close();
+        const failed = await cli(upgrade(one), { expectFailure: true });
+        const result = JSON.parse(failed.stdout);
+        check(result.outcome === 'restored' && /context_database already exists/.test(result.error), `unexpected result: ${failed.stdout}`);
+        await expectServing(one, homeOne, previous.version);
+        const restored = ledger(database(homeOne));
+        check(restored.schema === before.schema && restored.digest === before.digest, 'the failed migration lost or changed a row');
+        const cleared = new Database(database(homeOne));
+        cleared.exec('DROP TABLE context_database');
+        cleared.close();
+      });
+    } else {
+      steps.push({ step: 'SKIPPED: a failing migration needs --previous with an older schema', seconds: 0 });
+    }
+  }
+
+  await step('a backup restored by hand with the documented commands, after the daemon was killed mid-write, is accepted', async () => {
+    await cli(upgrade(one));
+    await expectServing(one, homeOne, newVersion);
+    const byHand = join(scratch, 'by-hand.db');
+    const sqlite = (args) => run('/usr/bin/sqlite3', args, { env: operatorEnvironment({ NODE_OPTIONS: '' }) });
+    check((await sqlite([database(homeOne), `.backup '${byHand}'`])).status === 0, 'sqlite3 .backup failed');
+    const backedUp = ledger(byHand);
+    writeSession('codex', 'upgrade-codex-by-hand');
+    if (!REAL_LAUNCHD) process.kill(daemonPid(one), 'SIGKILL');
+    await launchctl(['bootout', `${domain}/${one}`]);
+    await until('the service to stop', async () => (await health(port)) === undefined);
+    check((await sqlite([database(homeOne), `.restore '${byHand}'`])).status === 0, 'sqlite3 .restore failed');
+    check(ledger(database(homeOne)).digest === backedUp.digest, 'the restored database is not the backup');
+    await launchctl(['bootstrap', domain, plistPath(one)]);
+    await expectServing(one, homeOne, newVersion);
+    await until('the turn written at the kill to be captured', captured(homeOne, 'upgrade-codex-by-hand'));
+    const after = ledger(database(homeOne));
+    check(after.sound, 'the database fails quick_check after the restore');
+    check(after.events === backedUp.events + after.holding('upgrade-codex-by-hand'), 'the restore lost or repeated history');
+    await cli(['uninstall', '--label', one]);
+  });
+
+  await step('adoption: a versioned label, with another old agent on the port, becomes the one label', async () => {
+    await installPrevious(versioned, homeAdopted);
+    writeSession('claude', 'upgrade-claude-adopted');
+    await until('the previous release to store a turn', captured(homeAdopted, 'upgrade-claude-adopted'));
+    const adopted = ledger(database(homeAdopted));
+    // An agent an earlier upgrade left behind: enabled, not loaded, same port.
+    writeFileSync(
+      plistPath(stale),
+      readFileSync(plistPath(versioned), 'utf8')
+        .replaceAll(versioned, stale)
+        .replaceAll(homeAdopted, join(scratch, 'homes', 'stale')),
+    );
+    const adopt = upgrade(one, ['--from-label', versioned]);
+    const refused = await cli(adopt, { expectFailure: true });
+    check(
+      refused.stderr.includes(`launchctl bootout ${domain}/${stale}; launchctl disable ${domain}/${stale}`),
+      `the refusal does not name the two commands: ${refused.stderr}`,
+    );
+    check(await servedBy(port, versioned), 'the refused adoption disturbed the running service');
+    await launchctl(['bootout', `${domain}/${stale}`]);
+    await launchctl(['disable', `${domain}/${stale}`]);
+
+    if (!REAL_LAUNCHD) {
+      const killed = await run(cliPath, adopt, {
+        env: operatorEnvironment({ FAKE_LAUNCHD_FAULT: `kill-at-installed:${one}` }),
+      });
+      check(killed.signal === 'SIGKILL', `the adoption was not killed: ${killed.stderr}`);
+      check(existsSync(plistPath(one)) && !existsSync(plistPath(versioned)), 'the kill did not fall between the two plists');
+    }
+    const result = JSON.parse((await cli(adopt)).stdout);
+    check(result.outcome === 'upgraded' && result.label === one, `unexpected result: ${JSON.stringify(result)}`);
+    await expectServing(one, homeAdopted, newVersion);
+    check(!existsSync(plistPath(versioned)), 'the versioned plist is still there');
+    check(existsSync(plistPath(stale)), 'the other old agent was removed');
+    check(plistValue(one, 'ECHO_CONTEXT_DB_PATH') === database(homeAdopted), 'the adoption moved the database');
+    check(ledger(database(homeAdopted)).digest === adopted.digest, 'the adoption changed the stored events');
+
+    const back = JSON.parse((await cli(['restore', '--label', one])).stdout);
+    check(back.outcome === 'restored' && back.label === versioned, `unexpected result: ${JSON.stringify(back)}`);
+    await expectServing(versioned, homeAdopted, previous.version);
+    check(!existsSync(plistPath(one)), 'the restore left the new plist');
+    check(ledger(database(homeAdopted)).digest === adopted.digest, 'the restore changed the stored events');
+
+    for (const name of [versioned, stale]) await cli(['uninstall', '--label', name]);
+    check((await health(port)) === undefined, 'a service is still answering');
+  });
+}
+
 async function main() {
   removeStaleRuns();
   scratch = realpathSync(mkdtempSync(join(tmpdir(), SCRATCH_PREFIX)));
@@ -444,7 +785,7 @@ async function main() {
   claudeDir = join(scratch, 'sessions', 'claude');
   const runId = randomBytes(4).toString('hex');
   const label = (name) => `com.echo.context.verify-${runId}.${name}`;
-  labels = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map(label);
+  labels = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'one', 'versioned', 'stale'].map(label);
 
   const liveBefore = liveLaunchdState();
   // The session folders exist before any daemon starts, as on a machine that
@@ -474,13 +815,14 @@ async function main() {
   }
 
   let digests;
+  let tarball;
   await step('build, pack, install into a scratch prefix and promote', async () => {
     const packed = await run('npm', ['pack', '--json', '--pack-destination', scratch], {
       cwd: ROOT,
       env: process.env,
     });
     if (packed.status !== 0) fail(`npm pack failed:\n${packed.stderr}`);
-    const tarball = join(scratch, JSON.parse(packed.stdout)[0].filename);
+    tarball = join(scratch, JSON.parse(packed.stdout)[0].filename);
     const prefix = join(scratch, 'prefix');
     const smoke = await run(
       process.execPath,
@@ -784,6 +1126,8 @@ async function main() {
     check(listeners(port).length === 0, 'something still listens on the port after uninstall');
     check(readdirSync(launchAgents).length === 0, 'plists remain in the scratch LaunchAgents folder');
   });
+
+  await upgradeSteps({ tarball, digests, port, label });
 
   check(liveLaunchdState() === liveBefore, 'the real LaunchAgents folder or loaded echo jobs changed');
   return {

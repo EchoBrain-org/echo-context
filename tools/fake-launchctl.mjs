@@ -18,6 +18,8 @@
 //   never-answers      the job's first start is a program that never opens its port
 //   fail-accept        the write that records the label's healthy new service
 //                      as accepted fails, once
+//   kill-at-<step>     the calling process dies when an upgrade of the label
+//                      has done the work of that step and is about to record it
 
 import childProcess from 'node:child_process';
 import fs, { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -229,6 +231,10 @@ fs.renameSync = (from, to) => {
     if (receipt.status === 'active_next' && fault('fail-accept', receipt.nextLabel)) {
       throw Object.assign(new Error('ENOSPC: no space left on device, rename'), { code: 'ENOSPC' });
     }
+  }
+  if (basename(String(to)).endsWith('.upgrade.json')) {
+    const record = JSON.parse(readFileSync(from, 'utf8'));
+    if (fault(`kill-at-${record.step}`, record.label)) process.kill(process.pid, 'SIGKILL');
   }
   return realRenameSync(from, to);
 };
