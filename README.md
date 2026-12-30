@@ -451,7 +451,9 @@ and normalization layers continue to recognize those historical records.
 ## Founder-live and cutover
 
 First prove the exact installed artifact in an isolated lane. Its database,
-home, port, and launchd label are intentionally separate from final authority:
+home, port, and launchd label are intentionally separate from final authority.
+Give it a port that no other agent uses: `install` refuses a port that another
+enabled or running agent of this package names in its plist, and says which.
 
 ```sh
 FOUNDER_HOME="$HOME/.echo-context-founder-live"
@@ -464,10 +466,10 @@ FOUNDER_HOME="$HOME/.echo-context-founder-live"
   --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST" \
   --home "$FOUNDER_HOME" \
   --db "$FOUNDER_HOME/data/context.db" \
-  --port 39478 \
+  --port 39479 \
   --label com.echo.context.candidate
 
-"$EXACT_CLI" status --port 39478
+"$EXACT_CLI" status --port 39479
 ```
 
 Exercise health, the service API, all six MCP tools, capture catch-up, bounded
@@ -497,6 +499,10 @@ FINAL_DB="$FINAL_HOME/data/context.db"
   --db "$FINAL_DB" \
   --label com.echo.context
 ```
+
+`--legacy-db` is the database the legacy agent runs on. For an agent of this
+package that is the `ECHO_CONTEXT_DB_PATH` in its plist, and `cutover` refuses
+any other path; the copy check below compares the new database against it.
 
 `cutover` unloads the named legacy service when it is running, starts the exact
 package at the configured endpoint, and accepts readiness only
@@ -540,28 +546,33 @@ service and gives it as long to become healthy as a cutover gives the next one;
 if that is not long enough it reports so and leaves the service running, and
 running it again finishes the recovery. For an interrupted rollback it finishes
 the rollback; if the legacy service does not become healthy in time it returns
-to the next service, as `rollback` itself does, and reports `next` as the
-accepted authority.
+to the next service, as `rollback` itself does. It then reports `next` as the
+accepted authority, prints why the rollback was not finished
+(`rollbackNotFinished`), and exits with status 2 rather than 0, because the
+service running is the one the operator was leaving.
 
 `cutover`, `rollback` and `recover` manage only the two labels they are given.
-Any other agent that uses the same port must be disabled by hand before a
-cutover, or it can win the port at the next login. A machine upgraded from
-0.1.0-beta.10 still has that version's agent, `com.echo.context.live`, enabled
-and not loaded. List what is disabled with
-`launchctl print-disabled gui/$(id -u)`, then either disable the old agent:
+Any other agent that uses the same port could win it at the next login, so
+`cutover` and `install` first read `~/Library/LaunchAgents` and refuse, before
+changing anything, while another agent of this package names the same port
+and is enabled or running. The message names the agent and the commands. A
+machine upgraded from 0.1.0-beta.10 still has that version's agent,
+`com.echo.context.live`, enabled and not loaded. Either disable it:
 
 ```sh
+launchctl bootout gui/$(id -u)/com.echo.context.live   # "No such process" is fine
 launchctl disable gui/$(id -u)/com.echo.context.live
 ```
 
 or cut over onto its label, which replaces its plist (here from an agent
-labelled `com.echo.context.beta11`; add the port if it is not the default):
+labelled `com.echo.context.beta11`, whose database is the
+`ECHO_CONTEXT_DB_PATH` in its plist; add the port if it is not the default):
 
 ```sh
 "$EXACT_CLI" cutover \
   --label com.echo.context.live --replace \
   --legacy-label com.echo.context.beta11 \
-  --legacy-db "$LEGACY_DB" \
+  --legacy-db "$BETA11_DB" \
   --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
   --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST" \
   --home "$FINAL_HOME" --db "$FINAL_DB"
@@ -591,16 +602,30 @@ working. The same steps are the way out when `recover` reports that the
 legacy service of an interrupted cutover cannot start, and when neither service
 was accepted after a failed rollback.
 
+If a command reports `authority receipt is not readable`, the receipt file it
+names was damaged, by a power cut for instance. Move that file aside, stop and
+disable the agent that should not run, and reinstall the other with
+`install --replace`. `rollback` and `recover` need a new cutover after that.
+
 ### Restoring the database from a backup
 
 The daemon is bound to its database by path and inode. Stop the service, then
-restore in a way that keeps the file:
+restore into the file that is there:
 
 ```sh
 sqlite3 "$FINAL_DB" ".restore '/path/to/backup.db'"
-# or
-cp /path/to/backup.db "$FINAL_DB"
 ```
+
+Do not copy a backup over the database. After a crash the old write-ahead log
+(`context.db-wal`) is still beside it, and SQLite would write that log into
+the copied file and damage it. The daemon checks for this before it opens the
+database and refuses to start, leaving the file as it is, with
+`context.db-wal does not belong to this database file`. The agent discards the
+message; `install --replace` with the usual arguments makes the same check and
+prints it. If the file was copied from a backup, delete
+`context.db-wal` and `context.db-shm` and start the service again. The check
+cannot see a log that was restarted after the backup was taken while the
+database did not grow in between, so `.restore` remains the way to restore.
 
 A restore that puts another file at the path is refused at start with
 `configured database digest does not match runtime database identity`, which
