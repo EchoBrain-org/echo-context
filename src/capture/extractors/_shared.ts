@@ -1430,6 +1430,69 @@ export async function readJsonlTail(
   }
 }
 
+/** The complete lines of one bounded read, for a provider's parser. */
+export interface JsonlPageLines {
+  lines: string[];
+  lineEndOffsets: number[];
+  firstLineOffset: number;
+  /** Where the last line ends. */
+  throughOffset: number;
+  mtimeMs: number;
+  /** The read stopped at the byte budget, not at the end of the file. */
+  capped: boolean;
+  /** The file ends here and has not been written for a while. An
+   * interrupted pass may already have stored its open turn as a segment
+   * ending at this page's end, so its replay makes the same cut. */
+  quiet: boolean;
+  readSnapshot: JsonlReadSnapshot;
+}
+
+/** A read with nothing to parse: no new bytes, or a record larger than one
+ * read window, which is stored as raw fragments instead. */
+export interface JsonlPageWithoutLines {
+  lines?: undefined;
+  readSnapshot?: JsonlReadSnapshot;
+  rawRecord?: { through: number; ended: boolean };
+}
+
+/** Read the next bounded page of a session file for its parser. */
+export async function readJsonlPage(
+  jsonlPath: string,
+  offset: number,
+  resume: { replayThrough?: number; inRawRecord?: boolean },
+  log: Logger,
+): Promise<JsonlPageLines | JsonlPageWithoutLines> {
+  const tail = await readJsonlTail(
+    jsonlPath,
+    offset,
+    log,
+    resume.replayThrough,
+  );
+  if (tail === null || tail.snapshot === undefined) return {};
+  const { lines, lineEndOffsets, capped, mtimeMs, snapshot } = tail;
+  if (lines.length === 0 || resume.inRawRecord === true) {
+    return {
+      readSnapshot: snapshot,
+      rawRecord: {
+        through: lineEndOffsets[0] ?? snapshot.through_offset,
+        ended: lines.length > 0,
+      },
+    };
+  }
+  return {
+    lines,
+    lineEndOffsets,
+    firstLineOffset: tail.firstLineOffset,
+    throughOffset: lineEndOffsets[lineEndOffsets.length - 1]!,
+    mtimeMs,
+    capped,
+    quiet:
+      resume.replayThrough !== undefined ||
+      (!capped && Date.now() - mtimeMs >= JSONL_QUIET_MS),
+    readSnapshot: snapshot,
+  };
+}
+
 /** If the operation fails, a concurrent source rewrite takes precedence so
  * the extractor can rewind and retry under a new generation. */
 export async function withJsonlReadSnapshot<T>(

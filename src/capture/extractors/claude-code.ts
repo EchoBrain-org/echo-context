@@ -5,11 +5,6 @@ import { createLogger } from "../../logging/index.js";
 import { isValidLogicalTurnId } from "../../normalize/logical-turn-id.js";
 import type { Storage } from "../../storage/interface.js";
 import { probeGitState, readBranch } from "../git-state.js";
-import { createExtractorFilesystemPolicy } from "../pipeline.js";
-import {
-  projectKeyForCanonicalRoot,
-  resolveCanonicalRoot,
-} from "../../project-identity.js";
 import { SOURCE_APP_FIELD } from "../../source-app.js";
 import {
   classifyContextInitiator,
@@ -17,34 +12,15 @@ import {
   type ObservationKind,
 } from "../logical-identity.js";
 import { CLAUDE_CODE_APP } from "../provider-apps.js";
+import { startJsonlExtractor, type JsonlProvider } from "./_lifecycle.js";
 import {
   consumeRecord,
   dedupStrings,
-  assertJsonlReadSnapshotCurrent,
-  assertJsonlSourceSnapshotCurrent,
-  classifyJsonlDiscontinuity,
-  createBoundedResourceCache,
-  inspectJsonlCheckpointProof,
-  inspectJsonlSource,
-  JSONL_QUIET_MS,
   MAX_SEGMENT_TEXT_CHARS,
-  makeJsonlCheckpointSource,
-  readJsonlTail,
-  readJsonlCheckpointSource,
-  readJsonlOpenTurn,
-  readJsonlRawFallback,
+  readJsonlPage,
   segmentParts,
-  lastTimestampAt,
-  storeJsonlTurn,
-  storeOversizedRecordPage,
-  withJsonlReadSnapshot,
-  wireJsonlExtractor,
   type ExtractorHandle,
-  type JsonlCheckpointSource,
-  type JsonlRawFallback,
-  JsonlSourceChangedError,
   type JsonlReadSnapshot,
-  type JsonlSourceInspection,
 } from "./_shared.js";
 import {
   buildToolCall,
@@ -436,43 +412,25 @@ export async function extractClaudeCodeTurns(
   lastByteOffset: number,
   resume: ClaudeCodeResume = {},
 ): Promise<ExtractClaudeCodeResult> {
-  const unchanged: ExtractClaudeCodeResult = {
-    turns: [],
-    newOffset: lastByteOffset,
-    ...(resume.open !== undefined ? { open: resume.open } : {}),
-  };
-  const tail = await readJsonlTail(
-    jsonlPath,
-    lastByteOffset,
-    log,
-    resume.replayThrough,
-  );
-  if (tail === null || tail.snapshot === undefined) return unchanged;
+  const page = await readJsonlPage(jsonlPath, lastByteOffset, resume, log);
+  if (page.lines === undefined) {
+    return {
+      turns: [],
+      newOffset: lastByteOffset,
+      ...(resume.open !== undefined ? { open: resume.open } : {}),
+      ...page,
+    };
+  }
   const {
     lines,
     lineEndOffsets,
     firstLineOffset,
+    throughOffset,
     mtimeMs: fileMtime,
     capped,
-    snapshot: readSnapshot,
-  } = tail;
-  if (lines.length === 0 || resume.inRawRecord === true) {
-    return {
-      ...unchanged,
-      readSnapshot,
-      rawRecord: {
-        through: lineEndOffsets[0] ?? readSnapshot.through_offset,
-        ended: lines.length > 0,
-      },
-    };
-  }
-  const throughOffset = lineEndOffsets[lineEndOffsets.length - 1]!;
-  // Quiet: the file ends here and has not been written for a while. An
-  // interrupted pass may already have stored its open turn as a segment
-  // ending at this page's end, so its replay must make the same cut.
-  const quiet =
-    resume.replayThrough !== undefined ||
-    (!capped && Date.now() - fileMtime >= JSONL_QUIET_MS);
+    quiet,
+    readSnapshot,
+  } = page;
   const session_id = deriveSessionId(jsonlPath);
   const project = deriveProject(jsonlPath);
 
@@ -840,637 +798,88 @@ function matchToolCalls(
   return calls;
 }
 
+/** A turn's metadata, in the key order it is stored in. */
+async function claudeCodeMetadata(
+  turn: ClaudeCodeTurn,
+  turnIndex: number,
+): Promise<Record<string, unknown>> {
+  const metadata: Record<string, unknown> = {
+    [SOURCE_APP_FIELD]: CLAUDE_CODE_APP,
+    project: turn.project,
+    session_id: turn.session_id,
+    turn_index: turnIndex,
+    mtime: turn.mtime,
+    byte_offset: turn.byte_offset,
+  };
+  if (turn.logical_turn_id !== undefined)
+    metadata["logical_turn_id"] = turn.logical_turn_id;
+  if (turn.occurred_at !== undefined)
+    metadata["occurred_at"] = turn.occurred_at;
+  if (turn.observed_at !== undefined)
+    metadata["observed_at"] = turn.observed_at;
+  if (turn.observation_kind !== undefined)
+    metadata["observation_kind"] = turn.observation_kind;
+  if (turn.initiator !== undefined) metadata["initiator"] = turn.initiator;
+  if (turn.thread_id !== undefined) metadata["thread_id"] = turn.thread_id;
+  if (turn.root_thread_id !== undefined)
+    metadata["root_thread_id"] = turn.root_thread_id;
+  if (turn.thread_kind !== undefined)
+    metadata["thread_kind"] = turn.thread_kind;
+  if (turn.agent_id !== undefined) metadata["agent_id"] = turn.agent_id;
+  if (turn.had_tool_use) metadata["had_tool_use"] = true;
+  if (turn.repo_root !== undefined) metadata["repo_root"] = turn.repo_root;
+  if (turn.files_referenced !== undefined)
+    metadata["files_referenced"] = turn.files_referenced;
+  if (turn.tool_calls !== undefined) metadata["tool_calls"] = turn.tool_calls;
+  if (turn.thinking !== undefined) metadata["thinking"] = turn.thinking;
+  if (turn.permission_mode !== undefined)
+    metadata["permission_mode"] = turn.permission_mode;
+  if (turn.cli_version !== undefined)
+    metadata["cli_version"] = turn.cli_version;
+  if (turn.model !== undefined) metadata["model"] = turn.model;
+  const gitState = await probeGitState(turn.repo_root, turn.timestamp);
+  if (gitState !== undefined) {
+    metadata["git_state"] = gitState;
+  } else if (turn.git_branch_jsonl !== undefined) {
+    // Stale turn: the probe refused, but the JSONL gitBranch was recorded at
+    // turn time. head_sha and dirty_count are unrecoverable.
+    metadata["git_state"] = {
+      captured_at: turn.timestamp,
+      fresh: false,
+      branch: turn.git_branch_jsonl,
+    };
+  }
+  const branch = turn.git_branch_jsonl ?? (await readBranch(turn.repo_root));
+  if (branch !== undefined) metadata["branch"] = branch;
+  return metadata;
+}
+
+const claudeCode: JsonlProvider<
+  ClaudeCodeTurn,
+  ClaudeCodeOpenTurn,
+  Record<string, never>
+> = {
+  app: CLAUDE_CODE_APP,
+  dedupePrefix: "claude-code",
+  log,
+  readSession: () => ({}),
+  parse: (path, start) => extractClaudeCodeTurns(path, start.offset, start),
+  metadata: claudeCodeMetadata,
+};
+
 export interface ClaudeCodeExtractorOptions {
   projectsPrefix?: string;
 }
 
-interface ClaudeCodeOffsetEntry {
-  offset: number;
-  turn_index: number;
-  source?: JsonlCheckpointSource;
-  inflight_source?: JsonlCheckpointSource;
-  page_start?: ClaudeCodePageStart;
-  raw_fallback?: JsonlRawFallback;
-  open_turn?: ClaudeCodeOpenTurn;
-  last_timestamp?: string;
-}
-
-interface ClaudeCodePageStart {
-  offset: number;
-  turn_index: number;
-  raw_fallback?: JsonlRawFallback;
-  open_turn?: ClaudeCodeOpenTurn;
-}
-
-function openState(
-  entry: ClaudeCodePageStart | undefined,
-): Pick<ClaudeCodeOffsetEntry, "raw_fallback" | "open_turn"> {
-  return {
-    ...(entry?.raw_fallback !== undefined
-      ? { raw_fallback: entry.raw_fallback }
-      : {}),
-    ...(entry?.open_turn !== undefined ? { open_turn: entry.open_turn } : {}),
-  };
-}
-
-function readClaudeCodePageStart(
-  state: Record<string, unknown> | undefined,
-): ClaudeCodePageStart | undefined {
-  const raw = state?.["jsonl_page_start"];
-  if (raw === undefined) return undefined;
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    throw new TypeError("capture checkpoint jsonl_page_start state is invalid");
-  }
-  const value = raw as Record<string, unknown>;
-  const offset = value["offset"];
-  const turnIndex = value["turn_index"];
-  if (
-    !Number.isSafeInteger(offset) ||
-    (offset as number) < 0 ||
-    !Number.isSafeInteger(turnIndex) ||
-    (turnIndex as number) < -1
-  ) {
-    throw new TypeError("capture checkpoint jsonl_page_start state is invalid");
-  }
-  const pageStart: ClaudeCodePageStart = {
-    offset: offset as number,
-    turn_index: turnIndex as number,
-  };
-  const rawFallback = readJsonlRawFallback(value, "raw_fallback");
-  if (
-    rawFallback !== undefined &&
-    (rawFallback.cluster_start_offset >= pageStart.offset ||
-      rawFallback.next_fragment === 0)
-  ) {
-    throw new TypeError(
-      "capture checkpoint jsonl_page_start raw fallback is invalid",
-    );
-  }
-  if (rawFallback !== undefined) pageStart.raw_fallback = rawFallback;
-  const openTurn = readJsonlOpenTurn<ClaudeCodeOpenTurn>(value, "open_turn");
-  if (openTurn !== undefined) pageStart.open_turn = openTurn;
-  return pageStart;
-}
-
-function claudeCodePageStart(
-  entry: ClaudeCodeOffsetEntry,
-): ClaudeCodePageStart {
-  return {
-    offset: entry.offset,
-    turn_index: entry.turn_index,
-    ...openState(entry),
-  };
-}
-
 export type ClaudeCodeExtractorHandle = ExtractorHandle;
 
-export async function startClaudeCodeExtractor(
+export function startClaudeCodeExtractor(
   storage: Storage,
   options: ClaudeCodeExtractorOptions = {},
 ): Promise<ClaudeCodeExtractorHandle> {
-  const projectsPrefix = options.projectsPrefix ?? DEFAULT_PROJECTS_PREFIX;
-  const capturePolicy = createExtractorFilesystemPolicy({
-    roots: [projectsPrefix],
-  });
-  const offsetMap = createBoundedResourceCache<ClaudeCodeOffsetEntry>();
-
-  async function loadCheckpoint(path: string): Promise<ClaudeCodeOffsetEntry> {
-    const cached = offsetMap.get(path);
-    if (cached !== undefined) return cached;
-    const persisted = await storage.getCaptureCheckpoint({
-      extractor: CLAUDE_CODE_APP,
-      resource: path,
-    });
-    const entry: ClaudeCodeOffsetEntry = {
-      offset: persisted?.position ?? 0,
-      turn_index: persisted?.ordinal ?? -1,
-      source: readJsonlCheckpointSource(persisted?.state),
-    };
-    const lastTimestamp = persisted?.state["jsonl_last_timestamp"];
-    if (typeof lastTimestamp === "string") entry.last_timestamp = lastTimestamp;
-    if (
-      entry.source !== undefined &&
-      entry.source.boundary_offset !== entry.offset
-    ) {
-      throw new TypeError(
-        "capture checkpoint jsonl_source does not match its position",
-      );
-    }
-    const inflightSource = readJsonlCheckpointSource(
-      persisted?.state,
-      "jsonl_inflight_source",
-    );
-    if (inflightSource !== undefined) entry.inflight_source = inflightSource;
-    const pageStart = readClaudeCodePageStart(persisted?.state);
-    if (pageStart !== undefined) {
-      if (
-        entry.source?.page_start_offset !== pageStart.offset ||
-        pageStart.offset > entry.offset ||
-        pageStart.turn_index > entry.turn_index ||
-        (pageStart.raw_fallback !== undefined &&
-          (entry.source === undefined ||
-            pageStart.raw_fallback.group_generation > entry.source.generation))
-      ) {
-        throw new TypeError(
-          "capture checkpoint jsonl_page_start does not match its page proof",
-        );
-      }
-      entry.page_start = pageStart;
-    }
-    const rawFallback = readJsonlRawFallback(persisted?.state);
-    if (
-      rawFallback !== undefined &&
-      (rawFallback.cluster_start_offset >= entry.offset ||
-        rawFallback.next_fragment === 0 ||
-        entry.source === undefined ||
-        rawFallback.group_generation > entry.source.generation)
-    ) {
-      throw new TypeError(
-        "capture checkpoint jsonl_raw_fallback state is invalid",
-      );
-    }
-    if (rawFallback !== undefined) entry.raw_fallback = rawFallback;
-    const openTurn = readJsonlOpenTurn<ClaudeCodeOpenTurn>(persisted?.state);
-    if (openTurn !== undefined) entry.open_turn = openTurn;
-    if (
-      inflightSource !== undefined &&
-      (entry.source === undefined ||
-        pageStart === undefined ||
-        inflightSource.page_start_offset !== pageStart.offset ||
-        inflightSource.boundary_offset !== pageStart.offset ||
-        inflightSource.page_through_offset === undefined ||
-        inflightSource.page_sha256 === undefined ||
-        inflightSource.identity !== entry.source.identity ||
-        inflightSource.generation !== entry.source.generation ||
-        (entry.source.page_through_offset !== undefined &&
-          inflightSource.page_through_offset <
-            entry.source.page_through_offset))
-    ) {
-      throw new TypeError(
-        "capture checkpoint jsonl_inflight_source state is invalid",
-      );
-    }
-    offsetMap.set(path, entry);
-    return entry;
-  }
-
-  async function saveCheckpoint(
-    path: string,
-    entry: ClaudeCodeOffsetEntry,
-    inspection: JsonlSourceInspection,
-    pageStart?: ClaudeCodePageStart,
-    inflightInspection?: JsonlSourceInspection,
-  ): Promise<void> {
-    if (inspection.boundary_offset !== entry.offset) {
-      throw new RangeError(
-        "JSONL checkpoint proof offset does not match entry",
-      );
-    }
-    const source = makeJsonlCheckpointSource(
-      inspection,
-      entry.source?.generation ?? 0,
-    );
-    const inflightSource =
-      inflightInspection === undefined
-        ? undefined
-        : makeJsonlCheckpointSource(
-            inflightInspection,
-            entry.source?.generation ?? 0,
-          );
-    // Only a stored event moves this, and only a move back forgets it.
-    const lastTimestamp =
-      entry.last_timestamp ??
-      lastTimestampAt(entry.offset, offsetMap.get(path));
-    await storage.upsertCaptureCheckpoint({
-      extractor: CLAUDE_CODE_APP,
-      resource: path,
-      position: entry.offset,
-      ...(entry.turn_index >= 0 ? { ordinal: entry.turn_index } : {}),
-      state: {
-        jsonl_source: source,
-        ...(inflightSource !== undefined
-          ? { jsonl_inflight_source: inflightSource }
-          : {}),
-        ...(pageStart !== undefined ? { jsonl_page_start: pageStart } : {}),
-        ...(entry.raw_fallback !== undefined
-          ? { jsonl_raw_fallback: entry.raw_fallback }
-          : {}),
-        ...(entry.open_turn !== undefined
-          ? { jsonl_open_turn: entry.open_turn }
-          : {}),
-        ...(lastTimestamp !== undefined
-          ? { jsonl_last_timestamp: lastTimestamp }
-          : {}),
-      },
-      updated_at: new Date().toISOString(),
-    });
-    const cached: ClaudeCodeOffsetEntry = { ...entry, source };
-    if (lastTimestamp !== undefined) cached.last_timestamp = lastTimestamp;
-    if (pageStart !== undefined) cached.page_start = pageStart;
-    else delete cached.page_start;
-    if (inflightSource !== undefined) cached.inflight_source = inflightSource;
-    else delete cached.inflight_source;
-    offsetMap.set(path, cached);
-  }
-
-  async function rewindChangedRead(
-    path: string,
-    durableEntry: ClaudeCodeOffsetEntry,
-    sourceAtDurableEntry: JsonlSourceInspection,
-    discontinuity: Exclude<ReturnType<typeof classifyJsonlDiscontinuity>, null>,
-    changedInspection: JsonlSourceInspection,
-    retryAtDurableBoundary: boolean,
-  ): Promise<void> {
-    if (sourceAtDurableEntry.boundary_offset !== durableEntry.offset) {
-      throw new Error("latest durable JSONL proof does not match its entry");
-    }
-    const boundedPageStart =
-      !retryAtDurableBoundary &&
-      discontinuity === "page_rewritten" &&
-      durableEntry.page_start !== undefined &&
-      changedInspection.size >= durableEntry.page_start.offset
-        ? durableEntry.page_start
-        : undefined;
-    const retryOffset = retryAtDurableBoundary
-      ? durableEntry.offset
-      : (boundedPageStart?.offset ?? 0);
-    const current = retryAtDurableBoundary
-      ? changedInspection
-      : await inspectJsonlSource(path, retryOffset);
-    if (current.boundary_offset !== retryOffset) {
-      throw new Error("JSONL recovery proof does not match its retry offset");
-    }
-    const generation = (durableEntry.source?.generation ?? 0) + 1;
-    if (!Number.isSafeInteger(generation)) {
-      throw new RangeError(
-        "JSONL source generation exceeds safe integer range",
-      );
-    }
-    const retry: ClaudeCodeOffsetEntry = {
-      offset: retryOffset,
-      turn_index: retryAtDurableBoundary
-        ? durableEntry.turn_index
-        : (boundedPageStart?.turn_index ?? durableEntry.turn_index),
-      source: makeJsonlCheckpointSource(current, generation),
-      ...openState(retryAtDurableBoundary ? durableEntry : boundedPageStart),
-    };
-    await saveCheckpoint(path, retry, current);
-    log.warn("jsonl_read_retry", {
-      path,
-      retry_offset: retryOffset,
-      generation,
-      classification: discontinuity,
-      durable_boundary: retryAtDurableBoundary,
-    });
-  }
-
-  async function handleJsonlChange(path: string): Promise<void> {
-    const projectIdentityCache = createBoundedResourceCache<{
-      canonicalRoot: string;
-      projectKey: string;
-    }>();
-    const projectIdentityFor = async (observedRoot: string) => {
-      const cached = projectIdentityCache.get(observedRoot);
-      if (cached !== undefined) return cached;
-      const canonicalRoot = await resolveCanonicalRoot(observedRoot);
-      const resolved = {
-        canonicalRoot,
-        projectKey: projectKeyForCanonicalRoot(canonicalRoot),
-      };
-      projectIdentityCache.set(observedRoot, resolved);
-      return resolved;
-    };
-    let cur = await loadCheckpoint(path);
-    const previousOffset = cur.offset;
-    const resumeProof = await inspectJsonlCheckpointProof(
-      path,
-      cur.offset,
-      cur.source,
-      cur.inflight_source,
-    );
-    if (resumeProof.status === "unstable") {
-      throw new JsonlSourceChangedError(path);
-    }
-    let sourceAtResume = resumeProof.inspection;
-    if (resumeProof.status === "changed") {
-      const { discontinuity, retry_at_durable_boundary: retryAtDurable } =
-        resumeProof;
-      const generation = (cur.source?.generation ?? 0) + 1;
-      const boundedPageStart =
-        !retryAtDurable &&
-        discontinuity === "page_rewritten" &&
-        cur.page_start !== undefined &&
-        sourceAtResume.size >= cur.page_start.offset
-          ? cur.page_start
-          : undefined;
-      const resetOffset = retryAtDurable
-        ? cur.offset
-        : (boundedPageStart?.offset ?? 0);
-      sourceAtResume = retryAtDurable
-        ? resumeProof.inspection
-        : await inspectJsonlSource(path, resetOffset);
-      const keptTimestamp = lastTimestampAt(resetOffset, cur);
-      const reset: ClaudeCodeOffsetEntry = {
-        offset: resetOffset,
-        turn_index: retryAtDurable
-          ? cur.turn_index
-          : (boundedPageStart?.turn_index ?? cur.turn_index),
-        source: makeJsonlCheckpointSource(sourceAtResume, generation),
-        ...openState(retryAtDurable ? cur : boundedPageStart),
-        ...(keptTimestamp !== undefined
-          ? { last_timestamp: keptTimestamp }
-          : {}),
-      };
-      cur = reset;
-      // Persist the new generation before emitting anything, so that an
-      // interrupted pass is replayed as the same re-read.
-      await saveCheckpoint(path, cur, sourceAtResume);
-      log.warn("jsonl_source_reset", {
-        path,
-        classification: discontinuity,
-        previous_offset: previousOffset,
-        current_size: sourceAtResume.size,
-        reset_offset: resetOffset,
-        generation,
-        durable_boundary: retryAtDurable,
-      });
-    }
-    // A snapshot wrapper can reject after saveCheckpoint has already committed,
-    // so `cur` is not necessarily the latest durable boundary in the catch.
-    let latestDurableEntry = cur;
-    let latestDurableInspection = sourceAtResume;
-    // A checkpoint that still names an inflight page was interrupted while
-    // storing it; replay that exact page so every segment gets its old key.
-    const replayThrough = cur.inflight_source?.page_through_offset;
-    const { turns, newOffset, readSnapshot, open, rawRecord } =
-      await extractClaudeCodeTurns(path, cur.offset, {
-        ...(cur.open_turn !== undefined ? { open: cur.open_turn } : {}),
-        ...(replayThrough !== undefined && replayThrough > cur.offset
-          ? { replayThrough }
-          : {}),
-        ...(cur.raw_fallback !== undefined ? { inRawRecord: true } : {}),
-      });
-    try {
-      await assertJsonlSourceSnapshotCurrent(path, sourceAtResume);
-      const pageStart: ClaudeCodePageStart | undefined =
-        readSnapshot === undefined ? cur.page_start : claudeCodePageStart(cur);
-      const inflightInspection =
-        readSnapshot === undefined
-          ? undefined
-          : readSnapshot.sourceAt(cur.offset, readSnapshot.through_offset);
-      const durableStartInspection =
-        readSnapshot === undefined
-          ? undefined
-          : readSnapshot.sourceAt(cur.offset);
-      if (readSnapshot !== undefined) {
-        await assertJsonlReadSnapshotCurrent(path, readSnapshot);
-        await withJsonlReadSnapshot(path, readSnapshot, async () => {
-          await saveCheckpoint(
-            path,
-            cur,
-            durableStartInspection!,
-            pageStart,
-            inflightInspection,
-          );
-          latestDurableEntry = offsetMap.get(path) ?? cur;
-          latestDurableInspection = durableStartInspection!;
-        });
-      }
-      if (readSnapshot !== undefined && rawRecord !== undefined) {
-        await storeOversizedRecordPage({
-          path,
-          snapshot: readSnapshot,
-          record: rawRecord,
-          fallback: cur.raw_fallback,
-          generation: cur.source?.generation ?? 0,
-          namespace: CLAUDE_CODE_APP,
-          extractor: "claude-code",
-          storage,
-          policy: capturePolicy,
-          log,
-          save: async (inspection, fallback) => {
-            const entry: ClaudeCodeOffsetEntry = {
-              ...cur,
-              offset: inspection.boundary_offset,
-            };
-            if (fallback !== undefined) entry.raw_fallback = fallback;
-            else delete entry.raw_fallback;
-            await saveCheckpoint(path, entry, inspection, pageStart);
-            latestDurableEntry = offsetMap.get(path) ?? entry;
-            latestDurableInspection = inspection;
-          },
-        });
-        return;
-      }
-      let nextTurnIndex = cur.turn_index + 1;
-      let lastTimestamp = cur.last_timestamp;
-      for (const turn of turns) {
-        const turnSnapshot = readSnapshot?.rangeAt(
-          readSnapshot.first_offset,
-          turn.byte_offset,
-        );
-        const metadata: Record<string, unknown> = {
-          [SOURCE_APP_FIELD]: CLAUDE_CODE_APP,
-          project: turn.project,
-          session_id: turn.session_id,
-          turn_index: nextTurnIndex,
-          mtime: turn.mtime,
-          byte_offset: turn.byte_offset,
-        };
-        if (turn.logical_turn_id !== undefined)
-          metadata["logical_turn_id"] = turn.logical_turn_id;
-        if (turn.occurred_at !== undefined)
-          metadata["occurred_at"] = turn.occurred_at;
-        if (turn.observed_at !== undefined)
-          metadata["observed_at"] = turn.observed_at;
-        if (turn.observation_kind !== undefined)
-          metadata["observation_kind"] = turn.observation_kind;
-        if (turn.initiator !== undefined)
-          metadata["initiator"] = turn.initiator;
-        if (turn.thread_id !== undefined)
-          metadata["thread_id"] = turn.thread_id;
-        if (turn.root_thread_id !== undefined)
-          metadata["root_thread_id"] = turn.root_thread_id;
-        if (turn.thread_kind !== undefined)
-          metadata["thread_kind"] = turn.thread_kind;
-        if (turn.agent_id !== undefined) metadata["agent_id"] = turn.agent_id;
-        if (turn.had_tool_use) metadata["had_tool_use"] = true;
-        if (turn.repo_root !== undefined)
-          metadata["repo_root"] = turn.repo_root;
-        if (turn.repo_root !== undefined) {
-          const projectIdentity = await projectIdentityFor(turn.repo_root);
-          metadata["canonical_root"] = projectIdentity.canonicalRoot;
-          metadata["project_key"] = projectIdentity.projectKey;
-        }
-        if (turn.files_referenced !== undefined)
-          metadata["files_referenced"] = turn.files_referenced;
-        if (turn.tool_calls !== undefined)
-          metadata["tool_calls"] = turn.tool_calls;
-        if (turn.thinking !== undefined) metadata["thinking"] = turn.thinking;
-        if (turn.permission_mode !== undefined)
-          metadata["permission_mode"] = turn.permission_mode;
-        if (turn.cli_version !== undefined)
-          metadata["cli_version"] = turn.cli_version;
-        if (turn.model !== undefined) metadata["model"] = turn.model;
-        const gitState = await probeGitState(turn.repo_root, turn.timestamp);
-        if (gitState !== undefined) {
-          metadata["git_state"] = gitState;
-        } else if (turn.git_branch_jsonl !== undefined) {
-          // Stale turn: the probe refused, but the JSONL gitBranch was recorded at
-          // turn time. head_sha and dirty_count are unrecoverable.
-          metadata["git_state"] = {
-            captured_at: turn.timestamp,
-            fresh: false,
-            branch: turn.git_branch_jsonl,
-          };
-        }
-        const branch =
-          turn.git_branch_jsonl ?? (await readBranch(turn.repo_root));
-        if (branch !== undefined) metadata["branch"] = branch;
-        const dedupeParts: (string | number)[] = [
-          path,
-          turn.session_id,
-          turn.byte_offset,
-        ];
-        const generation = cur.source?.generation ?? 0;
-        if (generation > 0) metadata["source_generation"] = generation;
-        // Parts of one record share its segment's end offset.
-        if (turn.parts_after !== undefined) {
-          dedupeParts.push(`parts-after:${turn.parts_after}`);
-          metadata["parts_after"] = turn.parts_after;
-        }
-        log.info("candidate", {
-          session_id: turn.session_id,
-          turn_index: nextTurnIndex,
-        });
-        const previousTimestamp = lastTimestamp;
-        const storeTurn = () =>
-          storeJsonlTurn({
-            extractor: "claude-code",
-            position: dedupeParts,
-            generation,
-            candidate: {
-              source: `fs:${path}`,
-              timestamp: turn.timestamp,
-              content: `USER: ${turn.user_message}\n\nASSISTANT: ${turn.assistant_message}`,
-              metadata,
-            },
-            previousTimestamp,
-            storage,
-            policy: capturePolicy,
-          });
-        const { result, timestamp } =
-          turnSnapshot === undefined
-            ? await storeTurn()
-            : await withJsonlReadSnapshot(path, turnSnapshot, storeTurn);
-        lastTimestamp = timestamp;
-        if (result.accepted) {
-          nextTurnIndex += 1;
-        } else {
-          log.warn("candidate_rejected", { reason: result.reason, path });
-        }
-        // Checkpoint each processed turn so a mid-batch failure resumes after
-        // durable work. A segment is durable once its last part is.
-        if (turn.parts_after !== undefined) continue;
-        const checkpoint: ClaudeCodeOffsetEntry = {
-          offset: turn.byte_offset,
-          turn_index: nextTurnIndex - 1,
-          source: cur.source,
-          last_timestamp: lastTimestamp,
-          ...(turn.open !== undefined ? { open_turn: turn.open } : {}),
-        };
-        const turnInspection =
-          readSnapshot?.sourceAt(turn.byte_offset) ?? sourceAtResume;
-        const persistTurn = async () => {
-          await saveCheckpoint(
-            path,
-            checkpoint,
-            turnInspection,
-            pageStart,
-            inflightInspection,
-          );
-          latestDurableEntry = offsetMap.get(path) ?? checkpoint;
-          latestDurableInspection = turnInspection;
-        };
-        if (turnSnapshot === undefined) {
-          await persistTurn();
-        } else {
-          await withJsonlReadSnapshot(path, turnSnapshot, persistTurn);
-        }
-      }
-      await assertJsonlSourceSnapshotCurrent(path, sourceAtResume);
-      const pageCheckpoint: ClaudeCodeOffsetEntry = {
-        offset: newOffset,
-        turn_index: nextTurnIndex - 1,
-        source: cur.source,
-        ...(cur.raw_fallback !== undefined
-          ? { raw_fallback: cur.raw_fallback }
-          : {}),
-        ...(open !== undefined ? { open_turn: open } : {}),
-      };
-      const pageInspection =
-        readSnapshot?.sourceAt(newOffset) ?? sourceAtResume;
-      const persistPage = async () => {
-        await saveCheckpoint(path, pageCheckpoint, pageInspection, pageStart);
-        latestDurableEntry = offsetMap.get(path) ?? pageCheckpoint;
-        latestDurableInspection = pageInspection;
-      };
-      if (readSnapshot === undefined) {
-        await persistPage();
-      } else {
-        await withJsonlReadSnapshot(path, readSnapshot, persistPage);
-      }
-      await assertJsonlSourceSnapshotCurrent(path, sourceAtResume);
-    } catch (err) {
-      if (!(err instanceof JsonlSourceChangedError)) throw err;
-      const recoveryProof = await inspectJsonlCheckpointProof(
-        path,
-        latestDurableEntry.offset,
-        latestDurableEntry.source,
-        latestDurableEntry.inflight_source,
-      );
-      // A settled append beyond the page is current, while a proof that raced
-      // a writer is unstable. Neither may mutate the generation/checkpoint;
-      // the serialized queue will retry under the existing deterministic key.
-      if (recoveryProof.status !== "changed") throw err;
-      await rewindChangedRead(
-        path,
-        latestDurableEntry,
-        latestDurableInspection,
-        recoveryProof.discontinuity,
-        recoveryProof.inspection,
-        recoveryProof.retry_at_durable_boundary,
-      );
-      throw err;
-    }
-  }
-
-  const handle = await wireJsonlExtractor({
-    prefix: projectsPrefix,
-    offsetMap,
-    handle: handleJsonlChange,
-    getPersistedOffset: async (path) => (await loadCheckpoint(path)).offset,
-    isCheckpointCurrent: async (path) => {
-      const checkpoint = await loadCheckpoint(path);
-      if (checkpoint.source === undefined) return false;
-      const proof = await inspectJsonlCheckpointProof(
-        path,
-        checkpoint.offset,
-        checkpoint.source,
-        checkpoint.inflight_source,
-      );
-      return proof.status === "current";
-    },
-    log,
-  });
-  log.info("started", { projectsPrefix });
-  return {
-    initialCatchUp: handle.initialCatchUp,
-    getHealth: handle.getHealth,
-    stop: async () => {
-      await handle.stop();
-      log.info("stopped", {});
-    },
-    probeFreshness: handle.probeFreshness,
-  };
+  return startJsonlExtractor(
+    storage,
+    claudeCode,
+    options.projectsPrefix ?? DEFAULT_PROJECTS_PREFIX,
+  );
 }
