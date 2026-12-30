@@ -162,6 +162,8 @@ describe('backing a database up and restoring it', () => {
     ['whose pages are damaged', 'pages', false],
     ['SQLite no longer takes for a database', 'header', false],
     ['SQLite no longer takes for a database, with a log beside it', 'header', true],
+    ['whose header names a write version SQLite refuses to write', 'write version', false],
+    ['whose header names another page size, with a log beside it', 'page size', true],
   ] as const)('restores a backup into a file %s, and the file keeps its inode', async (_what, where, log) => {
     const { db, backup } = await database(40);
     const held = await backupDatabase(db, backup);

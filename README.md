@@ -687,7 +687,8 @@ then only put the plist back, start the previous version and wait for it.
 
 The copy is a plain copy of files, so a database that SQLite can no longer
 read is copied like any other and then replaced by its backup; a file SQLite
-will not even open is emptied in place first, so it stays the same file.
+will not open, or will read and not write (one wrong byte in its header is
+enough), is emptied in place first, so it stays the same file.
 
 The stop is proven by launchd and the port. A process outside the label that
 has the database open is looked for twice, without opening the database: the
@@ -831,7 +832,8 @@ and not beside a symlink; a new folder beside the backup; the backup must be
 a sound database (`.restore` from a file that is not there would write an
 empty database); nothing may listen on the port; the database's file, log and
 index are copied as they are; the file is emptied in place, so it stays the
-same file and SQLite accepts it whatever damage it had; the backup is written
+same file and SQLite accepts it whatever damage it had, a damaged header
+that makes every other command fail included; the backup is written
 into it; the record of the upgrade, if there is one, is set aside, since
 `install` refuses beside an unfinished one; and the new release takes the
 database, migrating it and recording its id. The folder `$COPY` is yours to

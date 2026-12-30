@@ -161,9 +161,13 @@ export function isInUse(err: unknown): boolean {
   return /^SQLITE_(BUSY|LOCKED|PROTOCOL)/.test((err as { code?: string }).code ?? '');
 }
 
-/** Whether SQLite failed because the file it was given is damaged. */
+/** Whether SQLite failed because the file it was given is damaged: not a
+ * database, corrupt, cut short, or with a header it will read and not write
+ * (`SQLITE_READONLY`). None of these means that another connection has it. */
 export function isDamage(err: unknown): boolean {
-  return /^SQLITE_(CORRUPT|NOTADB|IOERR_SHORT_READ)/.test((err as { code?: string }).code ?? '');
+  return /^SQLITE_(CORRUPT|NOTADB|IOERR_SHORT_READ|READONLY)/.test(
+    (err as { code?: string }).code ?? '',
+  );
 }
 
 /** Put a backup's content into the database file that is there. The file

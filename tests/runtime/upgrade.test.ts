@@ -710,7 +710,7 @@ describe('upgrade and restore against a scratch home', () => {
     expect(turnsNothingElseHolds()).toBe(0);
   });
 
-  describe.each(['pages', 'header'] as const)('a live database with its %s damaged', (where) => {
+  describe.each(['pages', 'header', 'write version'] as const)('a live database with its %s damaged', (where) => {
     it('is copied aside as it is and returned to its backup, and the previous version runs', async () => {
       const before = await oldVersionInstalled();
       await scratch.upgrade();

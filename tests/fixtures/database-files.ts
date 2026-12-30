@@ -51,12 +51,23 @@ export function leaveUnmergedLog(dbPath: string, id: string): void {
 
 /** Damage a database file as a failing disk does: `pages` overwrites two
  * blocks in its middle, `header` the start of the file, after which SQLite
- * no longer takes it for a database. */
-export function damage(dbPath: string, what: 'pages' | 'header'): void {
+ * no longer takes it for a database. `write version` and `page size` change
+ * that one field of the header, after which SQLite reads the file, or part
+ * of it, and refuses every write to it as to a read-only database. */
+export function damage(
+  dbPath: string,
+  what: 'pages' | 'header' | 'write version' | 'page size',
+): void {
   const fd = openSync(dbPath, 'r+');
   try {
-    const at = what === 'header' ? 0 : Math.floor(statSync(dbPath).size / 2 / 4_096) * 4_096;
-    writeSync(fd, Buffer.alloc(8_192, 0x5a), 0, 8_192, at);
+    if (what === 'write version') {
+      writeSync(fd, Buffer.from([9]), 0, 1, 18);
+    } else if (what === 'page size') {
+      writeSync(fd, Buffer.from([0x02, 0x00]), 0, 2, 16);
+    } else {
+      const at = what === 'header' ? 0 : Math.floor(statSync(dbPath).size / 2 / 4_096) * 4_096;
+      writeSync(fd, Buffer.alloc(8_192, 0x5a), 0, 8_192, at);
+    }
   } finally {
     closeSync(fd);
   }

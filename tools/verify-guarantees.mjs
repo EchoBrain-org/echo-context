@@ -1792,6 +1792,16 @@ export const GUARANTEES = [
     proof: 'restores a backup into a file SQLite no longer takes for a database',
   },
   {
+    id: 'unwritable-header-restored-into',
+    rule: 'A backup is restored into a file whose header SQLite reads and will not write, in place.',
+    where: RESTORE_RULE,
+    violation: [
+      atStart(BACKUP, 'isDamage', `${ALWAYS} return /^SQLITE_(CORRUPT|NOTADB|IOERR_SHORT_READ)/.test($0.code ?? '');`),
+    ],
+    tests: [BACKUPS],
+    proof: 'whose header names a write version SQLite refuses to write',
+  },
+  {
     id: 'upgrade-not-onto-damage',
     rule: 'An upgrade does not go forward from a failed return onto a database that does not pass SQLite\'s check.',
     where: RESTORE_RULE,
