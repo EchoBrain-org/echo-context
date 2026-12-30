@@ -199,6 +199,9 @@ export function readAuthorityReceipt(home: string): AuthorityReceipt {
   try {
     value = JSON.parse(readFileSync(path, 'utf8')) as Partial<AuthorityReceipt>;
   } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error(`there is no authority receipt at ${path}: no cutover is recorded for this home`);
+    }
     throw new Error(`authority receipt is not readable: ${path}: ${(err as Error).message}`);
   }
   assertAuthorityReceipt(value, path);

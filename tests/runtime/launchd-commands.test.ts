@@ -73,6 +73,7 @@ describe('install, cutover, rollback and recover against a scratch home', () => 
 
   it('names the receipt when it cannot be read, and installs again once it is moved aside', async () => {
     await scratch.installOld();
+    await expect(scratch.recover()).rejects.toThrow(/there is no authority receipt at .*cutover\.json/);
     await scratch.cutover();
     const path = authorityReceiptPath(scratch.newConfig.home);
     // What a power cut during a receipt write could leave.
