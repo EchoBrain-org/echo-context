@@ -697,6 +697,16 @@ export const GUARANTEES = [
     proof: 'wait_for_new_turns and echo_resolve_mru load no event body',
   },
   {
+    id: 'scan-yields-between-pages',
+    rule: 'A reader of many pages lets other requests run between two of them.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text(PAGES, 'await new Promise<void>((resolve) => setImmediate(resolve));', 'await Promise.resolve();'),
+    ],
+    tests: ['tests/storage/pages.test.ts'],
+    proof: 'lets other work run between two pages',
+  },
+  {
     id: 'cancel-search',
     rule: 'A cancelled search stops its scan at the next page.',
     where: AGENTS_MEMORY,
