@@ -515,7 +515,7 @@ A managed installation is four things, each with one owner:
 | The code | a release prefix that `beta:stage` installed and smoke-tested once | nothing, afterwards |
 | Which code runs, and its configuration | `~/Library/LaunchAgents/com.echo.context.plist` | `install`, `upgrade`, `restore`, `uninstall` |
 | The history | one database, named by the plist | the daemon; `upgrade` and `restore` while it is proven stopped |
-| An upgrade in flight, and the way back | `~/.echo-context-authority/com.echo.context.upgrade.json` and one backup file | `upgrade`, `restore` |
+| An upgrade in flight, and the way back | `~/.echo-context-authority/com.echo.context.upgrade.json`, one backup file, and one folder for each time a restore replaced the database | `upgrade`, `restore` |
 
 There is one launch agent, one home and one database. Every command below
 takes `--label` for a second, isolated installation (a rehearsal on a copy,
@@ -536,13 +536,14 @@ creates the database if there is none, writes the plist, starts the service and
 accepts it only when version, per-install nonce, artifact digest, receipt
 digest and database id all match for three consecutive probes, the launchd
 process owns the listening socket and the service reports `healthy` or
-`catching_up`. After that, every start verifies the
+`catching_up` with no component `unhealthy`. After that, every start verifies the
 release against the receipt its plist names (the package's own files, the Node
 executable's path and version, and every file of the installed prefix, the
 bundled dependencies and the native SQLite binary among them) and checks the
 database id; a changed file anywhere in the prefix keeps the service from
 starting. Only the tarball is left to `install` and `upgrade`, so it may be
-tidied away once the release is installed. A database an older version left is first
+tidied away once the release is installed (not that of 0.1.0-beta.11 or an
+earlier release, which checks its tarball at every start). A database an older version left is first
 backed up to `<home>/backup/context.before-install.db`, checked, and then
 migrated. Runtime options (`--home`, `--db`, `--port`) and capture options
 (`--no-capture-codex`, `--no-capture-claude`, the two session-folder options)
@@ -551,14 +552,17 @@ keeps all of them, as the plist has them: the shell's environment and the
 defaults play no part, so an agent on another port or home stays there. It
 changes only the options it is given, and it refuses another `--home` or
 `--db`, which would start the agent on another database and leave its history
-behind, unless `--switch-database` is given too.
+behind, unless `--switch-database` is given too. `--replace` under a label
+that has no installed agent is refused: there is no port, home or database to
+keep.
 `--health-timeout SECONDS` sets how long the service gets to start (default
 300). The deadline answers "did the right program start and open the
 database", not "has capture caught up": a service that is `catching_up` is
 accepted, the command says so, and `status` reports `healthy` when the
 catch-up, which can take many minutes over a long history, is done. A service
-that is unreachable, another artifact, or `unhealthy` at the deadline is a
-failure.
+that is unreachable, another artifact, `unhealthy`, or catching up while one
+of its components reports `unhealthy` (a provider whose capture is failing)
+does not count as started, and at the deadline that is a failure.
 
 `install` refuses, before it changes anything, while another agent of this
 package names the same port in `~/Library/LaunchAgents` and is enabled or
@@ -573,6 +577,11 @@ launchctl disable gui/$(id -u)/com.echo.context.live
 
 A plist there that cannot be read is refused too, by its path; a folder or a
 dangling link with that ending is passed over.
+
+`install` also refuses a label, a home or a database that an unfinished
+upgrade names in its record, whichever label that record is for: it would
+start a service on a database that `restore` or `upgrade` is still to write.
+The message names the record and the two commands that finish it.
 
 To bring in a database from elsewhere (an old `echo.db`, a copy for a
 rehearsal), copy it with SQLite and install on the copy:
@@ -601,11 +610,12 @@ is nothing to retype. In order, and recording each step:
 1. Refuse, with the service still running, unless the artifact verifies, no
    other agent can start on the port, the database's log belongs to it, its
    schema is not newer than this version, the installed release could be
-   returned to, the backup folder can be written, and there is room for the
-   upgrade and for a return from it: twice the database beside the backup (the
-   backup, and the copy a return keeps) and once more on the database's volume
-   (a restore writes the whole database through its log). On one volume that
-   is three times the database.
+   returned to (it is checked as it checks itself at a start, see below), the
+   backup folder can be written, and there is room for the upgrade and for one
+   return from it: twice the database beside the backup (the backup, and the
+   copy a return keeps) and once more on the database's volume (a restore
+   writes the whole database through its log). On one volume that is three
+   times the database.
 2. Write the record: the previous plist in full, the new artifact, the
    database and backup paths.
 3. Stop the service, disable its label so a login cannot start it, and prove
@@ -622,7 +632,7 @@ is nothing to retype. In order, and recording each step:
 6. Write the new plist.
 7. Start the service and wait, until `--health-timeout`, for it to answer as
    exactly this artifact on this database and report `healthy` or
-   `catching_up`.
+   `catching_up`, with no component `unhealthy`.
 
 If anything after step 2 fails, or the deadline passes, the command puts the
 previous version back: it stops the new service, restores the backup into the
@@ -650,30 +660,94 @@ returns to the version the last upgrade replaced, on the database as it was
 backed up, whether that upgrade completed, failed or was interrupted. Run it
 again if it is killed.
 
+The rule it keeps: nothing writes the backup over the database without first
+copying the database's files exactly as they are (`context.db`, and
+`context.db-wal` and `context.db-shm` when they are there) into a new folder
+beside the backup, with the service proven stopped, the copy synced and its
+path written into the record. Every such write has its own copy, and no
+command reuses, changes or removes one. If the copy cannot be written, the
+database is not touched and the command stops. Once the record says
+`returned`, the database is not written from the backup again for that
+upgrade, whatever has been captured into it since: `restore` and `upgrade`
+then only put the plist back, start the previous version and wait for it.
+
+The copy is a plain copy of files, so a database that SQLite can no longer
+read is copied like any other and then replaced by its backup; a file SQLite
+will not even open is emptied in place first, so it stays the same file.
+`restore` does not write while another process is the database's writer.
+
 Before it stops anything, it checks that it can finish: the backup is there
 and is byte for byte the file the upgrade verified (by its SHA-256 in the
-record), there is room for the copy it keeps and for its own write, and the
-previous release is still in its prefix and still digests to the artifact its
-plist names. If not, it refuses and the service keeps
-running. So keep the previous release folder, and leave the backup alone,
-until the next upgrade. `upgrade` makes the same check of the installed
-release before it starts, since a failed upgrade returns to it.
+record), the backup folder can be written and has room for the copy, the
+database's volume has room for the write, and the previous release would
+start. That release is checked as it checks itself at every start, against
+the receipt its plist names: its own files, its Node, every file of its
+prefix and, for 0.1.0-beta.11 and earlier releases, the tarball it was
+installed from. If not, it refuses and the service keeps running. So until
+the next upgrade keep the previous release folder whole, with its `.tgz` for
+0.1.0-beta.11, do not open it in Finder (one `.DS_Store` in the prefix and the
+release refuses to start), and leave the backup alone. `upgrade` makes the
+same check of the installed release before it starts, since a failed upgrade
+returns to it.
 
-The backup is written over the database once per upgrade. The record says
-`returned` when that is done, and from then on `restore` and `upgrade` only
-put the plist back, start the previous version and wait for it; they never
-write the database again, whatever has been captured into it since.
+What a restore leaves, all in `<home>/backup` unless `--backup-dir` said
+otherwise:
+
+| What | Name | Remove it |
+| --- | --- | --- |
+| The backup the upgrade took | `context.db` | not by hand; the next upgrade replaces it once its own is verified |
+| The database's files as they were, one folder for each time the backup was written over them | `context.before-restore.<time>.<random>/` | by hand, once you are sure nothing in it is wanted: `rm -r "$COPY"` |
+| A copy a killed run did not finish | the same name ending `.partial` | by hand, at any time |
+
+A folder is as large as the database it copies, and a restore that is killed
+and run again makes another. Every result of `upgrade` and `restore` lists,
+under `putAside`, each folder that is still on disk: its `path`, the database
+it is a copy `of`, when it was taken (`at`), how many events it held that the
+backup did not (`notInBackup`, `null` when the database could not be read),
+and two commands. To look inside one:
+
+```sh
+sqlite3 -readonly "$COPY/context.db" "SELECT count(*) FROM events"
+```
+
+To put the new version on what it holds:
+
+```sh
+"$EXACT_CLI" upgrade \
+  --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
+  --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST"
+launchctl bootout gui/$(id -u)/com.echo.context
+sqlite3 "$DB" ".restore '$COPY/context.db'"
+"$EXACT_CLI" install --replace \
+  --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
+  --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST"
+```
+
+The upgrade backs up what the previous version has stored since, so that is
+not lost either; the last command has the service accept the restored
+database on the same port and path, and migrates it first if the copy was
+made under the previous version. A copy of a damaged database is kept for
+SQLite's own recovery tools, not for these commands.
+
+Why a copy can matter: turns captured since the upgrade are not in the
+backup. The previous version resumes from the capture checkpoints in the
+backup and reads the session files again from there, so every such turn whose
+session file is still on disk is captured again. A turn whose session file was
+deleted or rewritten in between is only in the database `restore` replaces,
+and from then on only in the copy.
 
 If a return cannot be finished (the previous release is gone, or it no longer
 starts), run `upgrade` again: it tries the return once more and, when that
 fails, goes forward to the new version from where the database stands, with a
-fresh backup if the database had already been returned.
+fresh backup if the database had already been returned, and still names every
+copy. It does not go forward onto a database that fails SQLite's check.
 
 If `restore` itself fails, it says what it did and why it stopped. The
-database is then either untouched or holds the backup, and the database it
-replaced is in the copy described below; nothing is lost. Fix what it names
-and run `restore` again, or run `upgrade`, which ends with one of the two
-versions running. If neither works, set the record aside and install the new
+database is then either untouched or holds the backup, and what it replaced
+is in a copy the message names; nothing is lost. Fix what it names and run
+`restore` again, or run `upgrade`, which ends with one of the two versions
+running. Until one of them has finished, `install` is refused for that label,
+home and database. If neither works, set the record aside and install the new
 release over the plist that is in `~/Library/LaunchAgents` (add `--label` when
 that is an adopted agent's old label): it keeps that agent's port and database
 path, backs the database up to `context.before-install.db` if it has to
@@ -691,35 +765,6 @@ A return to 0.1.0-beta.11 or an earlier release lasts only until the disk's
 device number changes, which a reboot can do: those releases then refuse their
 own database, and the agent's output is discarded, so nothing shows. `upgrade`
 again rather than stay on one.
-
-Turns captured since the upgrade are not in the backup. The previous version
-resumes from the capture checkpoints in the backup and reads the session files
-again from there, so every such turn whose session file is still on disk is
-captured again. A turn whose session file was deleted or rewritten in between
-is not: it is only in the database `restore` replaces.
-
-So `restore` first copies that database, with the same checked copy as the
-backup, to `context.before-restore.<time the upgrade began>.db` beside the
-backup, and does not replace the database if the copy cannot be taken. It prints, under `replaced`, the
-copy's path, how many events it holds, how many of them the backup does not
-(`notInBackup`), and the commands that put the new version back on it:
-
-```sh
-"$EXACT_CLI" upgrade \
-  --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
-  --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST"
-launchctl bootout gui/$(id -u)/com.echo.context
-sqlite3 "$DB" ".restore '$REPLACED'"   # the path printed under `replaced`
-"$EXACT_CLI" install --replace \
-  --expected-artifact-digest "$REVIEWED_ARTIFACT_DIGEST" \
-  --expected-promotion-receipt-digest "$REVIEWED_PROMOTION_RECEIPT_DIGEST"
-```
-
-The upgrade backs up what the previous version has stored since, so that is
-not lost either; the last command has the service accept the restored
-database, on the same port and path. No command removes or replaces such a
-copy: each is as large as the database, so delete it yourself once you are
-sure you do not need it.
 
 ### Restoring the database by hand
 
