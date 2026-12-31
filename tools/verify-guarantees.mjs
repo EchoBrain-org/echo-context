@@ -641,6 +641,7 @@ export const GUARANTEES = [
     ],
     tests: [SEARCH_SCAN],
     proof: 'reads a bounded number of manifest pages',
+    byTimeout: true,
   },
   {
     id: 'scan-clusters-rows',
@@ -994,6 +995,7 @@ export const GUARANTEES = [
     violation: [text(SHARED, 'emitter.emit("armed", armedAt)', 'emitter.emit("never", armedAt)')],
     tests: [WATCHER_START],
     proof: 'written just after the watcher was created',
+    byTimeout: true,
   },
   {
     id: 'watcher-late-folder',
@@ -1002,6 +1004,7 @@ export const GUARANTEES = [
     violation: [text(SHARED, '  if (!arm()) {\n    lookingForFolder = setInterval', '  if (!arm() && Date.now() < 0) {\n    lookingForFolder = setInterval')],
     tests: [WATCHER_START],
     proof: 'stored soon after its folder appears',
+    byTimeout: true,
   },
   {
     id: 'project-lookup-once',
@@ -1343,6 +1346,7 @@ export const GUARANTEES = [
     violation: [text(SERVER, 'createServer({ connectionsCheckingInterval: 1_000 }, (req, res) => {', 'createServer((req, res) => {')],
     tests: ['tests/mcp/request-deadline.test.ts'],
     proof: 'closes a POST /mcp whose body stops half-way',
+    byTimeout: true,
   },
   {
     id: 'provider-configuration-derived',
@@ -2326,6 +2330,9 @@ function runTests(copy, tests, proof) {
   return { ran, failed, why, broken };
 }
 
+/** How Vitest and `waitFor` report a test that ran out of time. */
+const TIMED_OUT = /STACK_TRACE_ERROR|timed out|waitFor: timeout/i;
+
 function judge(copy, entry, options) {
   const originals = new Map();
   const restore = () => {
@@ -2361,10 +2368,18 @@ function judge(copy, entry, options) {
         failed: result.failed,
       };
     }
+    const reason = result.why.get(named);
+    if (TIMED_OUT.test(reason) && entry.byTimeout !== true) {
+      return {
+        verdict: 'TIMED OUT',
+        detail: `${named}: ${reason}; a slow machine does the same. If the violation is a wait that never ends, say byTimeout`,
+        failed: result.failed,
+      };
+    }
     const others = result.failed.length - 1;
     return {
       verdict: 'caught',
-      detail: `${named}${others > 0 ? ` (+${others} more)` : ''}: ${result.why.get(named)}`,
+      detail: `${named}${others > 0 ? ` (+${others} more)` : ''}: ${reason}`,
       failed: result.failed,
     };
   } finally {

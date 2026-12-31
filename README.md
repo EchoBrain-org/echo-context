@@ -413,7 +413,8 @@ npm run verify:operator -- --previous "$PREVIOUS_RELEASE_PREFIX"
 and requires the test named for that rule to fail. Its last line must read
 `N of N violations caught`; the table above it gives, for each rule, the test
 that failed and the first line of its failure. Read that line: a named test
-that failed on a timeout or an error unrelated to the rule is not proof. One
+that failed on an error unrelated to the rule is not proof. A test that ran
+out of time does not count unless its entry says `byTimeout`. One
 invocation runs each test file's unmodified baseline once (about 13 minutes
 on an 18-core Mac). Do not split it into batches, which repeat the slowest
 baseline in each; while editing, run the affected rules alone with
