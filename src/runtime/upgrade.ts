@@ -442,6 +442,12 @@ function roomObstacle(
  * beside each other, and the write of the backup back into the database. */
 function assertBackupCanBeTaken(dbPath: string, backupPath: string): void {
   const folder = dirname(backupPath);
+  if (existsSync(folder) && realpathSync(folder) === dirname(realDatabasePath(dbPath))) {
+    throw new Error(
+      `the backup folder ${folder} is the database's own folder, where the backup would be ` +
+        `written over the database; name another folder with --backup-dir`,
+    );
+  }
   const size = sizeOfFiles(dbPath);
   const obstacle =
     unwritable(folder) ??

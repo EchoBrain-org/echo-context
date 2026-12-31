@@ -14,7 +14,7 @@ import {
   truncateSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { eventually, NEW, OLD, useScratchHome } from '../fixtures/launchd-scratch-home.js';
@@ -314,6 +314,22 @@ describe('upgrade and restore against a scratch home', () => {
     expect(calls).toEqual([]);
     expect(existsSync(upgradeRecordPath(OLD))).toBe(false);
     expect(fakeLaunchd.running()).toEqual([OLD]);
+  });
+
+  it("refuses, with the service still running, a backup folder that is the database's own", async () => {
+    await oldVersionInstalled();
+    const before = readFileSync(db());
+    const calls: string[] = [];
+    fakeLaunchd.onChange = (call) => calls.push(call);
+
+    await expect(scratch.upgrade({ backupDir: dirname(db()) })).rejects.toThrow(
+      /is the database's own folder/,
+    );
+
+    expect(calls).toEqual([]);
+    expect(existsSync(upgradeRecordPath(OLD))).toBe(false);
+    expect(fakeLaunchd.running()).toEqual([OLD]);
+    expect(readFileSync(db()).equals(before)).toBe(true);
   });
 
   it('refuses, with the service still running, without room for the backup and for the way back', async () => {
