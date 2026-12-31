@@ -44,6 +44,7 @@
     "replay:extraction": "vitest run --config vitest.operator.config.ts",
     "verify:guarantees": "node tools/verify-guarantees.mjs",
     "verify:operator": "node tools/verify-operator-commands.mjs",
+    "verify:search": "node --import tsx tools/verify-search.ts",
     "sync:agents": "node tools/sync-agent-instructions.mjs",
     "check:agents": "node tools/sync-agent-instructions.mjs --check",
     "scan:secrets": "tools/secret-scan.sh",
