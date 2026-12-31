@@ -5,7 +5,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -102,8 +102,16 @@ export function assertBuildTreeIsPinned(root) {
 
 /** Every file npm would pack from the bundled dependencies, as the artifact
  * manifest lists a file: path, size and SHA-256, in ordinal path order. npm
- * decides which files those are, by each package's own `files`. */
+ * decides which files those are, by each package's own `files`.
+ *
+ * It does so only when it reads the packages themselves. Straight after
+ * `npm ci` it reads its own record of the install instead, which has no
+ * `files`, and packs everything in a package's folder: a changelog, and the
+ * native binary built for this machine. Removing that record, which npm
+ * rewrites at the next install, makes the list the same on every run, for
+ * this listing and for the `npm pack` that follows a build. */
 export function bundledDependencyFiles(root) {
+  rmSync(join(root, 'node_modules', '.package-lock.json'), { force: true });
   const npmCli = process.env.npm_execpath;
   const listed = spawnSync(
     npmCli === undefined ? 'npm' : process.execPath,
