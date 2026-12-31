@@ -94,6 +94,7 @@ const IDENTITY = `${G}identity.test.ts`;
 const DISCOVERY = 'tests/mcp/discovery-groups.test.ts';
 const PROJECT_RULE = 'tests/storage/project-rule-conformance.test.ts';
 const SEARCH_SCAN = 'tests/mcp/bounded-search.test.ts';
+const SEARCH_COMPLETE = `${G}search-complete.test.ts`;
 const TEXT_SCAN = 'tests/storage/text-scan.test.ts';
 const SCANS = 'tests/mcp/sparse-storage-consumers.test.ts';
 const MATCH = 'tests/mcp/wire-shape/match.test.ts';
@@ -743,7 +744,37 @@ export const GUARANTEES = [
     where: AGENTS_MEMORY,
     violation: [text(SERVER, 'if (!res.writableFinished) void mcp.close();', '')],
     tests: ['tests/mcp/client-disconnect.test.ts'],
-    proof: 'stops a search when its client disconnects',
+    proof: 'stops the scan of',
+  },
+  {
+    id: 'search-complete-subject',
+    rule: 'A search finds a derived row by its subject.',
+    where: OWNER_EVIDENCE,
+    violation: [text(SQLITE, "e.source LIKE 'derived:%'", "e.source LIKE 'none:%'")],
+    tests: [SEARCH_COMPLETE],
+    proof: 'agrees with a plain reading of every row',
+  },
+  {
+    id: 'search-complete-case',
+    rule: 'A search ignores case in every alphabet, not only in ASCII.',
+    where: OWNER_EVIDENCE,
+    violation: [
+      text(
+        SQLITE,
+        'value.toLowerCase().includes(lowerCaseText as string)',
+        'value.replace(/[A-Z]/g, (c) => c.toLowerCase()).includes(lowerCaseText as string)',
+      ),
+    ],
+    tests: [SEARCH_COMPLETE],
+    proof: 'agrees with a plain reading of every row',
+  },
+  {
+    id: 'search-complete-pages',
+    rule: 'Following the cursor of a search returns every match, none twice and none skipped.',
+    where: OWNER_EVIDENCE,
+    violation: [text(SEARCH, '      last = row;', '      last ??= row;')],
+    tests: [SEARCH_COMPLETE],
+    proof: 'agrees with a plain reading of every row',
   },
   {
     id: 'text-before-metadata',
