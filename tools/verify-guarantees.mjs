@@ -94,6 +94,7 @@ const IDENTITY = `${G}identity.test.ts`;
 const DISCOVERY = 'tests/mcp/discovery-groups.test.ts';
 const PROJECT_RULE = 'tests/storage/project-rule-conformance.test.ts';
 const SEARCH_SCAN = 'tests/mcp/bounded-search.test.ts';
+const TEXT_SCAN = 'tests/storage/text-scan.test.ts';
 const SCANS = 'tests/mcp/sparse-storage-consumers.test.ts';
 const MATCH = 'tests/mcp/wire-shape/match.test.ts';
 const CLAUDE_CAPTURE = 'tests/capture/extractors/claude-code.test.ts';
@@ -587,11 +588,7 @@ export const GUARANTEES = [
     rule: 'A search that scans to the end of its range keeps only the rows that match.',
     where: AGENTS_MEMORY,
     violation: [
-      text(
-        SEARCH,
-        '      if (!predicate(row)) continue;\n      if (matches.length === limit) return more();',
-        '      if (!predicate(row)) matches.push(project(row));\n      if (matches.length === limit) return more();',
-      ),
+      text(SEARCH, 'if (query !== undefined) filter.text = query;', ''),
     ],
     tests: [SEARCH_SCAN],
     proof: 'scans a long range to its end in one call',
@@ -739,6 +736,32 @@ export const GUARANTEES = [
     violation: SCAN_IGNORES_CANCEL,
     tests: [SEARCH_SCAN],
     proof: 'stops between pages when the request is cancelled',
+  },
+  {
+    id: 'cancel-on-disconnect',
+    rule: 'A request whose client has disconnected is cancelled.',
+    where: AGENTS_MEMORY,
+    violation: [text(SERVER, 'if (!res.writableFinished) void mcp.close();', '')],
+    tests: ['tests/mcp/client-disconnect.test.ts'],
+    proof: 'stops a search when its client disconnects',
+  },
+  {
+    id: 'text-before-metadata',
+    rule: 'A search for text reads the metadata only of rows that have the text.',
+    where: AGENTS_MEMORY,
+    violation: [text(SQLITE, 'THEN 0 ELSE ${postFilterSql} END`;', 'THEN (${postFilterSql}) * 0 ELSE ${postFilterSql} END`;')],
+    tests: [TEXT_SCAN],
+    proof: 'does not read the metadata of a row whose text does not match',
+  },
+  {
+    id: 'text-page-bytes',
+    rule: 'One page of a search for text reads a bounded number of bytes, matched or not.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text(SQLITE, '(scan.readsContent && inspected.stored_bytes >= STORAGE_QUERY_STORED_BYTES)', 'false'),
+    ],
+    tests: [TEXT_SCAN],
+    proof: 'ends a page once it has read its fill of bytes',
   },
   {
     id: 'cancel-clusters',

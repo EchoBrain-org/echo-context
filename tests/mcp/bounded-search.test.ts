@@ -56,11 +56,12 @@ describe('search_memories bounded storage scan', () => {
 
   it('finds a sparse match through keyset pages and gives every storage read a row limit', async () => {
     const storage = new TestStorage();
-    for (let rank = 0; rank < 300; rank += 1) {
+    const needleRank = STORAGE_MAX_SCANNED_ROWS + 100;
+    for (let rank = 0; rank < needleRank + 100; rank += 1) {
       await storage.append({
         source: `fs:${homedir()}/.codex/sessions/session.jsonl`,
         timestamp: timestampForRank(rank),
-        content: rank === 200 ? 'the sparse needle' : `noise-${rank}`,
+        content: rank === needleRank ? 'the sparse needle' : `noise-${rank}`,
       });
     }
     const query = vi.spyOn(storage, 'query');
@@ -68,17 +69,14 @@ describe('search_memories bounded storage scan', () => {
     const result = await searchMemories(storage, { query: 'needle', limit: 1 });
 
     expect(result.matches.map((match) => match.content)).toEqual(['the sparse needle']);
-    expect(query.mock.calls.length).toBeGreaterThan(1);
-    for (const [filter] of query.mock.calls) {
-      expect(filter?.limit).toBe(SEARCH_SCAN_PAGE_ROWS);
-    }
+    expect(query.mock.calls.map(([filter]) => filter?.limit)).toEqual([2, 2]);
     expect(query.mock.calls[1]![0]?.cursor).toBeDefined();
   });
 
-  it('scans a long range to its end in one call, one row-limited page at a time', async () => {
+  it('scans a long range to its end in one call, one bounded page at a time', async () => {
     const storage = new TestStorage();
-    const fullPages = 20;
-    const total = SEARCH_SCAN_PAGE_ROWS * fullPages + 25;
+    const fullPages = 2;
+    const total = STORAGE_MAX_SCANNED_ROWS * fullPages + 25;
     for (let rank = 0; rank < total; rank += 1) {
       await storage.append({
         source: 'git:/repo',
@@ -94,7 +92,7 @@ describe('search_memories bounded storage scan', () => {
     expect(found.next_cursor).toBeNull();
     expect(found.warnings).toEqual([]);
     expect(query).toHaveBeenCalledTimes(fullPages + 1);
-    expect(query.mock.calls.every(([filter]) => filter?.limit === SEARCH_SCAN_PAGE_ROWS)).toBe(true);
+    expect(query.mock.calls.every(([filter]) => filter?.limit === 11)).toBe(true);
 
     const absent = await searchMemories(storage, { query: 'absent', limit: 10 });
     expect(absent.matches).toEqual([]);
@@ -154,9 +152,8 @@ describe('search_memories bounded storage scan', () => {
 
     expect(result.matches).toEqual([]);
     expect(result.next_cursor).toBeNull();
-    // Eight large rows fill the first page by their bytes. The other 1,001
-    // rows are read 128 to a page.
-    expect(query).toHaveBeenCalledTimes(1 + Math.ceil(1_001 / SEARCH_SCAN_PAGE_ROWS));
+    // The large rows fill the first page by their bytes; the rest fit one page.
+    expect(query).toHaveBeenCalledTimes(2);
   });
 
   it('reads on past a page that inspected its fill of rows and matched none', async () => {
@@ -208,7 +205,7 @@ describe('search_memories bounded storage scan', () => {
 
   it('stops between pages when the request is cancelled', async () => {
     const storage = new TestStorage();
-    for (let rank = 0; rank < SEARCH_SCAN_PAGE_ROWS * 3; rank += 1) {
+    for (let rank = 0; rank <= STORAGE_MAX_SCANNED_ROWS; rank += 1) {
       await storage.append({
         source: 'git:/repo',
         timestamp: timestampForRank(rank),

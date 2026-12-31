@@ -73,6 +73,11 @@ export interface QueryFilter {
   /** Rows of one app: what capture recorded on the row, else what its source
    * path says. Any name is valid; an unknown one matches nothing. */
   source_app?: string;
+  /** Rows whose content contains this, whatever the case; on a `derived:` row,
+   * the only kind that has one, its `canonical_subject` counts too. Decided
+   * before any filter on metadata, so a row without the text costs its
+   * content alone. */
+  text?: string;
   since?: string;
   until?: string;
   /** Most rows in one page. Omitted uses the storage default; storage

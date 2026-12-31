@@ -201,6 +201,11 @@ export async function startMcpServer(
       enableJsonResponse: true,
     });
 
+    // A client that is gone gets no answer, so its work is cancelled.
+    res.once('close', () => {
+      if (!res.writableFinished) void mcp.close();
+    });
+
     try {
       await mcp.connect(transport);
       await transport.handleRequest(req, res, body);

@@ -4,7 +4,6 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { RESULT_BYTE_CEILING } from '../../../src/mcp/wire-shape/caps.js';
 import {
   SEARCH_MEMORIES_DESCRIPTION,
-  SEARCH_SCAN_PAGE_ROWS,
   searchMemories,
   type SearchResult,
 } from '../../../src/mcp/tools/search-memories.js';
@@ -1359,7 +1358,7 @@ describe('search_memories item 025 (outputSchema + readOnlyHint + source_app + c
       limit: 4,
     });
     expect(calls.length).toBeGreaterThan(0);
-    expect(calls.every((c) => c['limit'] === SEARCH_SCAN_PAGE_ROWS)).toBe(true);
+    expect(calls.every((c) => c['limit'] === 5)).toBe(true);
     expect(r.total_returned).toBeGreaterThan(0);
     expect(r.matches.every((m) => m.content.includes('needle'))).toBe(true);
   });

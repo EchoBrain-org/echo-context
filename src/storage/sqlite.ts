@@ -259,6 +259,8 @@ export interface EventScan {
   params: Record<string, unknown>;
   rowLimit: number;
   headersOnly: boolean;
+  /** Whether each row's content is read to decide if it matches. */
+  readsContent: boolean;
   /** Decided in JS on the row's source, after SQL. */
   sourcePrefix: string | undefined;
 }
@@ -454,16 +456,31 @@ export function buildEventScan(filter: QueryFilter = {}): EventScan {
       ? "1"
       : `CASE WHEN COALESCE(octet_length(e.metadata), 0) > ${STORAGE_PAYLOAD_PAGE_BYTES}
               THEN 1 ELSE (${postFilters.join(" AND ")}) END`;
+  // Content over the event budget is not read either.
+  let matchSql = postFilterSql;
+  if (filter.text !== undefined) {
+    params["__text"] = filter.text.toLowerCase();
+    matchSql = `CASE
+      WHEN octet_length(e.content) <= ${STORAGE_PAYLOAD_PAGE_BYTES}
+        AND NOT echo_contains(e.content, @__text)
+        AND NOT (
+          e.source LIKE 'derived:%'
+          AND COALESCE(octet_length(e.metadata), 0) <= ${STORAGE_PAYLOAD_PAGE_BYTES}
+          AND echo_contains(json_extract(e.metadata, '$.canonical_subject'), @__text)
+        )
+      THEN 0 ELSE ${postFilterSql} END`;
+  }
   const direction = descending ? "DESC" : "ASC";
   return {
     sql: `SELECT ${EVENT_DESCRIPTOR_COLUMNS_SQL},
-                 ${postFilterSql} AS post_filter_matches
+                 ${matchSql} AS post_filter_matches
           FROM events e INDEXED BY ${index}
           ${clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : ""}
           ORDER BY e.timestamp ${direction}, e.id ${direction}`,
     params,
     rowLimit,
     headersOnly: filter.headers_only === true,
+    readsContent: filter.text !== undefined,
     sourcePrefix:
       filter.source_prefix !== undefined && filter.source_prefix.length > 0
         ? filter.source_prefix
@@ -546,6 +563,16 @@ export class SqliteStorage implements Storage {
         typeof candidate === "string" &&
         typeof root === "string" &&
         pathEqualsOrDescendsFrom(candidate, root)
+          ? 1
+          : 0,
+    );
+    // SQLite's own `lower` knows ASCII only.
+    this.db.function(
+      "echo_contains",
+      { deterministic: true },
+      (value: unknown, lowerCaseText: unknown): number =>
+        typeof value === "string" &&
+        value.toLowerCase().includes(lowerCaseText as string)
           ? 1
           : 0,
     );
@@ -685,7 +712,10 @@ export class SqliteStorage implements Storage {
       for (const row of statement.iterate(
         scan.params,
       ) as IterableIterator<RawEventDescriptor>) {
-        if (scanEnds(events.length, scan.rowLimit, inspected.rows)) {
+        if (
+          scanEnds(events.length, scan.rowLimit, inspected.rows) ||
+          (scan.readsContent && inspected.stored_bytes >= STORAGE_QUERY_STORED_BYTES)
+        ) {
           return { events, next };
         }
         assertDescriptorFieldsFit(row, "query");
