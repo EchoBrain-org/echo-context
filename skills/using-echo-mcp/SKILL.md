@@ -5,45 +5,25 @@ description: Retrieve prior work and decisions from the read-only ECHO context s
 
 # Use ECHO MCP
 
-Use the `echo` MCP server. The `echo-memory` server is a separate, write-capable product. Apply the founder-live journal check below before the first call in each user turn.
+The `echo` MCP server holds what was said and done in Codex, Claude Code, Cursor, Granola and Git on this machine. Use it to recover prior work and decisions. Its tool descriptions say how each tool is called and continued. The `echo-memory` server is a separate, write-capable product.
 
-## Find the evidence
+Pick the tools the question needs and stop when the evidence answers it. Cite the source of what you report, and say when clipping, an unread page or a freshness limit affects the answer.
 
-- For a repository handoff, use `find_clusters({group_by: "project", repo_path: "/absolute/repo/root"})`. For a discussion, use the known time window: groups are threads unless you ask for projects. Groups are newest first and every turn is in exactly one. Read a group's representative IDs with `get_atoms`. A thread's `unanswered_question_atom_id` is its last turn by a person in this window and project, when the assistant ended it on a question; a later answer outside them is not seen.
-- For a literal phrase, SHA, path, or error, use `search_memories` with the narrowest known source, repo, or dates. Matching is literal, not semantic. A match is the row's text and identifying metadata; `get_atoms` returns the rest, such as tool calls and thinking. For a named app's latest session, `echo_resolve_mru` gives a source and filter to pass to search.
-- To watch for new turns, use `wait_for_new_turns` with a source selector and a `since` that carries an offset. Poll from the returned `next_since`, including after a timeout. On `[NEXT_SINCE_CLAMP]`, retry from the intended non-future time. Use `echo_ping` for connectivity.
-
-`get_atoms` returns whole rows. An atom marked in `truncations` is larger than one result and was clipped: send its ID alone with `offset: 0` and follow `next_offset` to read all of its JSON text.
-
-A long turn is stored as several segments that share one logical turn ID, and a watch can return segments of a turn that is still open. A turn that changed in place is listed once for each version: the later read is the one with the higher `source_generation` in its metadata, and a first read has none. If a turn changed back to an earlier text nothing new was stored, so the later read is then not the current text.
-
-Stop when the evidence answers the question. For exhaustive coverage, continue the relevant pages.
-
-| Tool | Continuation |
-| --- | --- |
-| `find_clusters` | Send only `cursor`. Use a group's `membership_cursor` for members after its representatives, or the top-level `next_cursor` for the next page. |
-| `search_memories`, `get_atoms` | Repeat the original arguments and add `cursor` set to the returned `next_cursor`. |
-
-`atoms_missing_ids` do not exist; other unreturned IDs wait behind `next_cursor`. Cite the source and mention any clipping, missing coverage, or freshness limit that affects the answer.
+A long turn is stored as several segments that share one logical turn ID. A turn that changed in place is stored once per version; the highest `source_generation` in its metadata is the latest read.
 
 ## Founder-live journal
 
-Check `~/.local/share/echo-context/state/dogfooding-journals.json`. If absent or disabled, skip journaling. If the user requires recording, report that it is disabled and make no ECHO call. On unreadable or malformed state, report the error and make no ECHO call.
-
-When enabled, use the installed helper before retrieval. Set `<actor>` to `codex` or `claude`.
+On the founder's machine, calls to the live runtime are recorded. If `~/.local/share/echo-context/state/dogfooding-journals.json` does not exist, skip this section. Otherwise, before the first ECHO call of a user turn, run the installed helper with `<actor>` set to `codex` or `claude`:
 
 ```sh
 node ~/.local/share/echo-context/tools/journal-client.mjs resolve --actor <actor>
 ```
 
-The helper verifies live `components.runtime.details.version` and `components.runtime.details.artifact_digest` and selects `codex.md` or `claude.md`. Proceed on `ready`. For `disabled`, apply the rule above. On error, make no ECHO call. For `needs_confirmation`, show the exact prompt below.
+- `ready`: proceed.
+- `disabled`: proceed without recording, unless the user requires recording; then say it is disabled and make no ECHO call.
+- `needs_confirmation`: show the founder its `prompt` word for word. Only if the founder answers yes, run `create --journal-dir <path>` with a folder inside that release's accepted evidence, asking for the path if unknown, then `resolve` again.
+- An error: report it and make no ECHO call.
 
-`ECHO runtime <version> has no dogfooding journal. Create it now and make it current?`
+After the last call, pipe one JSON object to `append --actor <actor>`. Its fields are non-empty strings: `timestamp` with an offset, `trigger`, `query_inputs`, `returned`, `sources`, `verdict` and `note`, and optionally `conjecture`. `verdict` starts with `right`, `partial` or `wrong`, then the reason; an incomplete, empty or failed retrieval is `partial`. Summarize without secrets or raw payloads.
 
-If the founder answers yes, use `create --journal-dir <path>` inside the exact accepted release evidence. Ask for the path if unknown. The helper sets directory mode `0700` and file mode `0600`. Then run `resolve --actor <actor>`
-again and proceed only when it returns `ready`.
-
-After the last call, pipe one JSON object to the same helper's `append --actor <actor>`. Include `timestamp` with offset, `trigger`, `query_inputs` including preflight, `returned`, `sources`, `verdict`, and `note`. Use `conjecture` for an optional hypothesis. Every supplied value must be a non-empty string. `verdict` must begin with `right`, `partial`, or
-`wrong`, followed by the reason. Use `partial` for incomplete, empty, or failed retrieval. Summarize without secrets or raw payloads.
-
-Recording succeeds when append returns `status: "appended"`. For another status, resolve and satisfy it before retrying. After an append error, inspect the shard tail for an existing entry before retrying. A stale lock requires operator inspection of the writer and shard. If recording still fails, report that the ECHO call was not recorded.
+The call is recorded when append returns `status: "appended"`. If it does not, follow what the helper says, check the shard's tail for the entry before retrying, and if recording still fails, report that the ECHO call was not recorded.
