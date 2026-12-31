@@ -6,7 +6,7 @@ import {
 } from '../../src/mcp/tools/find-clusters.js';
 import { getAtoms } from '../../src/mcp/tools/get-atoms.js';
 import type { Storage } from '../../src/storage/interface.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 import { buildForkStormFixture } from '../../tools/benchmark-context-topology.js';
 
 const SINCE = '2026-07-22T10:00:00.000Z';
@@ -14,7 +14,7 @@ const UNTIL = '2026-07-22T14:00:00.000Z';
 const PROJECT_ROOT = '/workspace/routing';
 
 async function appendRoutingTurn(
-  store: MemoryStorage,
+  store: TestStorage,
   input: {
     provider: 'codex' | 'claude_code';
     occurredAt: string;
@@ -65,35 +65,40 @@ async function collectGroupPages(
     expect(Buffer.byteLength(JSON.stringify(page), 'utf8')).toBeLessThanOrEqual(
       RESULT_BYTE_CEILING,
     );
-    ids.push(...(page.groups ?? []).map((group) => group.group_id));
-    cursor = page.next_cursor ?? null;
+    ids.push(...page.groups.map((group) => group.group_id));
+    cursor = page.next_cursor;
   }
   return ids;
 }
 
 describe('find_clusters grouped routing contract', () => {
-  it('keeps the omitted-group_by legacy envelope free of grouped fields', async () => {
+  it('groups by thread when group_by is omitted, in one envelope for every call', async () => {
     const fixture = await buildForkStormFixture();
-    const result = await findClusters(fixture.store, {
+    const omitted = await findClusters(fixture.store, { since: SINCE, until: UNTIL });
+    const named = await findClusters(fixture.store, {
       since: SINCE,
       until: UNTIL,
+      group_by: 'thread',
     });
 
-    expect(Object.keys(result).sort()).toEqual([
-      'clusters',
+    expect(omitted).toEqual(named);
+    expect(Object.keys(omitted).sort()).toEqual([
+      'groups',
+      'mode',
+      'next_cursor',
       'query',
       'result_caps',
       'schema_version',
       'tool',
       'warnings',
     ]);
-    expect(Object.keys(result.query).sort()).toEqual([
-      'format',
-      'repo_path',
-      'since',
-      'until',
-      'window_hours',
-    ]);
+    expect(omitted.query).toEqual({
+      since: SINCE,
+      until: UNTIL,
+      repo_path: null,
+      group_by: 'thread',
+      representative_limit: 3,
+    });
   });
 
   it('groups the fork storm by canonical project with truthful raw/unique counts', async () => {
@@ -104,7 +109,6 @@ describe('find_clusters grouped routing contract', () => {
       group_by: 'project',
     });
 
-    expect(result.clusters).toEqual([]);
     expect(result.mode).toBe('groups');
     expect(result.next_cursor).toBeNull();
     expect(result.result_caps).toMatchObject({
@@ -117,27 +121,24 @@ describe('find_clusters grouped routing contract', () => {
     });
 
     const groups = new Map(
-      (result.groups ?? []).map((group) => [group.repo_path, group]),
+      result.groups.map((group) => [group.repo_path, group]),
     );
     expect(groups.get('/workspace/echo-brain')).toMatchObject({
       identity_quality: 'canonical',
       unique_turn_count: 72,
       raw_observation_count: 354,
-      collapsed_observation_count: 282,
       thread_count: 3,
       source_breakdown: { codex: 72 },
     });
     expect(groups.get('/workspace/echo-context')).toMatchObject({
       unique_turn_count: 38,
       raw_observation_count: 93,
-      collapsed_observation_count: 55,
       thread_count: 2,
       source_breakdown: { claude_code: 38 },
     });
     expect(groups.get('/workspace/hdc')).toMatchObject({
       unique_turn_count: 13,
       raw_observation_count: 13,
-      collapsed_observation_count: 0,
       thread_count: 2,
     });
 
@@ -161,14 +162,13 @@ describe('find_clusters grouped routing contract', () => {
     const hydrated = await getAtoms(fixture.store, {
       atom_ids: representativeIds,
       fields: ['content'],
-      view: 'compact',
     });
     expect(hydrated.atoms.map((atom) => atom.id)).toEqual(representativeIds);
     expect(hydrated.atoms_deferred).toBe(0);
   });
 
   it('groups root and child activity together without crossing provider boundaries', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await appendRoutingTurn(store, {
       provider: 'codex',
       occurredAt: '2026-07-22T10:01:00.000Z',
@@ -210,7 +210,7 @@ describe('find_clusters grouped routing contract', () => {
       until: UNTIL,
       group_by: 'thread',
     });
-    const groups = result.groups ?? [];
+    const groups = result.groups;
 
     expect(groups).toHaveLength(4);
     expect(
@@ -237,7 +237,7 @@ describe('find_clusters grouped routing contract', () => {
   });
 
   it('does not advertise a repo route when retained roots disagree', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     for (const [index, root] of ['/workspace/one', '/workspace/two'].entries()) {
       await appendRoutingTurn(store, {
         provider: 'codex',
@@ -267,7 +267,7 @@ describe('find_clusters grouped routing contract', () => {
   });
 
   it('does not advertise a repo route that disagrees with the authoritative project key', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await appendRoutingTurn(store, {
       provider: 'codex',
       occurredAt: '2026-07-22T10:01:00.000Z',
@@ -293,7 +293,7 @@ describe('find_clusters grouped routing contract', () => {
       }),
     ]);
 
-    const structurallyUnnormalized = new MemoryStorage();
+    const structurallyUnnormalized = new TestStorage();
     await appendRoutingTurn(structurallyUnnormalized, {
       provider: 'codex',
       occurredAt: '2026-07-22T10:01:00.000Z',
@@ -318,15 +318,35 @@ describe('find_clusters grouped routing contract', () => {
   });
 
   it('paginates every group exactly once and fails closed when the snapshot changes', async () => {
-    const fixture = await buildForkStormFixture();
+    const GROUPS = 300;
+    const buildManyProjects = async (): Promise<{ store: TestStorage }> => {
+      const store = new TestStorage();
+      for (let index = 0; index < GROUPS; index += 1) {
+        await appendRoutingTurn(store, {
+          provider: 'codex',
+          occurredAt: new Date(Date.parse(SINCE) + index * 1_000).toISOString(),
+          logicalTurnId: `turn-${index}`,
+          sessionId: `session-${index}`,
+          rootThreadId: `root-${index}`,
+          projectRoot: `/workspace/project-${index}`,
+        });
+      }
+      return { store };
+    };
+    const fixture = await buildManyProjects();
     const first = await findClusters(fixture.store, {
       since: SINCE,
       until: UNTIL,
       group_by: 'project',
-      page_size: 1,
     });
-    expect(first.groups).toHaveLength(1);
+    // A page holds as many headers as fit one result, not a fixed count.
+    expect(first.groups!.length).toBeGreaterThan(20);
+    expect(first.groups!.length).toBeLessThan(GROUPS);
+    expect(Buffer.byteLength(JSON.stringify(first), 'utf8')).toBeLessThanOrEqual(
+      RESULT_BYTE_CEILING,
+    );
     expect(first.next_cursor).not.toBeNull();
+    expect(first.warnings).toEqual([]);
 
     const repeatA = await findClusters(fixture.store, {
       cursor: first.next_cursor!,
@@ -341,17 +361,17 @@ describe('find_clusters grouped routing contract', () => {
       first.next_cursor ?? null,
     );
     const allIds = [
-      ...(first.groups ?? []).map((group) => group.group_id),
+      ...first.groups.map((group) => group.group_id),
       ...remaining,
     ];
-    expect(new Set(allIds).size).toBe(3);
+    expect(allIds).toHaveLength(GROUPS);
+    expect(new Set(allIds).size).toBe(GROUPS);
 
-    const staleFixture = await buildForkStormFixture();
+    const staleFixture = await buildManyProjects();
     const staleFirst = await findClusters(staleFixture.store, {
       since: SINCE,
       until: UNTIL,
       group_by: 'project',
-      page_size: 1,
     });
     await appendRoutingTurn(staleFixture.store, {
       provider: 'codex',
@@ -378,7 +398,7 @@ describe('find_clusters grouped routing contract', () => {
     const widenedPayload = JSON.parse(
       Buffer.from(first.next_cursor!, 'base64url').toString('utf8'),
     ) as Record<string, unknown>;
-    widenedPayload['n'] = 50;
+    widenedPayload['o'] = (widenedPayload['o'] as number) + 1;
     const widenedCursor = Buffer.from(JSON.stringify(widenedPayload), 'utf8').toString(
       'base64url',
     );
@@ -386,6 +406,7 @@ describe('find_clusters grouped routing contract', () => {
       findClusters(fixture.store, { cursor: widenedCursor }),
     ).rejects.toThrow(/FIND_CLUSTERS_CURSOR_INVALID.*integrity/);
 
+    widenedPayload['n'] = 50;
     const integrityBody = Object.fromEntries(
       Object.entries(widenedPayload).filter(([key]) => key !== 'c'),
     );
@@ -398,7 +419,7 @@ describe('find_clusters grouped routing contract', () => {
     ).toString('base64url');
     await expect(
       findClusters(fixture.store, { cursor: retaggedWidenedCursor }),
-    ).rejects.toThrow(/FIND_CLUSTERS_CURSOR_INVALID.*page_size/);
+    ).rejects.toThrow(/FIND_CLUSTERS_CURSOR_INVALID.*unexpected fields/);
   });
 
   it('paginates full membership after representatives without duplicates or gaps', async () => {
@@ -409,7 +430,7 @@ describe('find_clusters grouped routing contract', () => {
       group_by: 'project',
       representative_limit: 3,
     });
-    const group = (result.groups ?? []).find(
+    const group = result.groups.find(
       (candidate) => candidate.repo_path === '/workspace/echo-brain',
     )!;
     expect(group.representative_atom_ids).toHaveLength(3);
@@ -422,17 +443,17 @@ describe('find_clusters grouped routing contract', () => {
       expect(page.mode).toBe('members');
       expect(page.membership_page?.group_id).toBe(group.group_id);
       ids.push(...(page.membership_page?.atom_ids ?? []));
-      cursor = page.next_cursor ?? null;
+      cursor = page.next_cursor;
     }
 
-    expect(ids).toHaveLength(group.unique_turn_count);
-    expect(new Set(ids).size).toBe(group.unique_turn_count);
-    const hydrated = await fixture.store.getByIds(ids);
-    expect(hydrated).toHaveLength(group.unique_turn_count);
+    expect(ids).toHaveLength(group.segment_count);
+    expect(new Set(ids).size).toBe(group.segment_count);
+    const hydrated = (await fixture.store.getByIds(ids)).events;
+    expect(hydrated).toHaveLength(group.segment_count);
   });
 
-  it('pages every admitted group even when the ranked view drops turns', async () => {
-    const store = new MemoryStorage();
+  it('pages every group of a window too large for one result', async () => {
+    const store = new TestStorage();
     for (let index = 0; index < 510; index += 1) {
       await appendRoutingTurn(store, {
         provider: 'codex',
@@ -448,24 +469,21 @@ describe('find_clusters grouped routing contract', () => {
       since: SINCE,
       until: UNTIL,
       group_by: 'project',
-      page_size: 20,
       representative_limit: 1,
     });
 
     expect(result.result_caps).toMatchObject({
       groups_total: 510,
       unique_turns_total: 510,
-      atoms_total_in_window: 510,
+      segments_total: 510,
       counts_complete: true,
       truncated: false,
     });
     expect(result.next_cursor).not.toBeNull();
-    const pages = await collectGroupPages(store, result.next_cursor ?? null);
-    const allIds = [...result.groups!.map((group) => group.group_id), ...pages];
+    const pages = await collectGroupPages(store, result.next_cursor);
+    const allIds = [...result.groups.map((group) => group.group_id), ...pages];
     expect(allIds).toHaveLength(510);
     expect(new Set(allIds).size).toBe(510);
-    const ranked = await findClusters(store, { since: SINCE, until: UNTIL });
-    expect(ranked.result_caps.truncated).toBe(true);
     expect(Buffer.byteLength(JSON.stringify(result), 'utf8')).toBeLessThanOrEqual(
       RESULT_BYTE_CEILING,
     );

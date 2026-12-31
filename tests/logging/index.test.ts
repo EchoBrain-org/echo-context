@@ -9,9 +9,9 @@ let originalEnvLevel: string | undefined;
 
 async function loadLogger(level: string | undefined): Promise<LoggerModule> {
   if (level === undefined) {
-    delete process.env.ECHO_LOG_LEVEL;
+    delete process.env.ECHO_CONTEXT_LOG_LEVEL;
   } else {
-    process.env.ECHO_LOG_LEVEL = level;
+    process.env.ECHO_CONTEXT_LOG_LEVEL = level;
   }
   vi.resetModules();
   return import('../../src/logging/index.js');
@@ -19,16 +19,16 @@ async function loadLogger(level: string | undefined): Promise<LoggerModule> {
 
 describe('logger', () => {
   beforeEach(() => {
-    originalEnvLevel = process.env.ECHO_LOG_LEVEL;
+    originalEnvLevel = process.env.ECHO_CONTEXT_LOG_LEVEL;
     ({ writes, restore: restoreStdout } = captureStdout());
   });
 
   afterEach(() => {
     restoreStdout();
     if (originalEnvLevel === undefined) {
-      delete process.env.ECHO_LOG_LEVEL;
+      delete process.env.ECHO_CONTEXT_LOG_LEVEL;
     } else {
-      process.env.ECHO_LOG_LEVEL = originalEnvLevel;
+      process.env.ECHO_CONTEXT_LOG_LEVEL = originalEnvLevel;
     }
   });
 
@@ -44,7 +44,7 @@ describe('logger', () => {
     expect(levels).toEqual(['debug', 'info', 'warn', 'error']);
   });
 
-  it('suppresses below-threshold entries when ECHO_LOG_LEVEL=warn', async () => {
+  it('suppresses below-threshold entries when ECHO_CONTEXT_LOG_LEVEL=warn', async () => {
     const { createLogger } = await loadLogger('warn');
     const log = createLogger('test');
     log.debug('d');
@@ -56,7 +56,7 @@ describe('logger', () => {
     expect(levels).toEqual(['warn', 'error']);
   });
 
-  it('defaults to info when ECHO_LOG_LEVEL is unset', async () => {
+  it('defaults to info when ECHO_CONTEXT_LOG_LEVEL is unset', async () => {
     const { createLogger } = await loadLogger(undefined);
     const log = createLogger('test');
     log.debug('d');
@@ -68,7 +68,7 @@ describe('logger', () => {
     expect(levels).toEqual(['info', 'warn', 'error']);
   });
 
-  it('falls back to info when ECHO_LOG_LEVEL is malformed', async () => {
+  it('falls back to info when ECHO_CONTEXT_LOG_LEVEL is malformed', async () => {
     const { createLogger } = await loadLogger('not-a-level');
     const log = createLogger('test');
     log.debug('d');

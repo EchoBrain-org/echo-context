@@ -8,27 +8,28 @@ import { open, opendir, stat } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import { join } from "node:path";
 import type { FSWatcher } from "chokidar";
-import type {
-  ExtractorHandle,
-  ExtractorHealthState,
-  FreshnessProbe,
-} from "../contracts.js";
-import type { Logger } from "../../logging/index.js";
+import type { ExtractorHandle, ExtractorHealthState } from "../contracts.js";
+import { createLogger, type Logger } from "../../logging/index.js";
+import { StorageBudgetExceededError } from "../../storage/budgets.js";
+import { SOURCE_APP_FIELD } from "../../source-app.js";
 import type { Storage } from "../../storage/interface.js";
+import { saidKey } from "../../said.js";
+import { readPages } from "../../storage/pages.js";
 import { BoundedLruMap } from "../../util/bounded-lru-map.js";
 import { captureDedupeKey, processExtractorCandidate } from "../pipeline.js";
-import type { CaptureSourcePolicy } from "../pipeline-core.js";
+import {
+  canonicalizeTimestamp,
+  type CaptureSourcePolicy,
+} from "../pipeline-core.js";
 import { _isAllowedPathIn } from "../sources.js";
+import { fitEventBudget } from "./_turn_meta.js";
 
 export type {
   ExtractorHandle,
   ExtractorHealth,
   ExtractorHealthState,
-  FreshnessProbe,
 } from "../contracts.js";
 
-/** A segment is stamped with the latest record it consumed, a tool record as
- *  much as text: its end offset and its timestamp advance together. */
 export function consumeRecord(
   pending: { lastLineEndOffset: number; timestamp: string },
   lineEndOffset: number,
@@ -38,27 +39,19 @@ export function consumeRecord(
   if (timestamp !== undefined) pending.timestamp = timestamp;
 }
 
-/** The most prompt-plus-reply text one stored event carries. Storage rejects
- *  an event over STORAGE_PAYLOAD_PAGE_BYTES (4 MiB). At three UTF-8 bytes a
- *  UTF-16 unit this is at most 768 KiB, which leaves the metadata (capped in
- *  _turn_meta.ts) more room than it can use. A segment is cut before the
- *  record that would take its text past this. */
+/** The most prompt-plus-reply text one stored event carries; a segment is
+ * cut before the record that would take its text past this. */
 export const MAX_SEGMENT_TEXT_CHARS = 256 * 1024;
 
-/** What a segment says once, however many events its text needs. */
 const SEGMENT_ONCE_KEYS = [
   "tool_calls",
-  "tool_call_total",
-  "tool_calls_truncated",
   "files_referenced",
   "thinking",
   "open",
 ] as const;
 
-/** One record whose own text is over the budget is stored as several events:
- *  text-only parts, then the segment with the rest. They share the segment's
- *  end offset, so `parts_after` tells them apart; nextEventTimestamp keeps
- *  them, like any events of one file, in the order they are stored. */
+/** One record whose text is over the budget is stored as several events
+ * sharing the segment's end offset; `parts_after` tells them apart. */
 export function segmentParts<
   T extends {
     turn_index: number;
@@ -95,14 +88,10 @@ export function segmentParts<
   });
 }
 
-/** The stored timestamps of one file's events strictly increase in the order
- *  they are stored: an event carries the time of the last record it consumed,
- *  raised if need be to a millisecond after the event stored before it.
- *  Storage orders rows by (timestamp, id) and a waiter resumes strictly after
- *  the last timestamp it was handed, so two events of one file sharing a
- *  timestamp would read back in arbitrary order and the later-stored one
- *  could be missed. `previous` rides in the checkpoint, so a replayed page
- *  stamps its events as the interrupted pass did. */
+/** Stored timestamps of one file's events strictly increase in storage order:
+ * a waiter resumes strictly after the last timestamp it saw, so two events
+ * sharing a timestamp could be missed. `previous` rides in the checkpoint,
+ * so a replayed page stamps its events as the interrupted pass did. */
 export function nextEventTimestamp(
   timestamp: string,
   previous: string | undefined,
@@ -111,6 +100,256 @@ export function nextEventTimestamp(
   return Date.parse(timestamp) < floor
     ? new Date(floor).toISOString()
     : timestamp;
+}
+
+/** The time a file's next event must follow, for a checkpoint written at
+ *  `offset`. Moving a file back to an earlier offset forgets it: the turns
+ *  from there on are read again, each at its own time. */
+export function lastTimestampAt(
+  offset: number,
+  before: { offset: number; last_timestamp?: string } | undefined,
+): string | undefined {
+  return before === undefined || offset < before.offset
+    ? undefined
+    : before.last_timestamp;
+}
+
+function turnId(
+  metadata: Record<string, unknown> | undefined,
+): string | undefined {
+  const id = metadata?.["logical_turn_id"];
+  return typeof id === "string" ? id : undefined;
+}
+
+function storableTime(timestamp: string): string | undefined {
+  try {
+    return canonicalizeTimestamp(timestamp);
+  } catch {
+    return undefined;
+  }
+}
+
+interface StoredEvent {
+  id: string | undefined;
+  at: number;
+  /** The turn of the file it stood for last: which re-read (generation), and
+   *  where the turn sat in it, so the same turn tried again finds it. */
+  stoodFor?: { generation: number; position: string };
+}
+
+/** The events stored for one session file, by what each says. When they
+ *  were read, during re-read `generation`, the file's turns up to the time
+ *  `through` had already been met, so events up to then were spoken for. */
+interface StoredTurns {
+  said: Map<string, StoredEvent[]>;
+  events: number;
+  read: { generation: number; through: number };
+}
+
+/** Keep one stored event in mind, unless the file already has as many as are
+ *  kept. False when it was not kept, whoever asks. */
+function rememberTurn(
+  turns: StoredTurns,
+  event: { timestamp: string; content: string; metadata?: Record<string, unknown> },
+  stoodFor?: StoredEvent["stoodFor"],
+): boolean {
+  if (turns.events >= MAX_REMEMBERED_EVENTS) return false;
+  const said = saidKey(event);
+  const row: StoredEvent = {
+    id: turnId(event.metadata),
+    at: Date.parse(event.timestamp),
+    ...(stoodFor !== undefined ? { stoodFor } : {}),
+  };
+  const rows = turns.said.get(said);
+  if (rows === undefined) turns.said.set(said, [row]);
+  else rows.push(row);
+  turns.events += 1;
+  return true;
+}
+
+/** A stored event without a turn id is the same turn if it is stored
+ *  within this long of the turn's time. A stored time
+ *  is a millisecond past the event stored before it, so it can run ahead. */
+const SAME_TURN_MS = 1_000;
+
+/** A read blocks the process for as long as its page takes, and requests
+ *  wait behind it: a few events a page keeps that to milliseconds. */
+const STORED_TURN_PAGE_ROWS = 8;
+/** Stored events remembered, over all files. Those of one file beyond it are
+ *  not remembered, so their turns are stored again, never dropped. */
+const MAX_REMEMBERED_EVENTS = 100_000;
+
+const storedTurns = new WeakMap<Storage, Map<string, StoredTurns>>();
+const rereadLog = createLogger("capture.reread");
+const saidOverCap = new WeakMap<Storage, Set<string>>();
+
+/** What is stored for one session file, read once in bounded pages and kept
+ *  until the files read since need the room. */
+async function storedTurnsOf(
+  storage: Storage,
+  source: string,
+  read: StoredTurns["read"],
+): Promise<StoredTurns> {
+  let files = storedTurns.get(storage);
+  if (files === undefined) {
+    files = new Map();
+    storedTurns.set(storage, files);
+  }
+  const known = files.get(source);
+  if (known !== undefined) {
+    files.delete(source);
+    files.set(source, known);
+    return known;
+  }
+  let turns: StoredTurns = { said: new Map(), events: 0, read };
+  let notRemembered = 0;
+  try {
+    const pages = readPages(storage, {
+      source,
+      order: "asc",
+      limit: STORED_TURN_PAGE_ROWS,
+    });
+    for await (const page of pages) {
+      for (const event of page.events) {
+        if (event.metadata?.["capture_fragment"] !== undefined) continue;
+        if (!rememberTurn(turns, event)) notRemembered += 1;
+      }
+    }
+  } catch (err) {
+    // An event too large to read back cannot be compared. The file's turns
+    // are then stored again rather than the file never being read.
+    if (!(err instanceof StorageBudgetExceededError)) throw err;
+    turns = { said: new Map(), events: 0, read };
+  }
+  const said = saidOverCap.get(storage) ?? new Set<string>();
+  saidOverCap.set(storage, said);
+  if (notRemembered > 0 && !said.has(source)) {
+    // Their turns are stored once more when the file is read again.
+    said.add(source);
+    rereadLog.warn("stored_turns_not_all_remembered", {
+      path: source.slice("fs:".length),
+      remembered: turns.events,
+      not_remembered: notRemembered,
+    });
+  }
+  files.set(source, turns);
+  let kept = 0;
+  for (const file of files.values()) kept += file.events;
+  for (const [oldest, file] of files) {
+    if (kept <= MAX_REMEMBERED_EVENTS || oldest === source) break;
+    files.delete(oldest);
+    kept -= file.events;
+  }
+  return turns;
+}
+
+/** Store one turn of a session file. A first read keys an event by where it
+ *  ends, so a replayed page stores nothing twice. Once a file has been found
+ *  changed and read again (generation above zero), positions mean nothing: a
+ *  turn already stored for the file is not stored again wherever it now
+ *  sits, and any other turn is keyed by the turn itself.
+ *
+ *  A stored event is the same turn when it says the same and, if it carries
+ *  a turn id, the turn's id is equal. If it carries none, its time stands
+ *  in: the event must be stored within a second of the turn, and it stands
+ *  for one turn only, so not for a turn met earlier, in this run or one
+ *  before it. A turn given another id, one that lost its id, or one without
+ *  an id moved by more than a second, is therefore stored once more.
+ *
+ *  Never lose a changed turn, then never hand an unchanged one to a waiter;
+ *  a repeat is the lesser fault, so a turn that may be new is stored.
+ *
+ *  Returns the timestamp the file's next event must follow. */
+export async function storeJsonlTurn(opts: {
+  extractor: string;
+  /** Path, session, end offset and, for one record in parts, which part. */
+  position: readonly (string | number)[];
+  generation: number;
+  candidate: {
+    source: string;
+    timestamp: string;
+    content: string;
+    metadata: Record<string, unknown>;
+  };
+  previousTimestamp: string | undefined;
+  storage: Storage;
+  policy: CaptureSourcePolicy<"unknown_path">;
+}): Promise<{
+  result: { accepted: true } | { accepted: false; reason: string };
+  timestamp: string | undefined;
+}> {
+  const { candidate, storage } = opts;
+  const said = saidKey(candidate);
+  candidate.metadata["unshortened_digest"] = said;
+  if (!fitEventBudget(candidate)) delete candidate.metadata["unshortened_digest"];
+  const timestamp = nextEventTimestamp(
+    candidate.timestamp,
+    opts.previousTimestamp,
+  );
+  const store = (dedupeKey: string) =>
+    processExtractorCandidate(
+      { ...candidate, timestamp, dedupe_key: dedupeKey },
+      storage,
+      opts.policy,
+    );
+  // The pipeline rejects a time it cannot store; leave that to it.
+  const storedTime = storableTime(timestamp);
+  if (opts.generation === 0 || storedTime === undefined) {
+    return {
+      result: await store(captureDedupeKey(opts.extractor, opts.position)),
+      timestamp,
+    };
+  }
+  const id = turnId(candidate.metadata);
+  const { generation } = opts;
+  const at = Date.parse(storedTime);
+  const own = Date.parse(storableTime(candidate.timestamp) ?? storedTime);
+  const previous = Date.parse(opts.previousTimestamp ?? "");
+  const known = await storedTurnsOf(storage, candidate.source, {
+    generation,
+    // 0.1.0-beta.11 carries the time of a file's last event into a re-read
+    // of it. A time that far past this turn's own says nothing of what the
+    // re-read has met.
+    through: previous <= own + SAME_TURN_MS ? previous : NaN,
+  });
+  const rows = known.said.get(said) ?? [];
+  if (id !== undefined && rows.some((row) => row.id === id)) {
+    return { result: { accepted: true }, timestamp };
+  }
+  const near = [at, own];
+  const turn = { generation, position: JSON.stringify(opts.position) };
+  const spokenFor = (row: StoredEvent): boolean =>
+    (row.stoodFor?.generation === generation &&
+      row.stoodFor.position !== turn.position) ||
+    (known.read.generation === generation && row.at <= known.read.through);
+  const standIn = rows
+    .filter(
+      (row) =>
+        row.id === undefined &&
+        !spokenFor(row) &&
+        near.some((time) => Math.abs(row.at - time) <= SAME_TURN_MS),
+    )
+    .sort((a, b) => a.at - b.at)[0];
+  if (standIn !== undefined) {
+    standIn.stoodFor = turn;
+    return {
+      result: { accepted: true },
+      // Keeps the event spoken for when the file is next looked at.
+      timestamp: standIn.at > at ? new Date(standIn.at).toISOString() : timestamp,
+    };
+  }
+  const result = await store(
+    captureDedupeKey(opts.extractor, [
+      candidate.source,
+      "turn",
+      id ?? storedTime,
+      said,
+    ]),
+  );
+  if (result.accepted) {
+    rememberTurn(known, { ...candidate, timestamp: storedTime }, turn);
+  }
+  return { result, timestamp };
 }
 
 export function dedupStrings(values: string[]): string[] {
@@ -125,29 +364,25 @@ export function dedupStrings(values: string[]): string[] {
   return out;
 }
 
-// Test factories retain the historical chokidar option shape. Production
-// uses one native recursive FSEvents watcher, which does not build a JS entry
-// index proportional to the number of historical files.
-export const JSONL_WATCH_OPTS = {
-  ignoreInitial: true,
-  persistent: true,
-  awaitWriteFinish: false,
-  usePolling: true,
-  interval: 1000,
-} as const;
-
 const JSONL_RECONCILIATION_INTERVAL_MS = 60_000;
-/** A file untouched for one whole reconciliation interval is quiet: its open
- * turn is stored as a segment instead of waiting for a close that may never
- * come. Only the reconciliation pass revisits a file without a write, once
- * per interval, so that happens one to two intervals after the last write.
- * A shorter period would split turns at ordinary model and tool pauses. */
+/** A file untouched for one reconciliation interval is quiet: its open turn
+ * is stored as a segment instead of waiting for a close that may never come. */
 export const JSONL_QUIET_MS = JSONL_RECONCILIATION_INTERVAL_MS;
 
+/** How long after it is created a watcher is taken to be delivering events,
+ * and how often a missing folder is looked for. */
+const JSONL_WATCH_SETTLE_MS = 1_000;
+
+/** Watches a provider's folder, from whenever the folder exists. `armed`
+ * says when the watcher was created. */
 function nativeJsonlWatcher(prefix: string): FSWatcher {
   const emitter = new EventEmitter();
   let native: NativeFSWatcher | undefined;
-  if (existsSync(prefix)) {
+  let lookingForFolder: NodeJS.Timeout | undefined;
+
+  function arm(): boolean {
+    if (!existsSync(prefix)) return false;
+    const armedAt = Date.now();
     try {
       native = watchFs(
         prefix,
@@ -161,13 +396,26 @@ function nativeJsonlWatcher(prefix: string): FSWatcher {
         },
       );
       native.on("error", (err) => emitter.emit("error", err));
+      setImmediate(() => emitter.emit("armed", armedAt));
     } catch (err) {
       setImmediate(() => emitter.emit("error", err));
     }
+    return true;
+  }
+
+  if (!arm()) {
+    lookingForFolder = setInterval(() => {
+      if (!arm()) return;
+      clearInterval(lookingForFolder);
+      // Everything in the folder is new to this watcher.
+      emitter.emit("raw", "unknown", undefined, undefined);
+    }, JSONL_WATCH_SETTLE_MS);
+    lookingForFolder.unref();
   }
   setImmediate(() => emitter.emit("ready"));
   const watcher = emitter as unknown as FSWatcher;
   watcher.close = async () => {
+    clearInterval(lookingForFolder);
     native?.close();
   };
   return watcher;
@@ -181,13 +429,11 @@ export const JSONL_RAW_FRAGMENT_CONTENT_PREFIX =
 export const MAX_EXTRACTOR_RESOURCE_CACHE_ENTRIES = 1024;
 const JSONL_CHECKPOINT_BOUNDARY_BYTES = 4 * 1024;
 
-/** A small, content-free description of the source file that an offset was
- * measured against. It is persisted in the capture-checkpoint state so an
- * equal-sized replacement (or an in-place rewrite) cannot be mistaken for an
- * append-only continuation after a daemon restart. */
+/** Content-free description of the source file an offset was measured
+ * against. Persisted in the checkpoint so an equal-sized replacement or an
+ * in-place rewrite is not mistaken for an append. */
 export interface JsonlCheckpointSource {
   identity: string;
-  /** Opaque stat token for detecting same-size writes across a crash. */
   change_token?: string;
   size: number;
   boundary_offset: number;
@@ -213,9 +459,7 @@ export interface JsonlSourceInspection {
   page_sha256?: string;
 }
 
-/** Bounded proof for the exact unread byte page parsed by an extractor.
- * Callers cannot access raw bytes through this proof. The explicit fragment
- * visitor below is the sole bounded path for preserving an oversized record. */
+/** Bounded proof for the exact unread byte page parsed by an extractor. */
 export interface JsonlReadSnapshot {
   identity: string;
   change_token: string;
@@ -227,12 +471,9 @@ export interface JsonlReadSnapshot {
     offset: number,
     pageThroughOffset?: number,
   ) => JsonlSourceInspection;
-  /** Derive a proof for a subrange without exposing or copying raw content. */
   rangeAt: (firstOffset: number, throughOffset: number) => JsonlReadSnapshot;
 }
 
-/** Progress through one JSONL record larger than a read window. The field
- * names predate segments, when whole clusters were stored this way. */
 export interface JsonlRawFallback {
   cluster_start_offset: number;
   next_fragment: number;
@@ -269,6 +510,23 @@ function jsonlFileIdentity(st: {
   return `${st.dev}:${st.ino}:${st.birthtimeNs}`;
 }
 
+/** Whether a checkpointed identity still names the file inspected now. The
+ * inode decides. The device number is ignored, because macOS changes it
+ * across reboots. A birth time moves back when a file is given an earlier
+ * modification time and never forward, so only a later birth is another file
+ * on a reused inode. */
+function sameJsonlFile(persisted: string, current: string): boolean {
+  if (persisted === current) return true;
+  const was = /^\d+:(\d+):(\d+)$/.exec(persisted);
+  const now = /^\d+:(\d+):(\d+)$/.exec(current);
+  return (
+    was !== null &&
+    now !== null &&
+    was[1] === now[1] &&
+    BigInt(now[2]!) <= BigInt(was[2]!)
+  );
+}
+
 function jsonlFileChangeToken(st: {
   ctimeNs: bigint;
   mtimeNs: bigint;
@@ -276,9 +534,8 @@ function jsonlFileChangeToken(st: {
   return `${st.ctimeNs}:${st.mtimeNs}`;
 }
 
-/** Inspect a fixed boundary window plus, when supplied, one persisted bounded
- * page proof. The handle is re-statted so metadata and bytes cannot come from
- * different versions of a same-inode file. */
+/** The handle is re-statted so metadata and bytes cannot come from different
+ * versions of a same-inode file. */
 export async function inspectJsonlSource(
   jsonlPath: string,
   boundaryOffset: number,
@@ -356,8 +613,9 @@ export async function inspectJsonlSource(
       inspection.page_through_offset = pageThrough as number;
       if ((pageThrough as number) <= size) {
         if (
-          expectedPage?.change_token === inspection.change_token &&
-          expectedPage?.identity === inspection.identity
+          expectedPage !== undefined &&
+          expectedPage.change_token === inspection.change_token &&
+          sameJsonlFile(expectedPage.identity, inspection.identity)
         ) {
           inspection.page_sha256 = pageSha;
         } else {
@@ -398,10 +656,9 @@ export async function inspectJsonlSource(
   }
 }
 
-/** Recheck the exact identity and already-durable byte boundary observed
- * before a tail read. This runs before candidates cross the storage boundary,
- * so an atomic replacement or truncate/regrow race is retried under a new
- * generation instead of being appended under the prior file's generation. */
+/** Recheck source identity and the durable byte boundary before candidates
+ * reach storage, so a replacement or truncate/regrow is retried under a new
+ * generation. */
 export async function assertJsonlSourceSnapshotCurrent(
   jsonlPath: string,
   expected: JsonlSourceInspection,
@@ -416,9 +673,8 @@ export async function assertJsonlSourceSnapshotCurrent(
   }
 }
 
-/** Verify the complete bounded byte page used for parsing, not merely the
- * already-durable boundary before it. Replacements and same-inode rewrites
- * therefore fail before any candidate is appended. */
+/** Verify the whole byte page used for parsing, not only the durable
+ * boundary before it. */
 export async function assertJsonlReadSnapshotCurrent(
   jsonlPath: string,
   expected: JsonlReadSnapshot,
@@ -442,10 +698,8 @@ export async function assertJsonlReadSnapshotCurrent(
     ) {
       throw new JsonlSourceChangedError(jsonlPath);
     }
-    // ctime cannot be restored by the writer. When it is unchanged, the same
-    // inode has not been written since the page was read, so no content read
-    // is necessary. On change, hash the bounded cumulative page proof to
-    // distinguish a benign append beyond it from a rewrite within it.
+    // An unchanged ctime means the inode has not been written since the page
+    // was read; otherwise hash the page to tell an append from a rewrite.
     if (jsonlFileChangeToken(before) === expected.change_token) {
       const unchanged = await fh.stat({ bigint: true });
       if (
@@ -486,8 +740,7 @@ export async function assertJsonlReadSnapshotCurrent(
   }
 }
 
-/** Parse only the exact small schema emitted by the extractors. Legacy
- * checkpoints have no source state and intentionally return undefined. */
+/** Legacy checkpoints have no source state and return undefined. */
 export function readJsonlCheckpointSource(
   state: Record<string, unknown> | undefined,
   stateKey = "jsonl_source",
@@ -619,7 +872,7 @@ export function classifyJsonlPageProof(
   persisted: JsonlCheckpointSource,
   current: JsonlSourceInspection,
 ): "replaced" | "page_rewritten" | null {
-  if (persisted.identity !== current.identity) return "replaced";
+  if (!sameJsonlFile(persisted.identity, current.identity)) return "replaced";
   if (persisted.page_start_offset === undefined) return null;
   if (
     current.page_start_offset !== persisted.page_start_offset ||
@@ -641,7 +894,7 @@ export function classifyJsonlDiscontinuity(
   if (persisted.boundary_offset !== checkpointOffset) {
     return "checkpoint_state_mismatch";
   }
-  if (persisted.identity !== current.identity) return "replaced";
+  if (!sameJsonlFile(persisted.identity, current.identity)) return "replaced";
   const pageDiscontinuity = classifyJsonlPageProof(persisted, current);
   if (pageDiscontinuity !== null) return pageDiscontinuity;
   if (
@@ -672,18 +925,14 @@ export type JsonlCheckpointProofResult =
       status: "changed";
       inspection: JsonlSourceInspection;
       discontinuity: JsonlDiscontinuity;
-      /** The full inflight page changed, but the separately hashed cumulative
-       * durable prefix did not. Recovery can therefore resume at the durable
-       * offset without replaying already-accepted turns. */
+      /** The inflight page changed but the durable prefix did not, so recovery can
+       * resume at the durable offset without replaying accepted turns. */
       retry_at_durable_boundary: boolean;
     }
   | { status: "unstable" };
 
-/** Inspect the full write-ahead page and the cumulative durable prefix as two
- * independent bounded proofs. A racing writer is reported as `unstable` and
- * must not mutate generation/checkpoint state. A full-page mismatch may resume
- * at the durable boundary only when the accepted-prefix proof independently
- * remains current; otherwise recovery must use the bounded page start. */
+/** A racing writer is reported as `unstable` and must not change generation
+ * or checkpoint state. */
 export async function inspectJsonlCheckpointProof(
   jsonlPath: string,
   checkpointOffset: number,
@@ -721,9 +970,6 @@ export async function inspectJsonlCheckpointProof(
   const inflightDiscontinuity = classifyJsonlPageProof(inflightSource, current);
   if (inflightDiscontinuity === null) {
     if (source === undefined) return { status: "current", inspection: current };
-    // A matching full-page hash proves every byte of its accepted prefix. Use
-    // the persisted prefix coordinates with the current identity/boundary
-    // fields rather than issuing a redundant second read.
     const durableCurrent: JsonlSourceInspection = {
       ...current,
       ...(source.page_start_offset !== undefined
@@ -829,36 +1075,7 @@ export function createBoundedResourceCache<V>(): Map<string, V> {
   return new BoundedLruMap<string, V>(MAX_EXTRACTOR_RESOURCE_CACHE_ENTRIES);
 }
 
-/** Persistent non-zero gap = the watcher is dropping events. */
-export async function probeFreshness(
-  offsetMap: Map<string, { offset: number }>,
-): Promise<FreshnessProbe> {
-  const results = await Promise.all(
-    Array.from(offsetMap, async ([path, entry]) => {
-      try {
-        const st = await stat(path);
-        return { path, gap: st.size - entry.offset, ok: true as const };
-      } catch {
-        return { path, gap: 0, ok: false as const };
-      }
-    }),
-  );
-  let maxGapBytes = 0;
-  let maxGapPath: string | null = null;
-  let filesChecked = 0;
-  for (const r of results) {
-    if (!r.ok) continue;
-    filesChecked += 1;
-    if (r.gap > maxGapBytes) {
-      maxGapBytes = r.gap;
-      maxGapPath = r.path;
-    }
-  }
-  return { maxGapBytes, maxGapPath, filesChecked };
-}
-
-/** Stream JSONL paths beneath `prefix` without materialising the directory
- *  tree. Only the current directory iterator (and its ancestors) are held. */
+/** Streams paths without materialising the directory tree. */
 export async function* discoverJsonlPaths(
   prefix: string,
 ): AsyncGenerator<string> {
@@ -866,9 +1083,8 @@ export async function* discoverJsonlPaths(
   try {
     dir = await opendir(prefix);
   } catch (err) {
-    // Files and nested directories can disappear normally during rotation.
-    // Treat that resource as gone; the watcher or periodic discovery will
-    // observe it if it reappears. Other I/O failures remain health failures.
+    // Files and directories can disappear during rotation; other I/O failures
+    // remain health failures.
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
     throw err;
   }
@@ -882,8 +1098,6 @@ export async function* discoverJsonlPaths(
   }
 }
 
-/** Visit boot files one-at-a-time. The callback is awaited before discovery
- *  advances, keeping both filesystem discovery and downstream work bounded. */
 export async function bootScanJsonl(
   prefix: string,
   visit: (path: string) => Promise<boolean | void>,
@@ -904,14 +1118,9 @@ export async function bootScanJsonl(
   }
 }
 
-/** Read newly-appended lines from a JSONL file since `lastByteOffset`.
- *  Returns `null` on stat/open failures (caller should bail). On success,
- *  `lineEndOffsets` contains the exact file-byte boundary after each parallel
- *  `lines` entry. Blank lines are deliberately retained: they occupy bytes
- *  and therefore must advance a durable capture checkpoint even though the
- *  extractors ignore their content. The returned `lines` array is empty
- *  (with a defined `mtimeMs`) when the file has not grown or has no complete
- *  line. */
+/** Read lines appended since `lastByteOffset`; `null` on stat/open failure.
+ * Blank lines are retained: they occupy bytes and must advance the
+ * checkpoint. */
 export async function readJsonlTail(
   jsonlPath: string,
   lastByteOffset: number,
@@ -923,7 +1132,6 @@ export async function readJsonlTail(
   lineEndOffsets: number[];
   firstLineOffset: number;
   mtimeMs: number;
-  /** Unread bytes remain beyond this window's byte budget. */
   capped: boolean;
   snapshot?: JsonlReadSnapshot;
 } | null> {
@@ -1032,10 +1240,9 @@ export async function readJsonlTail(
         capped: false,
       };
     }
-    // If no newline fits in one full bounded page, expose an opaque proven
-    // range instead of materialising an unbounded JSON record. A shorter
-    // incomplete tail remains uncheckpointed until its terminating newline
-    // arrives, so a partially written next-user record is never consumed raw.
+    // If no newline fits in one bounded page, expose a proven range instead of
+    // materialising an unbounded record. A shorter incomplete tail stays
+    // uncheckpointed until its newline arrives.
     const consumableLength =
       lastNewline === -1 ? unreadReadLength : lastNewline + 1;
     const consumable = buffer.subarray(
@@ -1143,9 +1350,71 @@ export async function readJsonlTail(
   }
 }
 
-/** Keep one asynchronous storage operation bound to the exact source page.
- * If the operation itself fails, a concurrent source rewrite takes
- * precedence so the extractor can rewind and retry under a new generation. */
+/** The complete lines of one bounded read, for a provider's parser. */
+export interface JsonlPageLines {
+  lines: string[];
+  lineEndOffsets: number[];
+  firstLineOffset: number;
+  /** Where the last line ends. */
+  throughOffset: number;
+  mtimeMs: number;
+  /** The read stopped at the byte budget, not at the end of the file. */
+  capped: boolean;
+  /** The file ends here and has not been written for a while. An
+   * interrupted pass may already have stored its open turn as a segment
+   * ending at this page's end, so its replay makes the same cut. */
+  quiet: boolean;
+  readSnapshot: JsonlReadSnapshot;
+}
+
+/** A read with nothing to parse: no new bytes, or a record larger than one
+ * read window, which is stored as raw fragments instead. */
+export interface JsonlPageWithoutLines {
+  lines?: undefined;
+  readSnapshot?: JsonlReadSnapshot;
+  rawRecord?: { through: number; ended: boolean };
+}
+
+/** Read the next bounded page of a session file for its parser. */
+export async function readJsonlPage(
+  jsonlPath: string,
+  offset: number,
+  resume: { replayThrough?: number; inRawRecord?: boolean },
+  log: Logger,
+): Promise<JsonlPageLines | JsonlPageWithoutLines> {
+  const tail = await readJsonlTail(
+    jsonlPath,
+    offset,
+    log,
+    resume.replayThrough,
+  );
+  if (tail === null || tail.snapshot === undefined) return {};
+  const { lines, lineEndOffsets, capped, mtimeMs, snapshot } = tail;
+  if (lines.length === 0 || resume.inRawRecord === true) {
+    return {
+      readSnapshot: snapshot,
+      rawRecord: {
+        through: lineEndOffsets[0] ?? snapshot.through_offset,
+        ended: lines.length > 0,
+      },
+    };
+  }
+  return {
+    lines,
+    lineEndOffsets,
+    firstLineOffset: tail.firstLineOffset,
+    throughOffset: lineEndOffsets[lineEndOffsets.length - 1]!,
+    mtimeMs,
+    capped,
+    quiet:
+      resume.replayThrough !== undefined ||
+      (!capped && Date.now() - mtimeMs >= JSONL_QUIET_MS),
+    readSnapshot: snapshot,
+  };
+}
+
+/** If the operation fails, a concurrent source rewrite takes precedence so
+ * the extractor can rewind and retry under a new generation. */
 export async function withJsonlReadSnapshot<T>(
   jsonlPath: string,
   snapshot: JsonlReadSnapshot,
@@ -1162,9 +1431,7 @@ export async function withJsonlReadSnapshot<T>(
   }
 }
 
-/** Visit exact bounded source fragments without ever retaining more than one
- * fragment in memory. Every visitor call is wrapped by the fragment's source
- * proof, so a rewrite wins over a concurrent append/checkpoint operation. */
+/** Visit bounded source fragments one at a time, each under its source proof. */
 export async function visitJsonlRawFragments(
   jsonlPath: string,
   snapshot: JsonlReadSnapshot,
@@ -1235,24 +1502,21 @@ export async function visitJsonlRawFragments(
   return index;
 }
 
-/** One record larger than a read window cannot be parsed within the memory
- * budget. Keep this page of it as raw fragment events and checkpoint past
- * them; parsing resumes at the newline that ends the record. Dedupe keys bind
- * path, generation, range and digest, so a replayed page stores nothing
- * twice. */
+/** One record larger than a read window is kept as raw fragment events and
+ * checkpointed past; parsing resumes at the newline that ends it. Dedupe
+ * keys bind path, range and digest, so a replayed or re-read page stores
+ * nothing twice. */
 export async function storeOversizedRecordPage(opts: {
   path: string;
   snapshot: JsonlReadSnapshot;
   record: { through: number; ended: boolean };
-  /** Progress so far, when an earlier page began this record. */
   fallback: JsonlRawFallback | undefined;
   generation: number;
   namespace: string;
-  extractor: Parameters<typeof captureDedupeKey>[0];
+  extractor: string;
   storage: Storage;
   policy: CaptureSourcePolicy<"unknown_path">;
   log: Logger;
-  /** Persist the checkpoint at `inspection.boundary_offset`. */
   save: (
     inspection: JsonlSourceInspection,
     fallback: JsonlRawFallback | undefined,
@@ -1280,6 +1544,7 @@ export async function storeOversizedRecordPage(opts: {
             metadata: {
               capture_fragment: "oversized_jsonl_cluster",
               fragment_schema: "jsonl_raw_v1",
+              [SOURCE_APP_FIELD]: opts.namespace,
               extractor: opts.namespace,
               encoding: "base64",
               source_generation: generation,
@@ -1297,10 +1562,13 @@ export async function storeOversizedRecordPage(opts: {
               byte_count: fragment.bytes,
               sha256: fragment.sha256,
             },
+            // The digest identifies the bytes, so a re-read stores an
+            // unchanged fragment once. The zero is the first read's
+            // generation, which keeps the keys already stored.
             dedupe_key: captureDedupeKey(extractor, [
               "raw-jsonl-fragment-v1",
               path,
-              generation,
+              0,
               fragment.start_offset,
               fragment.through_offset,
               fragment.sha256,
@@ -1327,29 +1595,20 @@ export async function storeOversizedRecordPage(opts: {
   });
 }
 
-/** Wire up a native watcher + serialised processing queue + boot scan for a
- *  JSONL prefix. Returns an `ExtractorHandle` whose `stop` shuts the watcher
- *  and drains the queue. Caller supplies the per-file handler and the offset
- *  map the freshness probe should read. */
 export async function wireJsonlExtractor(opts: {
   prefix: string;
   offsetMap: Map<string, { offset: number }>;
-  handle: (path: string) => Promise<void>;
+  /** One pass over a file. Resolves true when the pass read less than the
+   * file holds on purpose, so another is due wherever this one got to. */
+  handle: (path: string) => Promise<boolean | void>;
   log: Logger;
-  /** Exact durable offset lookup used only on bounded-cache misses. */
   getPersistedOffset?: (path: string) => Promise<number>;
-  /** Optional source-identity check. This catches equal-sized replacement
-   * files that an offset-only comparison would incorrectly treat as done. */
+  /** Catches equal-sized replacement files that an offset-only comparison
+   * would treat as done. */
   isCheckpointCurrent?: (path: string) => Promise<boolean>;
-  /** Maximum number of distinct paths waiting behind the active handler. */
   maxPendingPaths?: number;
-  /** Maximum paths inspected per reconciliation turn before live work wins. */
   reconciliationBatchSize?: number;
-  /** Test seam; production callers use a native recursive fs.watch. */
-  watcherFactory?: (
-    prefix: string,
-    options: typeof JSONL_WATCH_OPTS,
-  ) => FSWatcher;
+  watcherFactory?: (prefix: string) => FSWatcher;
 }): Promise<ExtractorHandle> {
   const { prefix, offsetMap, handle, log } = opts;
   const watchRoots = [prefix] as const;
@@ -1416,17 +1675,18 @@ export async function wireJsonlExtractor(opts: {
   async function handleSafely(path: string): Promise<void> {
     activePath = path;
     activePathDirty = false;
+    sourceStatus = "active";
     const offsetBefore = offsetMap.get(path)?.offset ?? 0;
     let retryAfterTransientChange = false;
+    let readShort = false;
     try {
-      await handle(path);
+      readShort = (await handle(path)) === true;
     } catch (err) {
       if (err instanceof JsonlSourceChangedError) {
         retryAfterTransientChange = true;
         log.warn("handler_source_changed", { path });
       } else if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-        // A delete/rename gap is expected during log rotation. Do not poison
-        // health permanently; an add/change event will enqueue the new file.
+        // A delete/rename gap is expected during log rotation.
         log.debug("handler_source_absent", { path });
       } else {
         const message = (err as Error).message;
@@ -1439,9 +1699,9 @@ export async function wireJsonlExtractor(opts: {
       activePath = null;
       let rerun = activePathDirty || retryAfterTransientChange;
       const offsetAfter = offsetMap.get(path)?.offset ?? 0;
-      if (!rerun && offsetAfter !== offsetBefore) {
+      if (!rerun && (readShort || offsetAfter !== offsetBefore)) {
         rerun = await pathNeedsCatchUp(path);
-      } else if (!rerun && offsetAfter === offsetBefore) {
+      } else if (!rerun) {
         try {
           const current = await stat(path);
           if (current.size - offsetAfter > MAX_JSONL_READ_BYTES) {
@@ -1478,8 +1738,7 @@ export async function wireJsonlExtractor(opts: {
       }
       return known !== current.size;
     } catch (err) {
-      // The file may disappear after stat but before the identity probe. A
-      // later add/change event will enqueue it if it reappears.
+      // The file may disappear after stat but before the identity probe.
       if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
       throw err;
     }
@@ -1590,8 +1849,7 @@ export async function wireJsonlExtractor(opts: {
   }
 
   const watcher: FSWatcher =
-    opts.watcherFactory?.(prefix, JSONL_WATCH_OPTS) ??
-    nativeJsonlWatcher(prefix);
+    opts.watcherFactory?.(prefix) ?? nativeJsonlWatcher(prefix);
 
   let resolveWatcherReady: () => void = () => undefined;
   let watcherReadySettled = false;
@@ -1604,10 +1862,7 @@ export async function wireJsonlExtractor(opts: {
   });
 
   function dispatch(p: string): void {
-    if (isJsonl(p)) {
-      sourceStatus = "active";
-      queuePath(p);
-    }
+    if (isJsonl(p)) queuePath(p);
   }
 
   watcher.on("add", dispatch);
@@ -1630,6 +1885,44 @@ export async function wireJsonlExtractor(opts: {
     kickWorker();
   });
 
+  // The OS starts delivering a watcher's events a moment after the watcher
+  // is created and says nothing of when, so a file written in between raises
+  // no event. Once the watcher has settled, look at the files written since.
+  let settling: NodeJS.Timeout | undefined;
+  let settledLook: Promise<void> | null = null;
+  async function queueWrittenSince(since: number): Promise<void> {
+    try {
+      for await (const path of discoverJsonlPaths(prefix)) {
+        if (stopped) return;
+        const written = await stat(path).then(
+          (st) => st.mtimeMs,
+          () => undefined,
+        );
+        if (
+          written !== undefined &&
+          written >= since &&
+          (await pathNeedsCatchUp(path))
+        ) {
+          queuePath(path);
+        }
+      }
+    } catch (err) {
+      const message = (err as Error).message;
+      errorCount += 1;
+      lastError = message;
+      healthState = "unhealthy";
+      log.warn("settled_watcher_look_failed", { prefix, message });
+    }
+  }
+  (watcher as unknown as EventEmitter).on("armed", (armedAt: number) => {
+    if (stopped) return;
+    settling = setTimeout(() => {
+      // A second of slack for a clock that ran ahead of the file system's.
+      settledLook = queueWrittenSince(armedAt - JSONL_WATCH_SETTLE_MS);
+    }, JSONL_WATCH_SETTLE_MS);
+    settling.unref();
+  });
+
   let cachedProbe: Promise<void> | null = null;
   let cachedProbeCursor = 0;
   let periodicDiscoveryIterator: AsyncIterator<string> | null = null;
@@ -1643,8 +1936,7 @@ export async function wireJsonlExtractor(opts: {
           (_, index) => paths[(cachedProbeCursor + index) % paths.length]!,
         );
         // Live sessions are the most recently used paths. Probe them every
-        // interval, and last so that they stay most recent: a file that has
-        // gone quiet has its open turn stored within two intervals.
+        // interval, and last, so they stay most recent.
         for (const path of new Set([
           ...rotating.slice(0, checks),
           ...paths.slice(-checks),
@@ -1749,7 +2041,9 @@ export async function wireJsonlExtractor(opts: {
         activePathDirty = false;
         reconciliationRequested = false;
         clearInterval(reconciliationTimer);
+        clearTimeout(settling);
         if (cachedProbe !== null) await cachedProbe;
+        if (settledLook !== null) await settledLook;
         resolveWatcherReady();
         notifyWaiters();
         await watcher.close();
@@ -1766,7 +2060,6 @@ export async function wireJsonlExtractor(opts: {
       })();
       return stopPromise;
     },
-    probeFreshness: () => probeFreshness(offsetMap),
   };
 }
 

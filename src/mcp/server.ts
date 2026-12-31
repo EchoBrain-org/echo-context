@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createServer, type Server as HttpServer } from 'node:http';
 import { createLogger } from '../logging/index.js';
+import { assertLoopbackHost } from '../runtime/config.js';
 import {
   HealthTracker,
   type HealthSnapshot,
@@ -9,7 +10,6 @@ import {
 } from '../runtime/health.js';
 import type { Storage } from '../storage/interface.js';
 import { ECHO_CONTEXT_VERSION } from '../version.js';
-import { handleServiceApi } from './service-api.js';
 import {
   instrumentMcpServer,
   readRecentMcpCalls,
@@ -90,14 +90,11 @@ function methodNotAllowed(
 function handleRecentCalls(
   req: import('node:http').IncomingMessage,
   res: import('node:http').ServerResponse,
-  host: string,
-  boundPort: number,
-): boolean {
-  const url = new URL(req.url ?? '/', `http://${urlHost(host)}:${boundPort}`);
-  if (url.pathname !== '/mcp/recent-calls') return false;
+  url: URL,
+): void {
   if (req.method !== 'GET') {
     methodNotAllowed(res, req.method, 'GET');
-    return true;
+    return;
   }
 
   const since = parseNumberParam(url.searchParams.get('since'), 0);
@@ -107,7 +104,7 @@ function handleRecentCalls(
     res.statusCode = 400;
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify({ error: 'invalid recent-calls query parameters' }));
-    return true;
+    return;
   }
 
   res.statusCode = 200;
@@ -117,21 +114,16 @@ function handleRecentCalls(
       calls: readRecentMcpCalls({ since, until, ...(status !== undefined ? { status } : {}) }),
     }),
   );
-  return true;
 }
 
 async function handleHealthz(
   req: import('node:http').IncomingMessage,
   res: import('node:http').ServerResponse,
-  host: string,
-  boundPort: number,
   healthSnapshotProvider: HealthSnapshotProvider,
-): Promise<boolean> {
-  const url = new URL(req.url ?? '/', `http://${urlHost(host)}:${boundPort}`);
-  if (url.pathname !== '/healthz') return false;
+): Promise<void> {
   if (req.method !== 'GET') {
     methodNotAllowed(res, req.method, 'GET');
-    return true;
+    return;
   }
 
   let snapshot: HealthSnapshot;
@@ -159,7 +151,6 @@ async function handleHealthz(
   res.setHeader('cache-control', 'no-store');
   res.setHeader('content-type', 'application/json');
   res.end(JSON.stringify(snapshot));
-  return true;
 }
 
 function parseNumberParam(raw: string | null, fallback: number): number | null {
@@ -170,7 +161,7 @@ function parseNumberParam(raw: string | null, fallback: number): number | null {
 
 function parseStatusParam(raw: string | null): RecentMcpCallStatus | undefined | null {
   if (raw === null || raw === '') return undefined;
-  if (raw === 'pending' || raw === 'ok' || raw === 'error' || raw === 'killed_during_shutdown') {
+  if (raw === 'pending' || raw === 'ok' || raw === 'error') {
     return raw;
   }
   return null;
@@ -181,6 +172,8 @@ export async function startMcpServer(
   options: StartMcpServerOptions = {},
 ): Promise<McpServerHandle> {
   const host = options.host ?? '127.0.0.1';
+  // Checked where the socket is opened, so no caller can listen elsewhere.
+  assertLoopbackHost(host);
   const requestedPort = options.port ?? 38478;
   const defaultHealthTracker = new HealthTracker({ initialStatus: 'healthy' });
   const healthSnapshotProvider =
@@ -188,9 +181,7 @@ export async function startMcpServer(
 
   let boundPort = requestedPort;
 
-  // Stateless: per-request McpServer + StreamableHTTPServerTransport.
-  // Storage is shared (process-scoped); only the MCP protocol/session wrapper
-  // is request-scoped, so daemon restart no longer invalidates client sessions.
+  // Stateless: each request gets its own McpServer and transport; storage is process-scoped.
   async function handlePost(
     req: import('node:http').IncomingMessage,
     res: import('node:http').ServerResponse,
@@ -208,12 +199,6 @@ export async function startMcpServer(
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
-      enableDnsRebindingProtection: true,
-      allowedHosts: [
-        `127.0.0.1:${boundPort}`,
-        `localhost:${boundPort}`,
-        `[::1]:${boundPort}`,
-      ],
     });
 
     try {
@@ -225,14 +210,47 @@ export async function startMcpServer(
     }
   }
 
-  const httpServer: HttpServer = createServer((req, res) => {
+  // Node looks for requests past their deadline only this often; its
+  // default of 30 s would make the 5 s deadlines below 30.
+  const httpServer: HttpServer = createServer({ connectionsCheckingInterval: 1_000 }, (req, res) => {
     void (async () => {
-      if (await handleServiceApi(req, res, storage, host)) return;
-      if (await handleHealthz(req, res, host, boundPort, healthSnapshotProvider)) {
+      // Every route reads or writes stored conversations. A browser page
+      // whose hostname has been rebound to this address still sends its own
+      // name as Host, so only the loopback names of this port are served.
+      const requestHost = req.headers.host;
+      if (
+        requestHost !== `127.0.0.1:${boundPort}` &&
+        requestHost !== `localhost:${boundPort}` &&
+        requestHost !== `[::1]:${boundPort}`
+      ) {
+        res.statusCode = 403;
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            error: {
+              code: -32000,
+              message: `Invalid Host header: ${requestHost ?? ''}`,
+            },
+            id: null,
+          }),
+        );
         return;
       }
-
-      if (handleRecentCalls(req, res, host, boundPort)) {
+      // These three paths are the whole surface.
+      const url = new URL(req.url ?? '/', `http://${requestHost}`);
+      if (url.pathname === '/healthz') {
+        await handleHealthz(req, res, healthSnapshotProvider);
+        return;
+      }
+      if (url.pathname === '/mcp/recent-calls') {
+        handleRecentCalls(req, res, url);
+        return;
+      }
+      if (url.pathname !== '/mcp') {
+        res.statusCode = 404;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ error: 'not found' }));
         return;
       }
 

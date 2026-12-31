@@ -1,18 +1,12 @@
-// B2 (continuation-parameter trap) — runtime unknown-key rejection at the
-// REAL MCP boundary. The 0.1.0-beta.5 audit proved unknown top-level input
-// keys were silently accepted and stripped before the handler, so a caller
-// following the old description literally (`membership_cursor: ...` as an
-// input key) silently lost continuation and got a legacy-shaped listing.
-// These tests go through startMcpServer + a real SDK client so they verify
-// the rejection actually fires in the SDK validation path — not merely that
-// the published schema text says `additionalProperties: false`.
+// Unknown top-level input keys must be rejected at the real MCP boundary.
+// These tests go through startMcpServer and a real SDK client, so they
+// verify the SDK validation path and not only the published schema text.
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { startMcpServer, type McpServerHandle } from '../../src/mcp/server.js';
-import { FIND_CLUSTERS_DESCRIPTION } from '../../src/mcp/tools/find-clusters.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 import { captureStdout } from '../fixtures/stdout.js';
 
 interface ToolContent {
@@ -42,11 +36,8 @@ async function withClient<T>(url: string, fn: (client: Client) => Promise<T>): P
   }
 }
 
-// The server rejects with JSON-RPC InvalidParams (-32602); the SDK client
-// re-presents that as a resolved `{ isError: true }` envelope whose text
-// carries the validation message. Either surface is a loud failure — this
-// helper accepts both so the assertion tracks the rejection, not the SDK
-// client's presentation choice.
+// The server rejects with InvalidParams (-32602); the SDK client may present
+// that as a resolved `{ isError: true }` envelope. Accept both.
 async function callExpectingValidationError(
   client: Client,
   name: string,
@@ -66,7 +57,7 @@ const SINCE = '2026-07-22T10:00:00.000Z';
 const UNTIL = '2026-07-22T14:00:00.000Z';
 
 async function seedProjectTurn(
-  store: MemoryStorage,
+  store: TestStorage,
   root: string,
   turnId: string,
   ts: string,
@@ -91,7 +82,7 @@ async function seedProjectTurn(
 }
 
 // Minimal schema-valid arguments per tool, so appending one bogus key is the
-// ONLY reason a call may be rejected.
+// only reason a call may be rejected.
 const MINIMAL_VALID_ARGS: Record<string, Record<string, unknown>> = {
   echo_ping: {},
   search_memories: {},
@@ -122,7 +113,7 @@ describe('MCP boundary — unknown-key rejection (B2)', () => {
   });
 
   it('every registered tool rejects an unknown top-level key, naming it', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     await withClient(handle.url, async (client) => {
@@ -144,8 +135,8 @@ describe('MCP boundary — unknown-key rejection (B2)', () => {
     });
   });
 
-  it('find_clusters membership_cursor/next_cursor input keys get trap-specific guidance naming `cursor`', async () => {
-    const storage = new MemoryStorage();
+  it('find_clusters response-field and removed input keys get guidance naming the parameter to use', async () => {
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     await withClient(handle.url, async (client) => {
@@ -157,44 +148,48 @@ describe('MCP boundary — unknown-key rejection (B2)', () => {
         next_cursor: 'opaque',
       });
       expect(next).toMatch(/next_cursor[\s\S]*`cursor` parameter/);
+      const removed = await callExpectingValidationError(client, 'find_clusters', {
+        window_hours: 8,
+      });
+      expect(removed).toMatch(/window_hours[\s\S]*removed[\s\S]*`since`\/`until`/);
     });
   });
 
   it('valid cursor-only continuation still works through the strict boundary', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     await seedProjectTurn(storage, '/workspace/alpha', 'turn-a', '2026-07-22T10:30:00.000Z');
-    await seedProjectTurn(storage, '/workspace/beta', 'turn-b', '2026-07-22T11:00:00.000Z');
+    await seedProjectTurn(storage, '/workspace/alpha', 'turn-b', '2026-07-22T11:00:00.000Z');
     handle = await startMcpServer(storage, { port: 0 });
 
     await withClient(handle.url, async (client) => {
       const first = (await client.callTool({
         name: 'find_clusters',
-        arguments: { since: SINCE, until: UNTIL, group_by: 'project', page_size: 1 },
+        arguments: { since: SINCE, until: UNTIL, group_by: 'project', representative_limit: 1 },
       })) as CallToolResultLike;
       expect(first.isError).not.toBe(true);
       const firstBody = JSON.parse(first.content![0]!.text) as {
-        groups?: { group_id: string }[];
-        next_cursor?: string | null;
+        groups?: { representative_atom_ids: string[]; membership_cursor: string | null }[];
       };
       expect(firstBody.groups).toHaveLength(1);
-      expect(firstBody.next_cursor).toBeTruthy();
+      const group = firstBody.groups![0]!;
+      expect(group.representative_atom_ids).toHaveLength(1);
+      expect(group.membership_cursor).toBeTruthy();
 
       const second = (await client.callTool({
         name: 'find_clusters',
-        arguments: { cursor: firstBody.next_cursor },
+        arguments: { cursor: group.membership_cursor },
       })) as CallToolResultLike;
       expect(second.isError).not.toBe(true);
       const secondBody = JSON.parse(second.content![0]!.text) as {
-        groups?: { group_id: string }[];
-        next_cursor?: string | null;
+        membership_page?: { atom_ids: string[] };
       };
-      expect(secondBody.groups).toHaveLength(1);
-      expect(secondBody.groups![0]!.group_id).not.toBe(firstBody.groups![0]!.group_id);
+      expect(secondBody.membership_page?.atom_ids).toHaveLength(1);
+      expect(secondBody.membership_page!.atom_ids[0]).not.toBe(group.representative_atom_ids[0]);
     });
   });
 
   it('publishes additionalProperties:false for all six tools', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     const tools = await withClient(handle.url, async (client) => client.listTools());
@@ -223,7 +218,7 @@ describe('MCP boundary — wait_for_new_turns timezone trap (B3)', () => {
   });
 
   it('every published since/until pattern requires an explicit offset', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     const tools = await withClient(handle.url, async (client) => client.listTools());
@@ -250,7 +245,7 @@ describe('MCP boundary — wait_for_new_turns timezone trap (B3)', () => {
   });
 
   it('rejects an offset-less since at the boundary', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     await withClient(handle.url, async (client) => {
@@ -266,7 +261,7 @@ describe('MCP boundary — wait_for_new_turns timezone trap (B3)', () => {
   });
 
   it('expresses the non-empty sources/source_prefix disjunction as schema anyOf', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     const tools = await withClient(handle.url, async (client) => client.listTools());
@@ -276,17 +271,5 @@ describe('MCP boundary — wait_for_new_turns timezone trap (B3)', () => {
       { required: ['sources'], properties: { sources: { minItems: 1 } } },
       { required: ['source_prefix'] },
     ]);
-  });
-});
-
-describe('find_clusters continuation description (B2 wording)', () => {
-  it('every continuation instruction names `cursor` as the request parameter', () => {
-    expect(FIND_CLUSTERS_DESCRIPTION).toContain('`next_cursor` value in the `cursor` parameter');
-    expect(FIND_CLUSTERS_DESCRIPTION).toContain(
-      '`membership_cursor` value in the `cursor` parameter',
-    );
-    expect(FIND_CLUSTERS_DESCRIPTION).not.toMatch(
-      /`(?:next_cursor|membership_cursor)` by itself/,
-    );
   });
 });

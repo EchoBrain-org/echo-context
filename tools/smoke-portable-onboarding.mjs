@@ -30,7 +30,6 @@ export const PORTABLE_ONBOARDING_REQUIRED_FILES = Object.freeze([
   'package.json',
   'npm-shrinkwrap.json',
   'context-tools.v2.json',
-  'schemas/service-api.v1.json',
   'skills/using-echo-mcp/SKILL.md',
   'skills/using-echo-mcp/agents/openai.yaml',
   'dist/cli.js',
@@ -127,7 +126,7 @@ export function validatePackMetadata(value) {
   return result;
 }
 
-async function freePort() {
+export async function freePort() {
   const server = createServer();
   await new Promise((resolveListen, reject) => {
     server.once('error', reject);
@@ -171,7 +170,7 @@ async function waitForHealth(baseUrl, version, child, daemonError) {
         runtime?.instance_nonce === null &&
         runtime?.artifact_digest === null &&
         runtime?.promotion_receipt_digest === null &&
-        runtime?.database_digest === null &&
+        runtime?.database_id === null &&
         body.components?.codex?.status === 'healthy' &&
         body.components?.codex?.details?.sourceStatus === 'active' &&
         body.components?.claude_code?.status === 'healthy' &&
@@ -188,7 +187,7 @@ async function waitForHealth(baseUrl, version, child, daemonError) {
   throw new Error(`daemon health timeout: ${last}; stderr=${daemonError()}`);
 }
 
-async function rpc(baseUrl, method, params) {
+export async function rpc(baseUrl, method, params) {
   const response = await fetch(`${baseUrl}/mcp`, {
     method: 'POST',
     headers: {
@@ -212,15 +211,11 @@ async function waitForCapturedTurn(baseUrl, marker, sourceApp) {
   let last = 'not observed';
   while (Date.now() < deadline) {
     try {
-      const body = await fetchJson(`${baseUrl}/v1/search`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          query: marker,
-          source_app: sourceApp,
-          limit: 10,
-        }),
+      const result = await rpc(baseUrl, 'tools/call', {
+        name: 'search_memories',
+        arguments: { query: marker, source_app: sourceApp, limit: 10 },
       });
+      const body = result.structuredContent ?? {};
       const match = body.matches?.find((candidate) =>
         candidate.content?.includes(marker),
       );
@@ -296,7 +291,7 @@ async function stopDaemon(child, { tolerateExited = false } = {}) {
   return windows ? 'forced-process-termination' : 'graceful-sigterm';
 }
 
-function codexFixture(marker, cwd) {
+export function codexFixture(marker, cwd) {
   return [
     {
       timestamp: '2026-08-03T20:00:00.000Z',
@@ -339,7 +334,7 @@ function codexFixture(marker, cwd) {
   ];
 }
 
-function claudeFixture(marker, cwd) {
+export function claudeFixture(marker, cwd) {
   const sessionId = '019f5f43-20f0-7000-8000-000000000002';
   return [
     {
@@ -560,10 +555,6 @@ export async function runPortableOnboarding() {
 
     const baseUrl = `http://127.0.0.1:${port}`;
     await waitForHealth(baseUrl, installedPackage.version, daemon, daemonError);
-    const servicePing = await fetchJson(`${baseUrl}/v1/ping`);
-    if (servicePing.pong !== true)
-      throw new Error('service API ping did not return pong');
-
     const codexMarker = `portable-codex-live-${randomUUID()}`;
     const claudeMarker = `portable-claude-live-${randomUUID()}`;
     const codexPath = join(
@@ -634,7 +625,6 @@ export async function runPortableOnboarding() {
       arguments: {
         since: '2026-08-03T19:59:00.000Z',
         until: '2026-08-03T20:01:00.000Z',
-        view: 'compact',
       },
     });
     const clustered = JSON.stringify(clusters);
@@ -650,12 +640,6 @@ export async function runPortableOnboarding() {
     }
 
     teardown = await stopDaemon(daemon);
-    if (
-      process.platform !== 'win32' &&
-      existsSync(join(runtimeHome, 'daemon.pid'))
-    ) {
-      throw new Error('daemon PID lock survived graceful shutdown');
-    }
     completed = true;
     return {
       schema: 'portable-onboarding-smoke.v1',
@@ -676,7 +660,6 @@ export async function runPortableOnboarding() {
         'artifact-identity',
         'sqlite-runtime',
         'health',
-        'service-api',
         'post-start-codex-capture',
         'post-start-claude-capture',
         'mcp-roster',

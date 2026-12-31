@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { CaptureEvent, Storage } from '../../src/storage/interface.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 
 const EVENT: Omit<CaptureEvent, 'id'> = {
@@ -11,7 +11,6 @@ const EVENT: Omit<CaptureEvent, 'id'> = {
   timestamp: '2026-07-20T12:00:00.000Z',
   content: 'USER: hello\n\nASSISTANT: hi',
   metadata: { byte_offset: 42, turn_index: 0 },
-  embedding: [0.25, -0.5],
 };
 
 async function assertReplayContract(storage: Storage): Promise<void> {
@@ -31,7 +30,7 @@ async function assertReplayContract(storage: Storage): Promise<void> {
   );
   expect(enrichedReplay).toBe(first);
   expect(await storage.count()).toBe(1);
-  expect((await storage.getByIds([first]))[0]?.content).toBe(EVENT.content);
+  expect(((await storage.getByIds([first])).events)[0]?.content).toBe(EVENT.content);
 }
 
 describe('append replay dedupe', () => {
@@ -40,8 +39,8 @@ describe('append replay dedupe', () => {
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
-  it('is idempotent and first-write-wins in MemoryStorage', async () => {
-    await assertReplayContract(new MemoryStorage());
+  it('is idempotent and first-write-wins', async () => {
+    await assertReplayContract(new TestStorage());
   });
 
   it('survives a SQLite close/reopen crash boundary', async () => {
@@ -66,12 +65,12 @@ describe('append replay dedupe', () => {
     );
     expect(changedReplay).toBe(first);
     expect(await replayStore.count()).toBe(1);
-    expect((await replayStore.getByIds([first]))[0]?.timestamp).toBe(EVENT.timestamp);
+    expect(((await replayStore.getByIds([first])).events)[0]?.timestamp).toBe(EVENT.timestamp);
     replayStore.close();
   });
 
   it('validates dedupe key shape before inserting', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     await expect(storage.append(EVENT, { dedupeKey: '' })).rejects.toThrow(/must not be empty/);
     await expect(storage.append(EVENT, { dedupeKey: 'x'.repeat(1_025) })).rejects.toThrow(
       /exceeds 1024/,

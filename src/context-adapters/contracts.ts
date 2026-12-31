@@ -1,45 +1,37 @@
 import type { ExtractorHandle } from '../capture/contracts.js';
-import type { AdapterRegistration } from '../normalize/types.js';
+import type { Adapter } from '../normalize/types.js';
 import type { Storage } from '../storage/interface.js';
 
-/** Stable observational identity for one context adapter implementation. */
-export interface ContextAdapterIdentity {
-  readonly adapter_id: string;
-  readonly version: string;
-}
-
-/** Static capture metadata. The extractor owns the named durable checkpoint. */
-export interface ContextCaptureDescriptor {
-  readonly component_id: string;
-  readonly checkpoint_namespace: string;
-}
-
-/** Configured provider lifecycle. Static identity remains in the descriptor so
- * registration metadata cannot drift from the implementation binding. */
 export interface CaptureAdapterBinding {
   readonly enabled: boolean;
   start(storage: Storage): Promise<ExtractorHandle>;
 }
 
-/** Complete optional capture capability for one bundled adapter. */
-export interface ContextCaptureDefinition<Config>
-  extends ContextCaptureDescriptor {
-  /** Lower priorities catch up first. Values must be unique safe integers. */
+/** How a provider is captured. Its configuration is spelled from the two
+ * names here everywhere an operator meets it: `--[no-]capture-<toggle>` and
+ * `--<directory>` on the command line, `ECHO_CONTEXT_CAPTURE_<TOGGLE>` and
+ * `ECHO_CONTEXT_<DIRECTORY>` in the environment and the plist. */
+export interface ProviderCapture {
+  /** Lower priorities catch up first. */
   readonly startup_priority: number;
-  configure(config: Config): CaptureAdapterBinding;
+  readonly toggle: string;
+  readonly directory: string;
+  /** Where the provider keeps its sessions, under the user's home folder. */
+  readonly default_directory: readonly string[];
+  start(storage: Storage, directory: string): Promise<ExtractorHandle>;
 }
 
-/** One bundled context adapter. Capture is optional so migrated sources can
- * remain readable without retaining their live provider integration. */
-export interface ContextAdapterDefinition<Config = never> {
-  readonly identity: ContextAdapterIdentity;
-  readonly normalization: AdapterRegistration;
-  readonly capture?: ContextCaptureDefinition<Config>;
+/** Everything the core knows about one provider. */
+export interface ProviderDefinition {
+  /** The provider's one name: the `source_app` of its rows, its checkpoint
+   * namespace and its health component. */
+  readonly app: string;
+  /** Reads the provider's stored rows. */
+  readonly normalize: Adapter;
+  /** Absent when the provider's history stays readable with no live capture. */
+  readonly capture?: ProviderCapture;
 }
 
-/** Fully composed live-capture registration consumed by the generic runner. */
-export interface CaptureAdapterRegistration
-  extends ContextCaptureDescriptor,
-    CaptureAdapterBinding {
-  readonly identity: ContextAdapterIdentity;
+export interface CaptureAdapterRegistration extends CaptureAdapterBinding {
+  readonly app: string;
 }

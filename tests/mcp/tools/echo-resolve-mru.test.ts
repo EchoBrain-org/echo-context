@@ -1,16 +1,3 @@
-// Item 038 / AC1 tests — `echo_resolve_mru` primitive.
-//
-// Coverage matrix (≥ 15 unit tests per AC1 contract #7):
-//   - 8 matrix cases: each source_app (4) × {with, without} repo_path
-//   - Historical Cursor atoms remain resolvable from stored metadata
-//   - Mixed-entry-type input — source-app names AND literal paths together
-//   - Validation: empty array; absolute-path check
-//   - End-to-end composition: echo_resolve_mru → search_memories(source, ...filter)
-//     recovers only atoms from the named repo (Codex R2 HIGH #2 closure)
-//   - Git two-path OR (post-AC1 fixture + legacy fixture both recoverable)
-//   - Git two-path OR null (no eligible git atoms for the named repo)
-//   - Registered-handler integration (tools/list advertises echo_resolve_mru)
-
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -18,12 +5,13 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  ECHO_RESOLVE_MRU_DESCRIPTION,
   echoResolveMru,
   type EchoResolveMruResult,
 } from '../../../src/mcp/tools/echo-resolve-mru.js';
 import { searchMemories } from '../../../src/mcp/tools/search-memories.js';
 import { startMcpServer, type McpServerHandle } from '../../../src/mcp/server.js';
-import { MemoryStorage } from '../../../src/storage/memory.js';
+import { TestStorage } from '../../fixtures/storage.js';
 import type { CaptureEvent } from '../../../src/storage/interface.js';
 import { captureStdout } from '../../fixtures/stdout.js';
 
@@ -71,7 +59,7 @@ function ev(
 
 describe('echoResolveMru — logical-observation freshness', () => {
   it('does not let a newer inherited copy beat genuine work', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const genuineSource = `${CODEX_PREFIX}genuine.jsonl`;
     const forkSource = `${CODEX_PREFIX}fork.jsonl`;
     await store.append(
@@ -94,11 +82,10 @@ describe('echoResolveMru — logical-observation freshness', () => {
     const result = await echoResolveMru(store, { sources: ['codex'] });
 
     expect(result.sources['codex']?.source).toBe(genuineSource);
-    expect(result.warnings).toEqual([]);
   });
 
   it('continues a bounded MRU scan past an inherited-copy burst', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const genuineSource = `${CODEX_PREFIX}genuine-behind-burst.jsonl`;
     await store.append(
       ev(genuineSource, ts(0), 'genuine local turn', {
@@ -119,11 +106,10 @@ describe('echoResolveMru — logical-observation freshness', () => {
     const result = await echoResolveMru(store, { sources: ['codex'] });
 
     expect(result.sources['codex']?.source).toBe(genuineSource);
-    expect(result.warnings).toEqual([]);
   });
 
   it('keeps unknown observations eligible for legacy compatibility', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const originalSource = `${CODEX_PREFIX}original.jsonl`;
     const unknownSource = `${CODEX_PREFIX}legacy-unknown.jsonl`;
     await store.append(
@@ -145,7 +131,7 @@ describe('echoResolveMru — logical-observation freshness', () => {
 
 describe('echoResolveMru — matrix: each source_app, with/without repo_path', () => {
   it('claude_code without repo_path returns the newest cc source globally', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append(
       ev(`${CC_PREFIX}-Users-x-proj-a/sess-A.jsonl`, ts(0), 'a', { repo_root: REPO_A }),
     );
@@ -159,7 +145,7 @@ describe('echoResolveMru — matrix: each source_app, with/without repo_path', (
   });
 
   it('claude_code with repo_path scopes to the newest matching repo_root source', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append(
       ev(`${CC_PREFIX}-Users-x-proj-a/sess-A.jsonl`, ts(0), 'a', { repo_root: REPO_A }),
     );
@@ -176,7 +162,7 @@ describe('echoResolveMru — matrix: each source_app, with/without repo_path', (
   });
 
   it('codex without repo_path returns the newest codex source', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append(ev(`${CODEX_PREFIX}rollout-1.jsonl`, ts(0), '1', { repo_root: REPO_A }));
     await store.append(ev(`${CODEX_PREFIX}rollout-2.jsonl`, ts(20), '2', { repo_root: REPO_B }));
     const r = await echoResolveMru(store, { sources: ['codex'] });
@@ -185,7 +171,7 @@ describe('echoResolveMru — matrix: each source_app, with/without repo_path', (
   });
 
   it('codex with repo_path scopes correctly', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append(ev(`${CODEX_PREFIX}rollout-1.jsonl`, ts(0), '1', { repo_root: REPO_A }));
     await store.append(ev(`${CODEX_PREFIX}rollout-2.jsonl`, ts(20), '2', { repo_root: REPO_B }));
     const r = await echoResolveMru(store, {
@@ -197,7 +183,7 @@ describe('echoResolveMru — matrix: each source_app, with/without repo_path', (
   });
 
   it('historical cursor atoms remain resolvable without repo_path', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append(
       ev(`${CURSOR_PREFIX}User/globalStorage/state.vscdb`, ts(15), 'composer turn', {
         composer_id: 'comp-1',
@@ -211,7 +197,7 @@ describe('echoResolveMru — matrix: each source_app, with/without repo_path', (
   });
 
   it('historical cursor atoms with repo metadata remain repo-scoped', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append(
       ev(`${CURSOR_PREFIX}User/globalStorage/state.vscdb`, ts(15), 'composer turn', {
         composer_id: 'comp-1',
@@ -229,7 +215,7 @@ describe('echoResolveMru — matrix: each source_app, with/without repo_path', (
   });
 
   it('historical cursor atoms without repo metadata are not guessed from live app state', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append(
       ev(`${CURSOR_PREFIX}User/globalStorage/state.vscdb`, ts(15), 'legacy', {
         composer_id: 'comp-legacy',
@@ -243,7 +229,7 @@ describe('echoResolveMru — matrix: each source_app, with/without repo_path', (
   });
 
   it('git without repo_path returns the newest git source', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append(ev(`git:${REPO_A}`, ts(0), 'commit a', { repo_root: REPO_A }));
     await store.append(ev(`git:${REPO_B}`, ts(20), 'commit b', { repo_root: REPO_B }));
     const r = await echoResolveMru(store, { sources: ['git'] });
@@ -253,7 +239,7 @@ describe('echoResolveMru — matrix: each source_app, with/without repo_path', (
   });
 
   it('git with repo_path uses two-path OR — finds the post-AC1 atom by metadata.repo_root', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append(ev(`git:${REPO_A}`, ts(20), 'modern A', { repo_root: REPO_A }));
     await store.append(ev(`git:${REPO_B}`, ts(20), 'modern B', { repo_root: REPO_B }));
     const r = await echoResolveMru(store, {
@@ -262,7 +248,6 @@ describe('echoResolveMru — matrix: each source_app, with/without repo_path', (
     });
     expect(r.sources['git']).not.toBeNull();
     const desc = r.sources['git']!;
-    // Either path A (metadata.repo_root) won — filter carries repo_path through.
     expect(desc.source).toBe(`git:${REPO_A}`);
     expect(desc.filter.repo_path).toBe(REPO_A);
   });
@@ -270,10 +255,9 @@ describe('echoResolveMru — matrix: each source_app, with/without repo_path', (
 
 describe('echoResolveMru — git two-path OR (R3 Codex #2 port from 037 AC6 Note 2)', () => {
   it('legacy git atom (source-only, no metadata.repo_root) is recoverable via path B', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     // Legacy: source encodes the repo, no metadata.repo_root.
     await store.append(ev(`git:${REPO_A}`, ts(20), 'legacy commit'));
-    // Post-AC1 atom in REPO_B (Should NOT be picked).
     await store.append(ev(`git:${REPO_B}`, ts(0), 'wrong repo', { repo_root: REPO_B }));
     const r = await echoResolveMru(store, {
       sources: ['git'],
@@ -282,8 +266,6 @@ describe('echoResolveMru — git two-path OR (R3 Codex #2 port from 037 AC6 Note
     expect(r.sources['git']).not.toBeNull();
     const desc = r.sources['git']!;
     expect(desc.source).toBe(`git:${REPO_A}`);
-    // Path B won. The downstream project predicate preserves this source-only
-    // legacy row while remaining fail-closed for modern identity.
     expect(desc.filter).toEqual({ repo_path: REPO_A });
     const search = await searchMemories(store, {
       source: desc.source,
@@ -294,7 +276,7 @@ describe('echoResolveMru — git two-path OR (R3 Codex #2 port from 037 AC6 Note
   });
 
   it('scans past newer mismatched or malformed identity and returns a downstream-safe descriptor', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const source = `git:${REPO_A}`;
     for (let minute = 1; minute <= 10; minute += 1) {
       const metadata: Record<string, unknown> =
@@ -327,7 +309,6 @@ describe('echoResolveMru — git two-path OR (R3 Codex #2 port from 037 AC6 Note
       source,
       filter: { repo_path: REPO_A },
     });
-    expect(result.warnings).toEqual([]);
 
     const descriptor = result.sources['git']!;
     const search = await searchMemories(store, {
@@ -339,7 +320,7 @@ describe('echoResolveMru — git two-path OR (R3 Codex #2 port from 037 AC6 Note
   });
 
   it('does not let a dot-segment repo_root escape survive MRU descriptor composition', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append(ev(`git:${REPO_A}`, ts(0), 'repo A commit', { repo_root: REPO_A }));
     await store.append(
       ev(`git:${REPO_B}`, ts(20), 'repo B escaped commit', {
@@ -372,7 +353,7 @@ describe('echoResolveMru — git two-path OR (R3 Codex #2 port from 037 AC6 Note
     try {
       writeFileSync(join(actualRepo, 'package.json'), '{}');
       symlinkSync(actualRepo, repoAlias, 'dir');
-      const store = new MemoryStorage();
+      const store = new TestStorage();
       await store.append(ev(`git:${actualRepo}`, ts(20), 'legacy commit'));
 
       const result = await echoResolveMru(store, {
@@ -391,7 +372,7 @@ describe('echoResolveMru — git two-path OR (R3 Codex #2 port from 037 AC6 Note
   });
 
   it('no eligible git atoms for the repo → null slot', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append(ev(`git:${REPO_B}`, ts(20), 'other repo', { repo_root: REPO_B }));
     const r = await echoResolveMru(store, {
       sources: ['git'],
@@ -403,35 +384,33 @@ describe('echoResolveMru — git two-path OR (R3 Codex #2 port from 037 AC6 Note
 
 describe('echoResolveMru — mixed input types + validation', () => {
   it('source-app name + literal path together: split mechanism per entry', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     const literalPath = `${CC_PREFIX}-Users-x-proj-a/sess-X.jsonl`;
     await store.append(ev(literalPath, ts(0), 'literal hit'));
     await store.append(ev(`${CODEX_PREFIX}rollout-Y.jsonl`, ts(10), 'codex hit'));
     const r = await echoResolveMru(store, {
       sources: [literalPath, 'codex'],
     });
-    // Literal path resolves to itself (exact match).
     expect(r.sources[literalPath]).not.toBeNull();
     expect(r.sources[literalPath]!.source).toBe(literalPath);
-    // App-name resolves to the newest codex source.
     expect(r.sources['codex']).not.toBeNull();
     expect(r.sources['codex']!.source).toContain('rollout-Y.jsonl');
   });
 
   it('empty sources array → throws (defense-in-depth)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await expect(echoResolveMru(store, { sources: [] })).rejects.toThrow(/non-empty/);
   });
 
   it('repo_path must be absolute', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await expect(
       echoResolveMru(store, { sources: ['claude_code'], repo_path: 'relative/path' }),
     ).rejects.toThrow(/repo_path must be absolute/);
   });
 
   it('repo_path is normalised (trailing-slash → no-slash form)', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append(
       ev(`${CC_PREFIX}-Users-x-proj-a/sess.jsonl`, ts(0), 'a', { repo_root: REPO_A }),
     );
@@ -446,7 +425,7 @@ describe('echoResolveMru — mixed input types + validation', () => {
 
 describe('echoResolveMru — end-to-end composition with search_memories (Codex R2 HIGH #2 closure)', () => {
   it('echo_resolve_mru → search_memories(source=desc.source, ...desc.filter) recovers only the named-repo atoms', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     // Cursor atoms across two repos under the same global state.vscdb source.
     const cursorSource = `${CURSOR_PREFIX}User/globalStorage/state.vscdb`;
     await store.append(
@@ -464,7 +443,6 @@ describe('echoResolveMru — end-to-end composition with search_memories (Codex 
     expect(desc.source).toBe(cursorSource);
     expect(desc.filter.repo_path).toBe(REPO_A);
 
-    // Compose: search_memories(source=desc.source, ...desc.filter).
     const search = await searchMemories(store, {
       source: desc.source,
       ...desc.filter,
@@ -472,8 +450,6 @@ describe('echoResolveMru — end-to-end composition with search_memories (Codex 
     });
     expect(search.total_returned).toBe(1);
     expect(search.matches[0]!.content).toBe('repo A turn');
-    // Cross-repo leak structurally impossible — the repo B turn is gone
-    // despite sharing the resolved source.
   });
 });
 
@@ -490,24 +466,23 @@ describe('echoResolveMru — registered-handler integration', () => {
   });
 
   it('tools/list advertises echo_resolve_mru with the descriptor description', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     handle = await startMcpServer(store, { port: 0 });
     const tools = await withClient(handle.url, async (c) => c.listTools());
     const advertised = tools.tools.find((t) => t.name === 'echo_resolve_mru');
     expect(advertised).toBeDefined();
-    expect(advertised!.description).toMatch(/most-recently-active/i);
-    expect(advertised!.description).toMatch(/descriptor/);
+    expect(advertised!.description).toBe(ECHO_RESOLVE_MRU_DESCRIPTION);
   });
 
   it('AC2 closure — tools/list no longer advertises tail_session', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     handle = await startMcpServer(store, { port: 0 });
     const tools = await withClient(handle.url, async (c) => c.listTools());
     expect(tools.tools.find((t) => t.name === 'tail_session')).toBeUndefined();
   });
 
   it('callTool echo_resolve_mru returns the expected shape', async () => {
-    const store = new MemoryStorage();
+    const store = new TestStorage();
     await store.append(
       ev(`${CC_PREFIX}-Users-x-proj-a/sess.jsonl`, ts(0), 'a', { repo_root: REPO_A }),
     );

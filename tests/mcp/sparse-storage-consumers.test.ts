@@ -1,24 +1,40 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
-  CLUSTER_MAX_DELAYED_STORAGE_SCAN_WINDOWS,
-  CLUSTER_MAX_RAW_OBSERVATIONS,
-  CLUSTER_MAX_RAW_STORED_BYTES,
-  CLUSTER_MAX_STORAGE_SCAN_WINDOWS,
-  getRecentWorkContext,
-} from '../../src/mcp/internal/cluster-engine.js';
+  readDiscoveryWindow,
+  WINDOW_MAX_ROWS,
+  WINDOW_MAX_STORED_BYTES,
+  type DiscoveryWindow,
+} from '../../src/mcp/internal/discovery-window.js';
+import { resolveRepoPath } from '../../src/mcp/util/repo-path.js';
 import { echoResolveMru } from '../../src/mcp/tools/echo-resolve-mru.js';
 import { findClusters } from '../../src/mcp/tools/find-clusters.js';
 import { getAtoms } from '../../src/mcp/tools/get-atoms.js';
 import { searchMemories } from '../../src/mcp/tools/search-memories.js';
 import { waitForNewTurns } from '../../src/mcp/tools/wait-for-new-turns.js';
-import { StorageScanBudgetExceededError } from '../../src/storage/budgets.js';
-import type { CaptureEvent, QueryFilter } from '../../src/storage/interface.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import type { CaptureEvent, EventPage, QueryFilter, Storage } from '../../src/storage/interface.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
+import { TestStorage } from '../fixtures/storage.js';
 
-/** Models SQLite reaching an 8,192-row sparse descriptor window while
- * retaining MemoryStorage's deterministic payload/query behavior afterward. */
-class SparseWindowStorage extends MemoryStorage {
+/** The rows `find_clusters` groups for one window. */
+async function discoveryWindow(
+  storage: Storage,
+  params: { since: string; until: string; repo_path?: string },
+  signal?: AbortSignal,
+): Promise<DiscoveryWindow> {
+  return readDiscoveryWindow(
+    storage,
+    new Date(params.since).toISOString(),
+    new Date(params.until).toISOString(),
+    params.repo_path === undefined ? null : await resolveRepoPath(params.repo_path),
+    signal,
+  );
+}
+
+const atomIds = (window: DiscoveryWindow): string[] => window.atoms.map((atom) => atom.id);
+
+/** Answers its first reads as storage does after inspecting its fill of rows
+ * without a match: an empty page and a cursor to read on from. */
+class SparseWindowStorage extends TestStorage {
   queryCalls = 0;
 
   constructor(
@@ -28,54 +44,31 @@ class SparseWindowStorage extends MemoryStorage {
     super();
   }
 
-  override async query(filter?: QueryFilter): Promise<CaptureEvent[]> {
+  override async query(filter?: QueryFilter): Promise<EventPage> {
     this.queryCalls += 1;
     if (this.remainingBoundaries > 0) {
       this.remainingBoundaries -= 1;
-      throw new StorageScanBudgetExceededError({
-        order: filter?.order ?? 'desc',
-        scanned_rows: 8_192,
-        matched_ids: [],
-        resume_cursor: this.resumeCursor,
-      });
+      return { events: [], next: this.resumeCursor };
     }
     return super.query(filter);
   }
 }
 
-class SparseMatchedSqliteStorage extends SqliteStorage {
-  queryCalls = 0;
-  getByIdsCalls = 0;
-  observedProjectKey: string | undefined;
-  observedLegacyProjectRoots: readonly string[] | undefined;
-  private boundaryPending = true;
+/** Counts the storage reads open at once. A read's rows are held until the
+ * caller has reduced them, so reads that overlap hold several pages. */
+class OverlapCountingStorage extends TestStorage {
+  open = 0;
+  mostOpen = 0;
 
-  constructor(private readonly matchedIds: readonly string[]) {
-    super(':memory:');
-  }
-
-  override async query(filter?: QueryFilter): Promise<CaptureEvent[]> {
-    this.queryCalls += 1;
-    this.observedProjectKey = filter?.project_key;
-    this.observedLegacyProjectRoots = filter?.legacy_project_roots;
-    if (this.boundaryPending) {
-      this.boundaryPending = false;
-      throw new StorageScanBudgetExceededError({
-        order: filter?.order ?? 'desc',
-        scanned_rows: 8_192,
-        matched_ids: [...this.matchedIds],
-        resume_cursor: {
-          timestamp: '2026-05-09T08:00:00.000Z',
-          id: 'sparse-resume',
-        },
-      });
+  override async query(filter?: QueryFilter): Promise<EventPage> {
+    this.open += 1;
+    this.mostOpen = Math.max(this.mostOpen, this.open);
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      return await super.query(filter);
+    } finally {
+      this.open -= 1;
     }
-    return super.query(filter);
-  }
-
-  override async getByIds(ids: readonly string[]): Promise<CaptureEvent[]> {
-    this.getByIdsCalls += 1;
-    return super.getByIds(ids);
   }
 }
 
@@ -119,7 +112,7 @@ function codexTurn(input: {
 const LARGE_TURN_CONTENT = `USER: ${'x'.repeat(4 * 1024 * 1024 - 16 * 1024)}\n\nASSISTANT: inherited`;
 
 async function appendLargeInheritedTurns(
-  storage: MemoryStorage | SqliteStorage,
+  storage: TestStorage,
   count: number,
   projectKey?: string,
 ): Promise<string[]> {
@@ -142,7 +135,7 @@ async function appendLargeInheritedTurns(
 }
 
 describe('bounded sparse-scan MCP consumers', () => {
-  it('echo_resolve_mru resumes in-call instead of surfacing the storage boundary', async () => {
+  it('echo_resolve_mru reads on past a page that matched nothing', async () => {
     const source = 'fs:/sessions/old.jsonl';
     const storage = new SparseWindowStorage(1, {
       timestamp: '2026-05-10T00:00:00.000Z',
@@ -156,22 +149,42 @@ describe('bounded sparse-scan MCP consumers', () => {
 
     const result = await echoResolveMru(storage, { sources: [source] });
     expect(result.sources[source]?.source).toBe(source);
-    expect(result.warnings).toEqual([]);
     expect(storage.queryCalls).toBe(2);
   });
 
-  it('echo_resolve_mru returns a bounded warning when every continuation is sparse', async () => {
-    const storage = new SparseWindowStorage(99, {
-      timestamp: '2026-05-09T10:00:00.000Z',
+  it('echo_resolve_mru scans every sparse window to the end of the ledger', async () => {
+    const source = 'fs:/sessions/old.jsonl';
+    const storage = new SparseWindowStorage(20, {
+      timestamp: '2026-05-10T00:00:00.000Z',
       id: 'resume',
     });
-    const result = await echoResolveMru(storage, { sources: ['fs:/missing'] });
+    await storage.append({
+      source,
+      timestamp: '2026-05-09T10:00:00.000Z',
+      content: 'match behind twenty sparse windows',
+    });
+
+    const result = await echoResolveMru(storage, { sources: [source, 'fs:/missing'] });
+    expect(result.sources[source]?.source).toBe(source);
     expect(result.sources['fs:/missing']).toBeNull();
-    expect(result.warnings.join('\n')).toMatch(/bounded storage scan exhausted/);
-    expect(storage.queryCalls).toBe(4);
+    expect(result).not.toHaveProperty('warnings');
   });
 
-  it('wait_for_new_turns resumes ascending from the scan cursor without restarting since', async () => {
+  it('echo_resolve_mru stops between windows when the request is cancelled', async () => {
+    const storage = new SparseWindowStorage(20, {
+      timestamp: '2026-05-10T00:00:00.000Z',
+      id: 'resume',
+    });
+    const cancel = new AbortController();
+    cancel.abort(new Error('cancelled by client'));
+
+    await expect(
+      echoResolveMru(storage, { sources: ['fs:/missing'] }, cancel.signal),
+    ).rejects.toThrow('cancelled by client');
+    expect(storage.queryCalls).toBe(1);
+  });
+
+  it('wait_for_new_turns reads on from the cursor of a page that matched nothing', async () => {
     const source = 'fs:/session.jsonl';
     const storage = new SparseWindowStorage(1, {
       timestamp: '2026-05-09T10:00:30.000Z',
@@ -193,22 +206,29 @@ describe('bounded sparse-scan MCP consumers', () => {
     expect(storage.queryCalls).toBe(2);
   });
 
-  it('wait_for_new_turns stops after finite windows and returns an advisory', async () => {
-    const storage = new SparseWindowStorage(99, {
+  it('wait_for_new_turns scans every sparse window to the end of the ledger', async () => {
+    const source = 'fs:/session.jsonl';
+    const storage = new SparseWindowStorage(20, {
       timestamp: '2026-05-09T10:00:30.000Z',
       id: 'resume',
     });
-    const result = await waitForNewTurns(storage, {
-      sources: ['fs:/missing'],
-      since: '2026-05-09T10:00:00.000Z',
-      timeout: 30,
+    const id = await storage.append({
+      source,
+      timestamp: '2026-05-09T10:01:00.000Z',
+      content: 'match behind twenty sparse windows',
     });
-    expect(result.timed_out).toBe(true);
-    expect(result.warnings.join('\n')).toMatch(/bounded storage scan exhausted/);
-    expect(storage.queryCalls).toBe(4);
+
+    const result = await waitForNewTurns(storage, {
+      sources: [source],
+      since: '2026-05-09T10:00:00.000Z',
+      timeout: 0,
+    });
+    expect(result.turn_ids).toEqual([id]);
+    expect(result.warnings).toEqual([]);
+    expect(storage.queryCalls).toBe(21);
   });
 
-  it('cluster discovery resumes descending sparse windows in-call', async () => {
+  it('cluster discovery reads on past a page that matched nothing', async () => {
     const storage = new SparseWindowStorage(1, {
       timestamp: '2026-05-10T00:00:00.000Z',
       id: 'resume',
@@ -219,27 +239,114 @@ describe('bounded sparse-scan MCP consumers', () => {
       content: 'commit one',
     });
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T00:00:00.000Z',
       until: '2026-05-11T00:00:00.000Z',
     });
-    expect(result.warnings.some((warning) => warning.includes('STORAGE_SCAN_BUDGET'))).toBe(false);
+    expect(result.truncated).toBe(false);
     // One sparse continuation + the successful on-time page + one empty
     // delayed-observation recovery page.
     expect(storage.queryCalls).toBe(3);
   });
 
-  it('cluster discovery returns partial shape plus a finite-scan warning', async () => {
-    const storage = new SparseWindowStorage(99, {
+  it('cluster discovery scans every sparse window to the end of the range', async () => {
+    const storage = new SparseWindowStorage(20, {
       timestamp: '2026-05-10T00:00:00.000Z',
       id: 'resume',
     });
-    const result = await getRecentWorkContext(storage, {
+    const id = await storage.append(
+      codexTurn({ logicalId: 'behind-sparse-windows', timestamp: '2026-05-09T10:00:00.000Z' }),
+    );
+
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T00:00:00.000Z',
       until: '2026-05-11T00:00:00.000Z',
     });
-    expect(result.warnings.join('\n')).toMatch(/STORAGE_SCAN_BUDGET/);
-    expect(storage.queryCalls).toBe(CLUSTER_MAX_STORAGE_SCAN_WINDOWS);
+    expect(atomIds(result)).toEqual([id]);
+    expect(result.truncated).toBe(false);
+    expect(result.warnings).toEqual([]);
+    // Twenty sparse continuations, the on-time page, and one empty delayed page.
+    expect(storage.queryCalls).toBe(22);
+  });
+
+  it('cluster discovery stops between windows when the request is cancelled', async () => {
+    const storage = new SparseWindowStorage(20, {
+      timestamp: '2026-05-10T00:00:00.000Z',
+      id: 'resume',
+    });
+    const cancel = new AbortController();
+    cancel.abort(new Error('cancelled by client'));
+
+    await expect(
+      discoveryWindow(
+        storage,
+        { since: '2026-05-09T00:00:00.000Z', until: '2026-05-11T00:00:00.000Z' },
+        cancel.signal,
+      ),
+    ).rejects.toThrow('cancelled by client');
+    expect(storage.queryCalls).toBe(1);
+  });
+
+  it('wait_for_new_turns stops between windows when the request is cancelled', async () => {
+    const storage = new SparseWindowStorage(20, {
+      timestamp: '2026-05-09T10:00:30.000Z',
+      id: 'resume',
+    });
+    const cancel = new AbortController();
+    const read = storage.query.bind(storage);
+    storage.query = (filter) => {
+      cancel.abort(new Error('cancelled by client'));
+      return read(filter);
+    };
+
+    await expect(
+      waitForNewTurns(
+        storage,
+        { sources: ['fs:/session.jsonl'], since: '2026-05-09T10:00:00.000Z', timeout: 0 },
+        { signal: cancel.signal },
+      ),
+    ).rejects.toThrow('cancelled by client');
+    expect(storage.queryCalls).toBe(1);
+  });
+
+  it('wait_for_new_turns reads one source at a time, however many the caller names', async () => {
+    const storage = new OverlapCountingStorage();
+    const sources = Array.from({ length: 30 }, (_, index) => `fs:/session-${index}.jsonl`);
+    const ids: string[] = [];
+    for (const [index, source] of sources.entries()) {
+      ids.push(
+        await storage.append({
+          source,
+          timestamp: new Date(Date.parse('2026-05-09T10:00:01.000Z') + index).toISOString(),
+          content: `turn ${index}`,
+        }),
+      );
+    }
+
+    const result = await waitForNewTurns(storage, {
+      sources: [...sources, 'codex', 'claude_code'],
+      since: '2026-05-09T10:00:00.000Z',
+      timeout: 0,
+    });
+    expect(result.turn_ids).toEqual(ids.slice(0, result.turn_ids.length));
+    expect(result.turn_ids.length).toBeGreaterThan(0);
+    expect(storage.mostOpen).toBe(1);
+  });
+
+  it('echo_resolve_mru reads one source at a time, however many the caller names', async () => {
+    const storage = new OverlapCountingStorage();
+    const sources = Array.from({ length: 30 }, (_, index) => `git:/repo-${index}`);
+    for (const [index, source] of sources.entries()) {
+      await storage.append({
+        source,
+        timestamp: new Date(Date.parse('2026-05-09T10:00:01.000Z') + index).toISOString(),
+        content: `commit ${index}`,
+      });
+    }
+
+    const result = await echoResolveMru(storage, { sources: [...sources, 'codex', 'git'] });
+    expect(sources.map((source) => result.sources[source]?.source)).toEqual(sources);
+    expect(storage.mostOpen).toBe(1);
   });
 
   it('compares logical occurrence bounds as instants when callers use timezone offsets', async () => {
@@ -256,17 +363,15 @@ describe('bounded sparse-scan MCP consumers', () => {
       );
     }
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T01:00:00.000-07:00',
       until: '2026-05-09T03:00:00.000-07:00',
-      limit: 1,
     });
 
-    expect(result.truncation.atoms_total_in_window).toBe(10);
-    expect(storage.queryCalls).toBe(1);
+    expect(result.atoms).toHaveLength(10);
   });
 
-  it('counts fail-closed unknown observations as distinct raw candidates', async () => {
+  it('never folds observations whose kind is unknown onto one turn', async () => {
     const storage = new SparseWindowStorage(0, {
       timestamp: '2026-05-09T08:00:00.000Z',
       id: 'unused',
@@ -288,21 +393,16 @@ describe('bounded sparse-scan MCP consumers', () => {
       });
     }
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T09:00:00.000Z',
       until: '2026-05-09T10:00:00.000Z',
-      limit: 1,
     });
 
-    // Unknown observations are deliberately not collapsed by
-    // projectLogicalTurns, so each physical row must also charge the scan's
-    // limit * STORAGE_OVERFETCH candidate target.
-    expect(result.truncation.atoms_total_in_window).toBe(10);
-    expect(result.warnings.join('\n')).toMatch(/storage cap hit/);
-    expect(storage.queryCalls).toBe(1);
+    expect(result.atoms).toHaveLength(11);
+    expect(result.truncated).toBe(false);
   });
 
-  it('counts identity-less inherited observations as distinct raw candidates', async () => {
+  it('never folds inherited observations that carry no turn id', async () => {
     const storage = new SparseWindowStorage(0, {
       timestamp: '2026-05-09T08:00:00.000Z',
       id: 'unused',
@@ -324,18 +424,16 @@ describe('bounded sparse-scan MCP consumers', () => {
       });
     }
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T09:00:00.000Z',
       until: '2026-05-09T10:00:00.000Z',
-      limit: 1,
     });
 
-    expect(result.truncation.atoms_total_in_window).toBe(10);
-    expect(result.warnings.join('\n')).toMatch(/storage cap hit/);
-    expect(storage.queryCalls).toBe(1);
+    expect(result.atoms).toHaveLength(200);
+    expect(result.truncated).toBe(false);
   });
 
-  it('retains bounded on-time normalization failures for deduped warnings without counting them', async () => {
+  it('reports rows a provider cannot read once per kind, and lists the rest', async () => {
     const storage = new SparseWindowStorage(0, {
       timestamp: '2026-05-09T08:00:00.000Z',
       id: 'unused',
@@ -361,24 +459,20 @@ describe('bounded sparse-scan MCP consumers', () => {
       });
     }
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T08:00:00.000Z',
       until: '2026-05-09T11:00:00.000Z',
-      limit: 1,
     });
 
-    expect(Object.keys(result.atoms)).toEqual([contextId]);
+    expect(atomIds(result)).toEqual([contextId]);
     expect(result.warnings.join('\n')).toMatch(
       /codex: missing metadata\.session_id \(10× events skipped\)/,
     );
-    // Ten malformed rows fill the first page but cannot satisfy the logical
-    // target; the valid older row requires a second indexed query. The final
-    // empty query is the bounded delayed-observation lane.
-    expect(storage.queryCalls).toBe(3);
+    expect(result.truncated).toBe(false);
   });
 
   it('does not treat a delayed malformed observation as in-window evidence', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     const contextId = await storage.append(
       codexTurn({
         logicalId: 'valid-on-time',
@@ -397,16 +491,16 @@ describe('bounded sparse-scan MCP consumers', () => {
       },
     });
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T09:00:00.000Z',
       until: '2026-05-09T10:00:00.000Z',
     });
 
-    expect(Object.keys(result.atoms)).toEqual([contextId]);
+    expect(atomIds(result)).toEqual([contextId]);
     expect(result.warnings).toEqual([]);
   });
 
-  it('does not let successfully stored but unnormalizable noise satisfy the logical scan target', async () => {
+  it('leaves out rows that no provider reads, without a warning', async () => {
     const storage = new SparseWindowStorage(0, {
       timestamp: '2026-05-09T08:00:00.000Z',
       id: 'unused',
@@ -426,18 +520,17 @@ describe('bounded sparse-scan MCP consumers', () => {
       });
     }
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T08:00:00.000Z',
       until: '2026-05-09T11:00:00.000Z',
-      limit: 1,
     });
 
-    expect(Object.keys(result.atoms)).toEqual([contextId]);
-    expect(storage.queryCalls).toBe(3);
+    expect(atomIds(result)).toEqual([contextId]);
+    expect(result.warnings).toEqual([]);
   });
 
   it('treats until as an exclusive logical-occurrence boundary', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     await storage.append(
       codexTurn({
         logicalId: 'at-until',
@@ -446,17 +539,16 @@ describe('bounded sparse-scan MCP consumers', () => {
       }),
     );
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T09:00:00.000Z',
       until: '2026-05-09T10:00:00.000Z',
     });
 
-    expect(result.truncation.atoms_total_in_window).toBe(0);
-    expect(result.clusters).toEqual([]);
+    expect(result.atoms).toEqual([]);
   });
 
-  it('includes a delayed MemoryStorage observation by occurrence time', async () => {
-    const storage = new MemoryStorage();
+  it('includes a delayed observation by occurrence time', async () => {
+    const storage = new TestStorage();
     const delayedId = await storage.append(
       codexTurn({
         logicalId: 'delayed-memory',
@@ -465,42 +557,17 @@ describe('bounded sparse-scan MCP consumers', () => {
       }),
     );
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T09:00:00.000Z',
       until: '2026-05-09T10:00:00.000Z',
     });
 
-    expect(Object.keys(result.atoms)).toEqual([delayedId]);
-    expect(result.truncation.atoms_total_in_window).toBe(1);
+    expect(atomIds(result)).toEqual([delayedId]);
     expect(result.warnings).toEqual([]);
   });
 
-  it('includes a delayed SQLite observation by occurrence time', async () => {
-    const storage = new SqliteStorage(':memory:');
-    try {
-      const delayedId = await storage.append(
-        codexTurn({
-          logicalId: 'delayed-sqlite',
-          timestamp: '2026-05-09T12:00:00.000Z',
-          occurredAt: '2026-05-09T09:30:00.000Z',
-        }),
-      );
-
-      const result = await getRecentWorkContext(storage, {
-        since: '2026-05-09T09:00:00.000Z',
-        until: '2026-05-09T10:00:00.000Z',
-      });
-
-      expect(Object.keys(result.atoms)).toEqual([delayedId]);
-      expect(result.truncation.atoms_total_in_window).toBe(1);
-      expect(result.warnings).toEqual([]);
-    } finally {
-      storage.close();
-    }
-  });
-
   it('does not let 4,001 newer observations starve a historical on-time target', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     const targetId = await storage.append(
       codexTurn({
         logicalId: 'historical-target',
@@ -521,21 +588,16 @@ describe('bounded sparse-scan MCP consumers', () => {
       since: '2026-05-01T00:00:00.000Z',
       until: '2026-05-02T00:00:00.000Z',
     });
-    const returnedIds = result.clusters.flatMap((cluster) => cluster.atom_ids);
-
-    expect(returnedIds.filter((id) => id === targetId)).toHaveLength(1);
-    expect(result.result_caps.atoms_total_in_window).toBe(1);
+    expect(result.groups.map((group) => group.representative_atom_ids)).toEqual([[targetId]]);
+    expect(result.result_caps.segments_total).toBe(1);
     expect(result.result_caps.truncated).toBe(true);
-    expect(result.warnings.join('\n')).toMatch(
-      new RegExp(
-        `DELAYED_OBSERVATION_SCAN_BUDGET.*${CLUSTER_MAX_DELAYED_STORAGE_SCAN_WINDOWS} bounded storage windows`,
-      ),
-    );
-    expect(result.warnings.join('\n')).not.toMatch(/STORAGE_INPUT_BUDGET/);
+    expect(result.warnings).toEqual([
+      expect.stringMatching(/DELAYED_OBSERVATION_INPUT_BUDGET.*4 storage pages/),
+    ]);
   });
 
-  it('rebases admitted legacy descendant roots onto the queried project partition', async () => {
-    const storage = new MemoryStorage();
+  it('reaches old rows in a repository\'s subdirectories, each under the directory it stored', async () => {
+    const storage = new TestStorage();
     const first = codexTurn({
       logicalId: 'legacy-subdir-a',
       timestamp: '2026-05-09T09:10:00.000Z',
@@ -549,37 +611,24 @@ describe('bounded sparse-scan MCP consumers', () => {
     await storage.append(first);
     await storage.append(second);
 
-    const result = await getRecentWorkContext(storage, {
-      since: '2026-05-09T09:00:00.000Z',
-      until: '2026-05-09T10:00:00.000Z',
-      repo_path: '/repo',
-    });
+    const window = { since: '2026-05-09T09:00:00.000Z', until: '2026-05-09T10:00:00.000Z' };
+    const scoped = await discoveryWindow(storage, { ...window, repo_path: '/repo' });
+    const unscoped = await discoveryWindow(storage, window);
 
-    expect(result.truncation.atoms_total_in_window).toBe(2);
-    expect(result.clusters).toHaveLength(1);
-    expect(result.clusters[0]!.atom_ids).toHaveLength(2);
-    expect(
-      Object.values(result.atoms)
+    expect(scoped.atoms).toHaveLength(2);
+    const projects = (result: DiscoveryWindow) =>
+      result.atoms
         .map((atom) => atom.project)
-        .sort((left, right) =>
-          left!.observed_root!.localeCompare(right!.observed_root!),
-        ),
-    ).toEqual([
-      {
-        key: 'local:workspace:/repo',
-        canonical_root: '/repo',
-        observed_root: '/repo/packages/a',
-      },
-      {
-        key: 'local:workspace:/repo',
-        canonical_root: '/repo',
-        observed_root: '/repo/packages/b',
-      },
+        .sort((left, right) => left!.key.localeCompare(right!.key));
+    expect(projects(scoped)).toEqual([
+      { key: 'local:workspace:/repo/packages/a', observed_root: '/repo/packages/a', fallback: true },
+      { key: 'local:workspace:/repo/packages/b', observed_root: '/repo/packages/b', fallback: true },
     ]);
+    expect(projects(unscoped)).toEqual(projects(scoped));
   });
 
   it('does not rewrite project fields that are already explicit', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     const explicit = codexTurn({
       logicalId: 'explicit-project',
       timestamp: '2026-05-09T09:10:00.000Z',
@@ -589,13 +638,13 @@ describe('bounded sparse-scan MCP consumers', () => {
     explicit.metadata!['canonical_root'] = '/explicit/canonical/root';
     const explicitId = await storage.append(explicit);
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T09:00:00.000Z',
       until: '2026-05-09T10:00:00.000Z',
       repo_path: '/repo',
     });
 
-    expect(result.atoms[explicitId]!.project).toEqual({
+    expect(result.atoms.find((atom) => atom.id === explicitId)!.project).toEqual({
       key: 'local:workspace:/repo',
       canonical_root: '/explicit/canonical/root',
       observed_root: '/repo/packages/a',
@@ -603,8 +652,8 @@ describe('bounded sparse-scan MCP consumers', () => {
   });
 
   it('cluster discovery caps retained raw observations during an inherited-copy flood', async () => {
-    const storage = new MemoryStorage();
-    for (let index = 0; index <= CLUSTER_MAX_RAW_OBSERVATIONS; index += 1) {
+    const storage = new TestStorage();
+    for (let index = 0; index <= WINDOW_MAX_ROWS; index += 1) {
       await storage.append({
         source: 'fs:/repo/.codex/sessions/inherited-flood.jsonl',
         timestamp: '2026-05-09T10:00:00.000Z',
@@ -621,15 +670,14 @@ describe('bounded sparse-scan MCP consumers', () => {
       });
     }
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T00:00:00.000Z',
       until: '2026-05-10T00:00:00.000Z',
-      limit: 500,
     });
 
-    expect(result.truncation.truncated).toBe(true);
+    expect(result.truncated).toBe(true);
     expect(result.warnings.join('\n')).toMatch(
-      /STORAGE_INPUT_BUDGET.*raw observations/,
+      /STORAGE_INPUT_BUDGET.*4000 rows/,
     );
 
     const grouped = await findClusters(storage, {
@@ -638,169 +686,149 @@ describe('bounded sparse-scan MCP consumers', () => {
       group_by: 'thread',
     });
     expect(grouped.result_caps.counts_complete).toBe(false);
-    expect(grouped.result_caps.raw_observations_total).toBe(CLUSTER_MAX_RAW_OBSERVATIONS);
-    expect(grouped.warnings.join('\n')).toMatch(/STORAGE_INPUT_BUDGET.*raw observations/);
+    expect(grouped.result_caps.raw_observations_total).toBe(WINDOW_MAX_ROWS);
+    expect(grouped.warnings.join('\n')).toMatch(/STORAGE_INPUT_BUDGET.*4000 rows/);
   });
 
   it('cluster discovery caps retained raw bytes even when row count is small', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     const rowsNeeded =
       Math.ceil(
-        CLUSTER_MAX_RAW_STORED_BYTES / Buffer.byteLength(LARGE_TURN_CONTENT),
+        WINDOW_MAX_STORED_BYTES / Buffer.byteLength(LARGE_TURN_CONTENT),
       ) + 1;
     await appendLargeInheritedTurns(storage, rowsNeeded);
 
-    const result = await getRecentWorkContext(storage, {
+    const result = await discoveryWindow(storage, {
       since: '2026-05-09T00:00:00.000Z',
       until: '2026-05-10T00:00:00.000Z',
-      limit: 500,
     });
 
-    expect(result.truncation.truncated).toBe(true);
+    expect(result.truncated).toBe(true);
     expect(result.warnings.join('\n')).toMatch(
-      /STORAGE_INPUT_BUDGET.*retained bytes/,
+      /STORAGE_INPUT_BUDGET.*stored bytes/,
     );
   });
 
-  it('adaptively shrinks a direct SQLite query before applying the cluster byte cap', async () => {
-    const storage = new SqliteStorage(':memory:');
-    try {
-      const rowsNeeded =
-        Math.ceil(
-          CLUSTER_MAX_RAW_STORED_BYTES / Buffer.byteLength(LARGE_TURN_CONTENT),
-        ) + 1;
-      await appendLargeInheritedTurns(storage, rowsNeeded);
-
-      const result = await getRecentWorkContext(storage, {
-        since: '2026-05-09T00:00:00.000Z',
-        until: '2026-05-10T00:00:00.000Z',
-        limit: 500,
-      });
-
-      expect(result.truncation.truncated).toBe(true);
-      expect(result.warnings.join('\n')).toMatch(
-        /STORAGE_INPUT_BUDGET.*retained bytes/,
-      );
-    } finally {
-      storage.close();
-    }
-  });
-
   it('does not charge out-of-window logical copies to the indexed cluster lane', async () => {
-    const storage = new SqliteStorage(':memory:');
-    try {
-      const targetId = await storage.append(
+    const storage = new TestStorage();
+    const targetId = await storage.append(
+      codexTurn({
+        logicalId: 'valid-in-window-target',
+        timestamp: '2026-05-09T09:49:00.000Z',
+      }),
+    );
+    for (let index = 0; index < 9; index += 1) {
+      await storage.append(
         codexTurn({
-          logicalId: 'valid-in-window-target',
-          timestamp: '2026-05-09T09:49:00.000Z',
+          logicalId: `irrelevant-large-copy-${index}`,
+          timestamp: `2026-05-09T09:5${index}:00.000Z`,
+          occurredAt: `2026-05-08T09:0${index}:00.000Z`,
+          observationKind: 'inherited',
+          content: LARGE_TURN_CONTENT,
         }),
       );
-      for (let index = 0; index < 9; index += 1) {
-        await storage.append(
-          codexTurn({
-            logicalId: `irrelevant-large-copy-${index}`,
-            timestamp: `2026-05-09T09:5${index}:00.000Z`,
-            occurredAt: `2026-05-08T09:0${index}:00.000Z`,
-            observationKind: 'inherited',
-            content: LARGE_TURN_CONTENT,
-          }),
-        );
+    }
+
+    const result = await discoveryWindow(storage, {
+      since: '2026-05-09T09:00:00.000Z',
+      until: '2026-05-09T10:00:00.000Z',
+    });
+
+    expect(atomIds(result)).toEqual([targetId]);
+    expect(result.warnings.join('\n')).not.toMatch(/STORAGE_INPUT_BUDGET/);
+  });
+
+  it('pages search results that together exceed one storage page', async () => {
+    const storage = new TestStorage();
+    const expectedIds = await appendLargeInheritedTurns(storage, 9);
+    const returnedIds: string[] = [];
+    let cursor: string | undefined;
+    let pages = 0;
+    let reachedEnd = false;
+
+    while (pages < 10) {
+      const result = await searchMemories(storage, {
+        source: 'fs:/repo/.codex/sessions/2026/05/09/root-thread.jsonl',
+        limit: 10,
+        ...(cursor !== undefined ? { cursor } : {}),
+      });
+      returnedIds.push(...result.matches.map((match) => match.id));
+      pages += 1;
+      if (result.next_cursor === null) {
+        reachedEnd = true;
+        break;
       }
-
-      const result = await getRecentWorkContext(storage, {
-        since: '2026-05-09T09:00:00.000Z',
-        until: '2026-05-09T10:00:00.000Z',
-      });
-
-      expect(Object.keys(result.atoms)).toEqual([targetId]);
-      expect(result.warnings.join('\n')).not.toMatch(/STORAGE_INPUT_BUDGET/);
-    } finally {
-      storage.close();
+      cursor = result.next_cursor;
     }
+
+    expect(reachedEnd).toBe(true);
+    expect(pages).toBeGreaterThan(1);
+    expect(returnedIds).toHaveLength(expectedIds.length);
+    expect(new Set(returnedIds)).toEqual(new Set(expectedIds));
   });
 
-  it('paginates byte-heavy SQLite search results without surfacing a storage error', async () => {
-    const storage = new SqliteStorage(':memory:');
-    try {
-      const expectedIds = await appendLargeInheritedTurns(storage, 9);
-      const returnedIds: string[] = [];
-      let cursor: string | undefined;
-      let pages = 0;
-      let reachedEnd = false;
+  it('reads a get_atoms request larger than one storage read a row at a time, in request order', async () => {
+    const storage = new TestStorage();
+    const ids = await appendLargeInheritedTurns(storage, 9);
+    const getByIds = vi.spyOn(storage, 'getByIds');
 
-      while (pages < 10) {
-        const result = await searchMemories(storage, {
-          source: 'fs:/repo/.codex/sessions/2026/05/09/root-thread.jsonl',
-          limit: 10,
-          ...(cursor !== undefined ? { cursor } : {}),
-        });
-        returnedIds.push(...result.matches.map((match) => match.id));
-        pages += 1;
-        if (result.next_cursor === null) {
-          reachedEnd = true;
-          break;
-        }
-        cursor = result.next_cursor;
-      }
+    const result = await getAtoms(storage, {
+      atom_ids: ids,
+      fields: ['metadata'],
+    });
 
-      expect(reachedEnd).toBe(true);
-      expect(pages).toBeGreaterThan(1);
-      expect(returnedIds).toHaveLength(expectedIds.length);
-      expect(new Set(returnedIds)).toEqual(new Set(expectedIds));
-    } finally {
-      storage.close();
-    }
+    expect(result.atoms.map((atom) => atom.id)).toEqual(ids);
+    expect(result.atoms_deferred).toBe(0);
+    expect(getByIds.mock.calls.map(([asked]) => asked.length)).toEqual([9, ...ids.map(() => 1)]);
   });
 
-  it('splits byte-heavy SQLite get_atoms hydration while preserving request order', async () => {
-    const storage = new SqliteStorage(':memory:');
-    try {
-      const ids = await appendLargeInheritedTurns(storage, 9);
+  it('wait_for_new_turns and echo_resolve_mru load no event body', async () => {
+    const loaded: string[] = [];
+    const storage = new SqliteStorage(':memory:', {
+      onSelectPage: (read) => {
+        if (read.phase === 'payload') loaded.push(read.operation);
+      },
+    });
+    const source = 'fs:/repo/.codex/sessions/2026/05/09/root-thread.jsonl';
+    const own = await storage.append(
+      codexTurn({ logicalId: 'own', timestamp: '2026-05-09T09:59:59.000Z', content: LARGE_TURN_CONTENT }),
+    );
+    // Newer than the caller's own turn, and copies of another session's.
+    await appendLargeInheritedTurns(storage, 3);
 
-      const result = await getAtoms(storage, {
-        atom_ids: ids,
-        fields: ['metadata'],
-      });
-
-      expect(result.atoms.map((atom) => atom.id)).toEqual(ids);
-      expect(result.atoms_deferred).toBe(0);
-    } finally {
-      storage.close();
-    }
+    const woken = await waitForNewTurns(storage, {
+      sources: [source, 'codex'],
+      since: '2026-05-09T00:00:00.000Z',
+      timeout: 0,
+    });
+    expect(woken.turn_ids).toEqual([own]);
+    const resolved = await echoResolveMru(storage, { sources: ['codex', source] });
+    expect(resolved.sources['codex']?.source).toBe(source);
+    expect(resolved.sources[source]?.source).toBe(source);
+    expect(loaded).toEqual([]);
+    storage.close();
   });
 
-  it('adaptively hydrates byte-heavy SQLite matches from a sparse project scan', async () => {
-    const matchedIds: string[] = [];
-    const storage = new SparseMatchedSqliteStorage(matchedIds);
-    try {
-      matchedIds.push(
-        ...(await appendLargeInheritedTurns(
-          storage,
-          Math.ceil(
-            CLUSTER_MAX_RAW_STORED_BYTES /
-              Buffer.byteLength(LARGE_TURN_CONTENT),
-          ) + 1,
-          'local:workspace:/repo',
-        )),
-      );
+  it('scopes a byte-capped cluster scan to the project the caller named', async () => {
+    const storage = new TestStorage();
+    await appendLargeInheritedTurns(
+      storage,
+      Math.ceil(WINDOW_MAX_STORED_BYTES / Buffer.byteLength(LARGE_TURN_CONTENT)) + 1,
+      'local:workspace:/repo',
+    );
+    const query = vi.spyOn(storage, 'query');
 
-      const result = await getRecentWorkContext(storage, {
-        since: '2026-05-09T00:00:00.000Z',
-        until: '2026-05-10T00:00:00.000Z',
-        limit: 500,
-        repo_path: '/repo',
-      });
+    const result = await discoveryWindow(storage, {
+      since: '2026-05-09T00:00:00.000Z',
+      until: '2026-05-10T00:00:00.000Z',
+      repo_path: '/repo',
+    });
 
-      expect(result.truncation.truncated).toBe(true);
-      expect(result.warnings.join('\n')).toMatch(
-        /STORAGE_INPUT_BUDGET.*retained bytes/,
-      );
-      expect(storage.observedProjectKey).toBe('local:workspace:/repo');
-      expect(storage.observedLegacyProjectRoots).toEqual(['/repo']);
-      expect(storage.queryCalls).toBe(1);
-      expect(storage.getByIdsCalls).toBeGreaterThan(1);
-    } finally {
-      storage.close();
-    }
+    expect(result.truncated).toBe(true);
+    expect(result.warnings.join('\n')).toMatch(/STORAGE_INPUT_BUDGET.*stored bytes/);
+    expect(query.mock.calls[0]![0]).toMatchObject({
+      project_key: 'local:workspace:/repo',
+      legacy_project_roots: ['/repo'],
+    });
   });
 });

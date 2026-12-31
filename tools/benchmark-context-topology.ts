@@ -3,7 +3,7 @@ import { pathToFileURL } from 'node:url';
 import { findClusters, type FindClustersResult } from '../src/mcp/tools/find-clusters.js';
 import { getAtoms, GET_ATOMS_MAX_IDS } from '../src/mcp/tools/get-atoms.js';
 import type { CaptureEvent } from '../src/storage/interface.js';
-import { MemoryStorage } from '../src/storage/memory.js';
+import { SqliteStorage } from '../src/storage/sqlite.js';
 
 const SINCE = '2026-07-22T10:00:00.000Z';
 const UNTIL = '2026-07-22T14:00:00.000Z';
@@ -41,7 +41,7 @@ const PROJECTS: readonly ProjectFixture[] = [
 ] as const;
 
 export interface ForkStormFixture {
-  store: MemoryStorage;
+  store: SqliteStorage;
   rawObservations: number;
   expectedLogicalTurns: number;
   expectedCollapsedCopies: number;
@@ -56,8 +56,8 @@ export interface TopologyBenchmarkReport {
   collapsed_observations: number;
   provider_counts: Record<string, number>;
   project_counts: Record<ProjectFixture['name'], number>;
-  clusters: number;
-  max_cluster_size: number;
+  groups: number;
+  max_group_size: number;
   envelope_bytes: number;
   hydrated_ids: number;
   warnings: string[];
@@ -166,7 +166,7 @@ export async function buildForkStormFixture(copyMultiplier = 1): Promise<ForkSto
   if (!Number.isInteger(copyMultiplier) || copyMultiplier < 1) {
     throw new RangeError('copyMultiplier must be a positive integer');
   }
-  const store = new MemoryStorage();
+  const store = new SqliteStorage(':memory:');
   let globalTurn = 0;
   let rawObservations = 0;
   let collapsedCopies = 0;
@@ -215,17 +215,13 @@ function percentile(samples: readonly number[], fraction: number): number {
   return sorted[index]!;
 }
 
-async function hydrateAll(
-  store: MemoryStorage,
-  result: FindClustersResult,
-): Promise<number> {
-  const ids = [...new Set(result.clusters.flatMap((cluster) => cluster.atom_ids))];
+async function hydrateAll(store: SqliteStorage, memberIds: readonly string[]): Promise<number> {
+  const ids = [...new Set(memberIds)];
   let hydrated = 0;
   for (let offset = 0; offset < ids.length; offset += GET_ATOMS_MAX_IDS) {
     const response = await getAtoms(store, {
       atom_ids: ids.slice(offset, offset + GET_ATOMS_MAX_IDS),
       fields: ['content'],
-      view: 'compact',
     });
     if (response.atoms_missing + response.atoms_deferred !== 0) {
       throw new Error(
@@ -238,19 +234,19 @@ async function hydrateAll(
 }
 
 async function collectGroupedMembership(
-  store: MemoryStorage,
+  store: SqliteStorage,
   result: FindClustersResult,
 ): Promise<{ pages: number; ids: string[] }> {
   const ids: string[] = [];
   let pages = 0;
-  for (const group of result.groups ?? []) {
+  for (const group of result.groups) {
     ids.push(...group.representative_atom_ids);
     let cursor = group.membership_cursor;
     while (cursor !== null) {
       const page = await findClusters(store, { cursor });
       pages += 1;
       ids.push(...(page.membership_page?.atom_ids ?? []));
-      cursor = page.next_cursor ?? null;
+      cursor = page.next_cursor;
     }
   }
   return { pages, ids };
@@ -268,7 +264,7 @@ export async function benchmarkForkStorm(input: {
   const warmup = input.warmup ?? 5;
   const iterations = input.iterations ?? 30;
   const fixture = await buildForkStormFixture(copyMultiplier);
-  const params = { since: SINCE, until: UNTIL, view: 'rich' as const };
+  const params = { since: SINCE, until: UNTIL };
 
   for (let index = 0; index < warmup; index += 1) {
     await findClusters(fixture.store, params);
@@ -288,9 +284,12 @@ export async function benchmarkForkStorm(input: {
       ...params,
       repo_path: project.root,
     });
-    projectCounts[project.name] = scoped.result_caps.atoms_total_in_window;
+    projectCounts[project.name] = scoped.result_caps.segments_total;
   }
-  const hydratedIds = await hydrateAll(fixture.store, result);
+  const hydratedIds = await hydrateAll(
+    fixture.store,
+    (await collectGroupedMembership(fixture.store, result)).ids,
+  );
   const projectGroups = await findClusters(fixture.store, {
     ...params,
     group_by: 'project',
@@ -303,7 +302,7 @@ export async function benchmarkForkStorm(input: {
     fixture.store,
     projectGroups,
   );
-  const logicalTurns = result.result_caps.atoms_total_in_window;
+  const logicalTurns = result.result_caps.segments_total;
   const report: TopologyBenchmarkReport = {
     fixture: 'fork-storm-v1',
     copy_multiplier: copyMultiplier,
@@ -312,21 +311,21 @@ export async function benchmarkForkStorm(input: {
     collapsed_observations: fixture.rawObservations - logicalTurns,
     provider_counts: result.result_caps.source_breakdown,
     project_counts: projectCounts,
-    clusters: result.result_caps.clusters_total,
-    max_cluster_size: Math.max(0, ...result.clusters.map((cluster) => cluster.atom_ids.length)),
+    groups: result.result_caps.groups_total,
+    max_group_size: Math.max(0, ...result.groups.map((group) => group.segment_count)),
     envelope_bytes: Buffer.byteLength(JSON.stringify(result), 'utf8'),
     hydrated_ids: hydratedIds,
     warnings: result.warnings,
     phase3_routing: {
-      project_groups: projectGroups.result_caps.groups_total ?? 0,
-      thread_groups: threadGroups.result_caps.groups_total ?? 0,
+      project_groups: projectGroups.result_caps.groups_total,
+      thread_groups: threadGroups.result_caps.groups_total,
       project_envelope_bytes: Buffer.byteLength(JSON.stringify(projectGroups), 'utf8'),
       thread_envelope_bytes: Buffer.byteLength(JSON.stringify(threadGroups), 'utf8'),
-      project_representative_ids: (projectGroups.groups ?? []).reduce(
+      project_representative_ids: projectGroups.groups.reduce(
         (sum, group) => sum + group.representative_atom_ids.length,
         0,
       ),
-      thread_representative_ids: (threadGroups.groups ?? []).reduce(
+      thread_representative_ids: threadGroups.groups.reduce(
         (sum, group) => sum + group.representative_atom_ids.length,
         0,
       ),
@@ -359,11 +358,11 @@ export async function benchmarkForkStorm(input: {
   })) {
     failures.push(`projects=${JSON.stringify(report.project_counts)}`);
   }
-  if (report.clusters !== 7) failures.push(`clusters=${report.clusters}`);
-  if (result.result_caps.clusters_returned !== 7) {
-    failures.push(`clusters_returned=${result.result_caps.clusters_returned}`);
+  if (report.groups !== 7) failures.push(`groups=${report.groups}`);
+  if (result.result_caps.groups_returned !== 7) {
+    failures.push(`groups_returned=${result.result_caps.groups_returned}`);
   }
-  if (report.max_cluster_size !== 24) failures.push(`max_cluster=${report.max_cluster_size}`);
+  if (report.max_group_size !== 24) failures.push(`max_group=${report.max_group_size}`);
   if (report.envelope_bytes >= 10_000) failures.push(`envelope=${report.envelope_bytes}`);
   if (report.hydrated_ids !== fixture.expectedLogicalTurns) {
     failures.push(`hydrated=${report.hydrated_ids}`);
@@ -384,7 +383,7 @@ export async function benchmarkForkStorm(input: {
       `thread_representatives=${report.phase3_routing.thread_representative_ids}`,
     );
   }
-  if (report.phase3_routing.project_membership_pages !== 4) {
+  if (report.phase3_routing.project_membership_pages !== 3) {
     failures.push(
       `project_membership_pages=${report.phase3_routing.project_membership_pages}`,
     );

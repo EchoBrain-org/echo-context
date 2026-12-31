@@ -1,15 +1,15 @@
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { CAPTURE_OPTIONS } from '../context-adapters/registry.js';
 
 export const DEFAULT_CONTEXT_PORT = 38478;
 export const DEFAULT_CONTEXT_HOST = '127.0.0.1';
 
-export interface CaptureRuntimeConfig {
-  codex: boolean;
-  claudeCode: boolean;
-  codexSessionsDir: string;
-  claudeProjectsDir: string;
-}
+/** Per capturing provider, by its app name: whether it is captured, and
+ * from which folder. */
+export type CaptureRuntimeConfig = Readonly<
+  Record<string, { readonly enabled: boolean; readonly directory: string }>
+>;
 
 export interface ContextRuntimeConfig {
   home: string;
@@ -22,7 +22,7 @@ export interface ContextRuntimeConfig {
     instanceNonce: string | null;
     artifactDigest: string | null;
     promotionReceiptDigest: string | null;
-    databaseDigest: string | null;
+    databaseId: string | null;
   };
 }
 
@@ -44,17 +44,12 @@ function readPort(env: NodeJS.ProcessEnv): number {
   return port;
 }
 
-function assertLoopbackHost(host: string): void {
+export function assertLoopbackHost(host: string): void {
   if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') {
     throw new Error('ECHO Context only binds to a loopback host');
   }
 }
 
-/**
- * Resolve the complete daemon configuration from explicit environment values.
- * The package intentionally has no dependency on Project_echo's configuration
- * or secrets: a copied database is the only state transferred during cutover.
- */
 export function resolveContextRuntimeConfig(
   env: NodeJS.ProcessEnv = process.env,
 ): ContextRuntimeConfig {
@@ -71,22 +66,23 @@ export function resolveContextRuntimeConfig(
     dbPath,
     host,
     port: readPort(env),
-    capture: {
-      codex: readBoolean(env, 'ECHO_CONTEXT_CAPTURE_CODEX', true),
-      claudeCode: readBoolean(env, 'ECHO_CONTEXT_CAPTURE_CLAUDE', true),
-      codexSessionsDir: resolve(
-        env['ECHO_CONTEXT_CODEX_SESSIONS_DIR'] ?? join(userHome, '.codex', 'sessions'),
-      ),
-      claudeProjectsDir: resolve(
-        env['ECHO_CONTEXT_CLAUDE_PROJECTS_DIR'] ?? join(userHome, '.claude', 'projects'),
-      ),
-    },
+    capture: Object.fromEntries(
+      CAPTURE_OPTIONS.map((option) => [
+        option.app,
+        {
+          enabled: readBoolean(env, option.toggleEnv, true),
+          directory: resolve(
+            env[option.directoryEnv] ?? join(userHome, ...option.defaultDirectory),
+          ),
+        },
+      ]),
+    ),
     identity: {
       instanceNonce: env['ECHO_CONTEXT_INSTANCE_NONCE'] ?? null,
       artifactDigest: env['ECHO_CONTEXT_ARTIFACT_DIGEST'] ?? null,
       promotionReceiptDigest:
         env['ECHO_CONTEXT_PROMOTION_RECEIPT_DIGEST'] ?? null,
-      databaseDigest: env['ECHO_CONTEXT_DATABASE_DIGEST'] ?? null,
+      databaseId: env['ECHO_CONTEXT_DATABASE_ID'] ?? null,
     },
   };
 }

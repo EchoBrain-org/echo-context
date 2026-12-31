@@ -1,15 +1,13 @@
 import {
   closeSync,
   fchmodSync,
+  fsyncSync,
   lstatSync,
   openSync,
-  realpathSync,
   renameSync,
-  statSync,
   unlinkSync,
   writeSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -39,30 +37,6 @@ export interface AtomicWriteOpts {
   filePath: string;
   content: string | Buffer;
   secretSensitive?: boolean;
-  followSymlink?: boolean;
-}
-
-let __testTempHook: ((tempPath: string) => void) | undefined;
-
-/**
- * Test-only: register a hook called with each temp filename atomicWrite uses
- * (before the rename). Production code MUST NOT call this. Pass undefined to
- * clear. The hook is invoked synchronously before rename(); any throw escapes
- * to the caller. Used by the unique-temp pin test in AC9.
- */
-export function __setAtomicWriteTestHook(
-  hook: ((tempPath: string) => void) | undefined,
-): void {
-  __testTempHook = hook;
-}
-
-const SECRET_SENSITIVE_ALLOWLIST: readonly string[] = [
-  resolve(homedir(), '.codex/config.toml'),
-  resolve(homedir(), '.cursor/mcp.json'),
-];
-
-function isAllowlistedSecretPath(absPath: string): boolean {
-  return SECRET_SENSITIVE_ALLOWLIST.includes(absPath);
 }
 
 function errnoCode(err: unknown): AtomicWriteErrorCode {
@@ -94,64 +68,28 @@ function bestEffortUnlink(path: string): void {
 
 export function atomicWrite(opts: AtomicWriteOpts): void {
   const absPath = resolve(opts.filePath);
-  const followSymlink = opts.followSymlink === true;
   const secretSensitive = opts.secretSensitive === true;
 
   let existingMode: number | undefined;
-  let writePath = absPath;
-  let kind: 'missing' | 'regular' | 'symlink' = 'missing';
 
   try {
     const lst = lstatSync(absPath);
     if (lst.isSymbolicLink()) {
-      kind = 'symlink';
-    } else if (lst.isDirectory()) {
-      throw new AtomicWriteError('EISDIR', absPath, `target is a directory: ${absPath}`);
-    } else {
-      kind = 'regular';
-      existingMode = lst.mode & 0o777;
-    }
-  } catch (err) {
-    if (err instanceof AtomicWriteError) throw err;
-    const code = errnoCode(err);
-    if (code === 'ENOENT') {
-      kind = 'missing';
-    } else {
-      throw new AtomicWriteError(code, absPath, `lstat failed: ${(err as Error).message}`);
-    }
-  }
-
-  if (kind === 'symlink') {
-    if (!followSymlink) {
       throw new AtomicWriteError(
         'EEXIST',
         absPath,
         `refusing to write through symlink at ${absPath}`,
       );
     }
-    try {
-      writePath = realpathSync(absPath);
-    } catch (err) {
-      const code = errnoCode(err);
-      throw new AtomicWriteError(
-        code === 'UNKNOWN' ? 'ENOENT' : code,
-        absPath,
-        `realpath failed (broken or dangling symlink): ${(err as Error).message}`,
-      );
+    if (lst.isDirectory()) {
+      throw new AtomicWriteError('EISDIR', absPath, `target is a directory: ${absPath}`);
     }
-    try {
-      const st = statSync(writePath);
-      existingMode = st.mode & 0o777;
-    } catch (err) {
-      const code = errnoCode(err);
-      if (code !== 'ENOENT') {
-        throw new AtomicWriteError(
-          code,
-          writePath,
-          `stat of resolved target failed: ${(err as Error).message}`,
-        );
-      }
-      existingMode = undefined;
+    existingMode = lst.mode & 0o777;
+  } catch (err) {
+    if (err instanceof AtomicWriteError) throw err;
+    const code = errnoCode(err);
+    if (code !== 'ENOENT') {
+      throw new AtomicWriteError(code, absPath, `lstat failed: ${(err as Error).message}`);
     }
   }
 
@@ -164,14 +102,14 @@ export function atomicWrite(opts: AtomicWriteOpts): void {
     } else {
       mode = existingMode;
     }
-  } else if (secretSensitive || isAllowlistedSecretPath(writePath)) {
+  } else if (secretSensitive) {
     mode = 0o600;
     lockTo600 = true;
   } else {
     mode = 0o666;
   }
 
-  const tempPath = `${writePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  const tempPath = `${absPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
 
   let fd: number | undefined;
   try {
@@ -185,6 +123,8 @@ export function atomicWrite(opts: AtomicWriteOpts): void {
       // Re-apply existing mode in case the process umask stripped bits.
       fchmodSync(fd, existingMode);
     }
+    // A rename can reach the disk before the bytes it names.
+    fsyncSync(fd);
   } catch (err) {
     if (fd !== undefined) {
       try {
@@ -199,7 +139,7 @@ export function atomicWrite(opts: AtomicWriteOpts): void {
     const code = errnoCode(err);
     throw new AtomicWriteError(
       code,
-      writePath,
+      absPath,
       `failed to write temp file: ${(err as Error).message}`,
     );
   } finally {
@@ -212,19 +152,15 @@ export function atomicWrite(opts: AtomicWriteOpts): void {
     }
   }
 
-  if (__testTempHook !== undefined) {
-    __testTempHook(tempPath);
-  }
-
   try {
-    renameSync(tempPath, writePath);
+    renameSync(tempPath, absPath);
   } catch (err) {
     bestEffortUnlink(tempPath);
     const code = errnoCode(err);
     throw new AtomicWriteError(
       code,
-      writePath,
-      `rename to ${writePath} failed: ${(err as Error).message}`,
+      absPath,
+      `rename to ${absPath} failed: ${(err as Error).message}`,
     );
   }
 }

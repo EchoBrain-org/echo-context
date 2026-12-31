@@ -1,9 +1,6 @@
 import { isNonEmptyString } from '../../guards.js';
 import type { CaptureEvent } from '../../storage/interface.js';
 
-// Retrieval-only source identifiers. These remain available so a migrated
-// ledger can resolve the current Granola signal run without importing the
-// product-owned enrichment worker/poller subtree into the package build.
 export const GRANOLA_SIGNAL_SOURCE = 'derived:granola-signals';
 export const GRANOLA_SIGNAL_INDEX_SOURCE = 'derived:granola-signals-index';
 

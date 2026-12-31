@@ -65,6 +65,12 @@ export function canonicalizeTimestamp(timestamp: string): string {
   return new Date(withTz).toISOString();
 }
 
+/** What the log may say of a source: the rest of it is the caller's text. */
+function sourceKind(source: string): string | undefined {
+  const kind = /^(app|domain|fs|api|git):/.exec(source)?.[1];
+  return kind;
+}
+
 export async function processCandidateWithPolicy<Reason extends string>(
   candidate: unknown,
   storage: Storage,
@@ -77,14 +83,14 @@ export async function processCandidateWithPolicy<Reason extends string>(
   }
   const sourceResult = policy.validateSource(shaped.event.source);
   if (!sourceResult.accepted) {
-    log.warn('rejected', { reason: sourceResult.reason, source: shaped.event.source });
+    log.warn('rejected', { reason: sourceResult.reason, kind: sourceKind(shaped.event.source) });
     return sourceResult;
   }
   const withTz = TZ_MARKER_RE.test(shaped.event.timestamp)
     ? shaped.event.timestamp
     : `${shaped.event.timestamp}Z`;
   if (Number.isNaN(new Date(withTz).getTime())) {
-    log.warn('rejected', { reason: 'invalid_timestamp', source: shaped.event.source });
+    log.warn('rejected', { reason: 'invalid_timestamp', kind: sourceKind(shaped.event.source) });
     return { accepted: false, reason: 'invalid_timestamp' };
   }
   const toAppend: Omit<CaptureEvent, 'id'> = {

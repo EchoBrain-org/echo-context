@@ -345,39 +345,26 @@ describe("canonical using-echo-mcp contract", () => {
     "utf8",
   );
 
-  it("uses context-owned stable state and live runtime identity", () => {
+  it("names the context-owned registry and helper, and fails closed", () => {
     expect(skill).toContain(
       "~/.local/share/echo-context/state/dogfooding-journals.json",
     );
-    expect(skill).toContain("`components.runtime.details.version`");
-    expect(skill).toContain("`components.runtime.details.artifact_digest`");
-    expect(skill).toContain("make no ECHO call");
-    expect(skill).not.toContain("onboarding");
-  });
-
-  it("keeps only the active Codex and Claude founder-live lanes", () => {
-    expect(skill).toContain("`codex.md`");
-    expect(skill).toContain("`claude.md`");
-    expect(skill).not.toContain("codex-ops");
-    expect(skill).not.toContain("cursor.md");
-    expect(skill).not.toContain("Project_echo");
-  });
-
-  it("requires consent before creating a new version journal", () => {
     expect(skill).toContain(
-      "`ECHO runtime <version> has no dogfooding journal. Create it now and make it current?`",
+      "~/.local/share/echo-context/tools/journal-client.mjs resolve --actor <actor>",
     );
-    expect(skill).toContain("If the founder answers yes");
-    expect(skill).toContain("Then run `resolve --actor <actor>`");
-    expect(skill).toContain("again and proceed only when it returns `ready`");
-    expect(skill).toContain("directory mode `0700`");
-    expect(skill).toContain("file mode `0600`");
+    expect(skill).toContain("make no ECHO call");
+    for (const retired of ["onboarding", "codex-ops", "cursor.md", "Project_echo"]) {
+      expect(skill).not.toContain(retired);
+    }
   });
 
-  it("defines a usable and truthful append contract", () => {
-    expect(skill).toContain("Every supplied value must be a non-empty string");
-    expect(skill).toContain("`verdict` must begin with `right`, `partial`, or");
-    expect(skill).toContain("`wrong`, followed by the reason");
+  it("requires the founder's yes before a new version journal is created", () => {
+    expect(skill).toContain("`needs_confirmation`");
+    expect(skill).toContain("Only if the founder answers yes");
+    expect(skill).toContain("`create --journal-dir <path>`");
+  });
+
+  it("says when a call counts as recorded, and that an unrecorded one is reported", () => {
     expect(skill).toContain('append returns `status: "appended"`');
     expect(skill).toContain("the ECHO call was not recorded");
   });

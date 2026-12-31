@@ -49,7 +49,7 @@ function packageSourceClosure(): string[] {
 }
 
 describe('lean package TypeScript closure', () => {
-  it('contains every current TypeScript source file', () => {
+  it('contains every TypeScript source file', () => {
     expect(packageSourceClosure()).toEqual(sourceTreeTypeScript());
   });
 
@@ -60,7 +60,6 @@ describe('lean package TypeScript closure', () => {
   it('contains context capture/retrieval but no product-owned runtime surface', () => {
     const closure = packageSourceClosure();
     expect(closure).toContain('src/cli.ts');
-    expect(closure).toContain('src/echo-home/state-paths.ts');
     expect(closure).toContain('src/mcp/util/granola-signal-runs.ts');
     expect(closure).toContain('src/normalize/adapters/git.ts');
     expect(closure).toContain('src/normalize/adapters/granola.ts');
@@ -68,7 +67,6 @@ describe('lean package TypeScript closure', () => {
     const forbidden = closure.filter((path) => {
       if (
         path.startsWith('src/echo-home/') &&
-        path !== 'src/echo-home/state-paths.ts' &&
         path !== 'src/echo-home/adapters/atomic-write.ts'
       ) {
         return true;

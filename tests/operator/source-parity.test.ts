@@ -38,10 +38,15 @@ function sourceInputs(): { gitDir: string; sha: string } {
   return { gitDir, sha };
 }
 
-async function run(tool: string, args: string[]): Promise<string> {
+// The replay tools are the copies frozen in the accepted commit, not HEAD files.
+async function run(
+  acceptedTarget: string,
+  tool: string,
+  args: string[],
+): Promise<string> {
   const { stdout } = await execFileP(
     process.execPath,
-    [join(ROOT, 'tools', tool), ...args],
+    [join(acceptedTarget, 'tools', tool), ...args],
     {
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
@@ -144,8 +149,8 @@ describe('operator — pinned Project_echo source replay', () => {
         acceptedTarget,
       ];
       const [audit, parity] = await Promise.all([
-        run('audit-pinned-extraction.mjs', args),
-        run('check-parity.mjs', args),
+        run(acceptedTarget, 'audit-pinned-extraction.mjs', args),
+        run(acceptedTarget, 'check-parity.mjs', args),
       ]);
       expect(audit).toMatch(/217 paths \(110 src, 107 test\)/);
       expect(parity).toMatch(/ported=144 rewritten=7 duplicated=1 excluded=65/);

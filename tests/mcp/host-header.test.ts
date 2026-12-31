@@ -1,0 +1,116 @@
+import { request } from 'node:http';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { startMcpServer, type McpServerHandle } from '../../src/mcp/server.js';
+import { TestStorage } from '../fixtures/storage.js';
+
+interface Route {
+  method: 'GET' | 'POST';
+  path: string;
+  body?: unknown;
+  /** Status a loopback client gets for this request. */
+  ok: number;
+}
+
+const ROUTES: Route[] = [
+  { method: 'GET', path: '/healthz', ok: 200 },
+  { method: 'GET', path: '/mcp/recent-calls', ok: 200 },
+  {
+    method: 'POST',
+    path: '/mcp',
+    body: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+    ok: 200,
+  },
+  // Nothing else is routed, whatever the method or body.
+  { method: 'GET', path: '/v1/ping', ok: 404 },
+  { method: 'POST', path: '/v1/search', body: { query: 'service' }, ok: 404 },
+  {
+    method: 'POST',
+    path: '/v1/capture',
+    body: {
+      source: 'api:granola',
+      timestamp: '2026-07-20T12:00:00.000Z',
+      content: 'written through a route that does not exist',
+    },
+    ok: 404,
+  },
+  { method: 'POST', path: '/', body: { jsonrpc: '2.0', id: 1, method: 'tools/list' }, ok: 404 },
+  { method: 'POST', path: '/mcp/', body: { jsonrpc: '2.0', id: 1, method: 'tools/list' }, ok: 404 },
+  { method: 'GET', path: '/anything-else', ok: 404 },
+];
+
+describe('Host header validation', () => {
+  let handle: McpServerHandle;
+  let storage: TestStorage;
+
+  beforeEach(async () => {
+    storage = new TestStorage();
+    handle = await startMcpServer(storage, { port: 0 });
+  });
+
+  afterEach(async () => {
+    await handle.stop();
+  });
+
+  function send(route: Route, host: string): Promise<{ status: number; body: string }> {
+    return new Promise((resolve, reject) => {
+      const payload = route.body === undefined ? undefined : JSON.stringify(route.body);
+      const req = request(
+        {
+          host: '127.0.0.1',
+          port: handle.port,
+          method: route.method,
+          path: route.path,
+          setHost: false,
+          headers: {
+            host,
+            accept: 'application/json, text/event-stream',
+            ...(payload !== undefined
+              ? {
+                  'content-type': 'application/json',
+                  'content-length': Buffer.byteLength(payload),
+                }
+              : {}),
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer) => chunks.push(chunk));
+          res.on('end', () =>
+            resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }),
+          );
+        },
+      );
+      req.on('error', reject);
+      req.end(payload);
+    });
+  }
+
+  it.each(ROUTES)(
+    'refuses $method $path under a Host that is not this loopback endpoint',
+    async (route) => {
+      for (const host of [
+        `evil.example:${handle.port}`,
+        'evil.example',
+        `127.0.0.1.evil.example:${handle.port}`,
+        `127.0.0.1:${handle.port + 1}`,
+      ]) {
+        const response = await send(route, host);
+        expect([host, response.status]).toEqual([host, 403]);
+        expect(response.body).toContain('Invalid Host header');
+      }
+      expect(await storage.count()).toBe(0);
+    },
+  );
+
+  it.each(ROUTES)('answers $method $path from a loopback client with $ok', async (route) => {
+    for (const host of [
+      `127.0.0.1:${handle.port}`,
+      `localhost:${handle.port}`,
+      `[::1]:${handle.port}`,
+    ]) {
+      const response = await send(route, host);
+      expect([host, response.status]).toEqual([host, route.ok]);
+    }
+    expect(await storage.count()).toBe(0);
+  });
+});

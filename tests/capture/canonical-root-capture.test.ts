@@ -19,7 +19,6 @@ import {
   startCodexExtractor,
   type CodexExtractorHandle,
 } from "../../src/capture/extractors/codex.js";
-import { CAPTURED_SOURCES } from "../../src/capture/sources.js";
 import { findClusters } from "../../src/mcp/tools/find-clusters.js";
 import { echoResolveMru } from "../../src/mcp/tools/echo-resolve-mru.js";
 import { searchMemories } from "../../src/mcp/tools/search-memories.js";
@@ -34,12 +33,7 @@ import type {
   CaptureEvent,
   EventId,
 } from "../../src/storage/interface.js";
-import { MemoryStorage } from "../../src/storage/memory.js";
-import {
-  resetAllowlist,
-  restoreFsPaths,
-  snapshotFsPaths,
-} from "../fixtures/allowlist.js";
+import { allEvents, TestStorage } from "../fixtures/storage.js";
 import { waitFor, writeJsonl } from "../fixtures/jsonl.js";
 
 const execFileP = promisify(execFile);
@@ -59,7 +53,7 @@ interface CodexLine {
   payload: Record<string, unknown>;
 }
 
-class RetargetAfterFirstAppendStorage extends MemoryStorage {
+class RetargetAfterFirstAppendStorage extends TestStorage {
   private retargeted = false;
 
   constructor(private readonly retarget: () => void) {
@@ -81,13 +75,11 @@ class RetargetAfterFirstAppendStorage extends MemoryStorage {
 
 describe("canonical_root capture stamping", () => {
   let cleanupDirs: string[];
-  let originalFsPaths: string[];
   let claudeHandle: ClaudeCodeExtractorHandle | null;
   let codexHandle: CodexExtractorHandle | null;
 
   beforeEach(() => {
     cleanupDirs = [];
-    originalFsPaths = snapshotFsPaths();
     claudeHandle = null;
     codexHandle = null;
   });
@@ -95,8 +87,6 @@ describe("canonical_root capture stamping", () => {
   afterEach(async () => {
     if (claudeHandle !== null) await claudeHandle.stop();
     if (codexHandle !== null) await codexHandle.stop();
-    resetAllowlist();
-    restoreFsPaths(originalFsPaths);
     for (const dir of cleanupDirs)
       rmSync(dir, { recursive: true, force: true });
   });
@@ -179,8 +169,7 @@ describe("canonical_root capture stamping", () => {
     const projectsPrefix = `${root}/projects/`;
     const projectDir = join(projectsPrefix, "repo");
     mkdirSync(projectDir, { recursive: true });
-    (CAPTURED_SOURCES.fs_paths as unknown as string[]).push(`${root}/`);
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     claudeHandle = await startClaudeCodeExtractor(storage, { projectsPrefix });
 
     writeJsonl(join(projectDir, "session.jsonl"), [
@@ -190,7 +179,7 @@ describe("canonical_root capture stamping", () => {
     ]);
     await waitFor(async () => (await storage.count()) >= 1);
 
-    const event = (await storage.query({ order: "asc" }))[0]!;
+    const event = (await allEvents(storage, { order: "asc" }))[0]!;
     const metadata = event.metadata as Record<string, unknown>;
     expect(metadata["repo_root"]).toBe(nestedCwd);
     const canonicalRoot = await canonicalizePath(repo);
@@ -206,8 +195,7 @@ describe("canonical_root capture stamping", () => {
     const sessionsPrefix = `${root}/.codex/sessions/`;
     const sessionDir = join(sessionsPrefix, "2026/06/07");
     mkdirSync(sessionDir, { recursive: true });
-    (CAPTURED_SOURCES.fs_paths as unknown as string[]).push(sessionsPrefix);
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     codexHandle = await startCodexExtractor(storage, { sessionsPrefix });
 
     writeJsonl(join(sessionDir, "rollout-2026-06-07T12-00-00-demo.jsonl"), [
@@ -218,7 +206,7 @@ describe("canonical_root capture stamping", () => {
     ]);
     await waitFor(async () => (await storage.count()) >= 1);
 
-    const event = (await storage.query({ order: "asc" }))[0]!;
+    const event = (await allEvents(storage, { order: "asc" }))[0]!;
     const metadata = event.metadata as Record<string, unknown>;
     expect(metadata["cwd"]).toBe(repo);
     expect(metadata["repo_root"]).toBe(repo);
@@ -240,7 +228,6 @@ describe("canonical_root capture stamping", () => {
     const sessionsPrefix = `${root}/.codex/sessions/`;
     const sessionDir = join(sessionsPrefix, "2026/06/07");
     mkdirSync(sessionDir, { recursive: true });
-    (CAPTURED_SOURCES.fs_paths as unknown as string[]).push(sessionsPrefix);
     const storage = new RetargetAfterFirstAppendStorage(() => {
       unlinkSync(linkedRepo);
       symlinkSync(secondRepo, linkedRepo, "dir");
@@ -258,7 +245,7 @@ describe("canonical_root capture stamping", () => {
     await waitFor(async () => (await storage.count()) >= 2);
 
     expect(realpathSync(linkedRepo)).toBe(realpathSync(secondRepo));
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     expect(events).toHaveLength(2);
     for (const event of events) {
       expect(event.metadata?.["canonical_root"]).toBe(expectedRoot);
@@ -279,7 +266,6 @@ describe("canonical_root capture stamping", () => {
     const projectsPrefix = `${root}/projects/`;
     const projectDir = join(projectsPrefix, "repo");
     mkdirSync(projectDir, { recursive: true });
-    (CAPTURED_SOURCES.fs_paths as unknown as string[]).push(`${root}/`);
     const storage = new RetargetAfterFirstAppendStorage(() => {
       unlinkSync(linkedRepo);
       symlinkSync(secondRepo, linkedRepo, "dir");
@@ -296,7 +282,7 @@ describe("canonical_root capture stamping", () => {
     await waitFor(async () => (await storage.count()) >= 2);
 
     expect(realpathSync(linkedRepo)).toBe(realpathSync(secondRepo));
-    const events = await storage.query({ order: "asc" });
+    const events = await allEvents(storage, { order: "asc" });
     expect(events).toHaveLength(2);
     for (const event of events) {
       expect(event.metadata?.["canonical_root"]).toBe(expectedRoot);
@@ -315,8 +301,7 @@ describe("canonical_root capture stamping", () => {
     const sessionsPrefix = `${root}/.codex/sessions/`;
     const sessionDir = join(sessionsPrefix, "2026/06/07");
     mkdirSync(sessionDir, { recursive: true });
-    (CAPTURED_SOURCES.fs_paths as unknown as string[]).push(sessionsPrefix);
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     codexHandle = await startCodexExtractor(storage, { sessionsPrefix });
 
     writeJsonl(
@@ -330,7 +315,7 @@ describe("canonical_root capture stamping", () => {
     );
     await waitFor(async () => (await storage.count()) >= 1);
 
-    const event = (await storage.query({ order: "asc" }))[0]!;
+    const event = (await allEvents(storage, { order: "asc" }))[0]!;
     const metadata = event.metadata as Record<string, unknown>;
     const resolvedRepoPath = await resolveRepoPath(linkedRepo);
     expect(resolvedRepoPath.project_key).toBe(metadata["project_key"]);
@@ -346,7 +331,7 @@ describe("canonical_root capture stamping", () => {
       repo_path: linkedRepo,
     });
     expect(
-      clusters.clusters.some((cluster) => cluster.atom_ids.includes(event.id)),
+      clusters.groups.some((group) => group.representative_atom_ids.includes(event.id)),
     ).toBe(true);
 
     const waited = await waitForNewTurns(storage, {

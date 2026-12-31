@@ -3,7 +3,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { resetRecentMcpCallLogForTests } from '../../src/mcp/request-log.js';
 import { startMcpServer, type McpServerHandle } from '../../src/mcp/server.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 import { captureStdout } from '../fixtures/stdout.js';
 
 interface JsonRpcEnvelope {
@@ -67,22 +67,6 @@ function minimalArgs(tool: string): Record<string, unknown> {
       return { source_prefix: 'test:', since: new Date().toISOString(), timeout: 0 };
     case 'echo_resolve_mru':
       return { sources: ['codex'] };
-    case 'get_role_state':
-      return { task_id: 'missing', role: 'builder' };
-    case 'list_task_states':
-      return {};
-    case 'pending_decisions':
-      return { repo_path: '/tmp' };
-    case 'coord_emit':
-      return {
-        event_type: 'tick_start',
-        schema_version: 1,
-        subject_role: 'codex',
-        tick_run_id: 'audit-test',
-        emitted_at: new Date().toISOString(),
-      };
-    case 'propose_decision':
-      return { subject: 'smoke', decision: 'smoke decision', source_app: 'codex' };
     default:
       throw new Error(`No recent-calls smoke args for registered tool '${tool}'`);
   }
@@ -107,7 +91,7 @@ describe('GET /mcp/recent-calls', () => {
   });
 
   it('logs every runtime-registered tool through the wrapper', async () => {
-    handle = await startMcpServer(new MemoryStorage(), { port: 0 });
+    handle = await startMcpServer(new TestStorage(), { port: 0 });
     const baseUrl = new URL(handle.url).origin;
     const tools = await withClient(handle.url, async (client) => client.listTools());
     const toolNames = tools.tools.map((tool) => tool.name).sort();
@@ -144,7 +128,7 @@ describe('GET /mcp/recent-calls', () => {
   }, 15_000);
 
   it('filters recent calls by status and keeps HEAD /mcp as method-not-allowed', async () => {
-    handle = await startMcpServer(new MemoryStorage(), { port: 0 });
+    handle = await startMcpServer(new TestStorage(), { port: 0 });
     const baseUrl = new URL(handle.url).origin;
 
     const head = await fetch(handle.url, { method: 'HEAD' });
@@ -156,7 +140,6 @@ describe('GET /mcp/recent-calls', () => {
       method: 'tools/call',
       params: {
         name: 'search_memories',
-        // conflicting repo_path + metadata_match.repo_root is a documented isError path
         arguments: { query: 'x', repo_path: '/a', metadata_match: { repo_root: '/b' } },
       },
     });

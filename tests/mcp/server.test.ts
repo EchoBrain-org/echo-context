@@ -2,7 +2,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { startMcpServer, type McpServerHandle } from '../../src/mcp/server.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 import { captureStdout } from '../fixtures/stdout.js';
 
 interface PingResult {
@@ -48,21 +48,15 @@ describe('startMcpServer', () => {
   });
 
   it('boots on an ephemeral port and exposes a stable url shape', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     expect(handle.port).toBeGreaterThan(0);
     expect(handle.url).toBe(`http://127.0.0.1:${handle.port}/mcp`);
   });
 
-  it('binds only to 127.0.0.1 (no 0.0.0.0)', async () => {
-    const storage = new MemoryStorage();
-    handle = await startMcpServer(storage, { port: 0 });
-    expect(handle.url.startsWith('http://127.0.0.1:')).toBe(true);
-  });
-
   it('lists echo_ping via tools/list', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     const tools = await withClient(handle.url, async (client) => client.listTools());
@@ -73,7 +67,7 @@ describe('startMcpServer', () => {
   });
 
   it('echo_ping returns pong + received message + iso timestamp', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     const result = (await withClient(handle.url, async (client) =>
@@ -93,7 +87,7 @@ describe('startMcpServer', () => {
   });
 
   it('echo_ping handles a missing message argument', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     const result = (await withClient(handle.url, async (client) =>
@@ -110,8 +104,8 @@ describe('startMcpServer', () => {
     expect(parsed.received).toBeUndefined();
   });
 
-  it('tools/call find_clusters view=compact passes structuredContent validation', async () => {
-    const storage = new MemoryStorage();
+  it('tools/call find_clusters with no group_by passes structuredContent validation', async () => {
+    const storage = new TestStorage();
     for (let i = 0; i < 2; i++) {
       await storage.append({
         source: `fs:/Users/redacted/.claude/projects/demo/session.jsonl`,
@@ -132,7 +126,6 @@ describe('startMcpServer', () => {
         arguments: {
           since: '2026-05-20T09:00:00.000Z',
           until: '2026-05-20T11:00:00.000Z',
-          view: 'compact',
         },
       }),
     )) as CallToolResultLike & { structuredContent?: Record<string, unknown>; isError?: boolean };
@@ -141,11 +134,12 @@ describe('startMcpServer', () => {
     expect(result.structuredContent).toBeDefined();
     expect(result.structuredContent?.['query']).toBeDefined();
     expect(result.structuredContent?.['result_caps']).toBeDefined();
-    expect(result.structuredContent?.['clusters']).toBeDefined();
+    expect(result.structuredContent?.['mode']).toBe('groups');
+    expect(result.structuredContent?.['groups']).toHaveLength(1);
   });
 
-  it('tools/call find_clusters group_by=project validates the grouped union shape', async () => {
-    const storage = new MemoryStorage();
+  it('tools/call find_clusters group_by=project passes structuredContent validation', async () => {
+    const storage = new TestStorage();
     await storage.append({
       source: 'fs:/repo/.codex/sessions/2026/05/20/rollout.jsonl',
       timestamp: '2026-05-20T10:00:00.000Z',
@@ -180,7 +174,6 @@ describe('startMcpServer', () => {
 
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent?.['mode']).toBe('groups');
-    expect(result.structuredContent?.['clusters']).toEqual([]);
     expect(result.structuredContent?.['groups']).toEqual([
       expect.objectContaining({
         project_key: 'local:workspace:/repo',
@@ -192,7 +185,7 @@ describe('startMcpServer', () => {
   });
 
   it('tools/call get_atoms view=compact passes structuredContent validation', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     const id = await storage.append({
       source: 'fs:/Users/dev/.codex/sessions/2026/05/20/rollout.jsonl',
       timestamp: '2026-05-20T10:00:00.000Z',
@@ -211,7 +204,7 @@ describe('startMcpServer', () => {
     const result = (await withClient(handle.url, async (client) =>
       client.callTool({
         name: 'get_atoms',
-        arguments: { atom_ids: [id], view: 'compact' },
+        arguments: { atom_ids: [id] },
       }),
     )) as CallToolResultLike & { structuredContent?: Record<string, unknown>; isError?: boolean };
 
@@ -226,7 +219,7 @@ describe('startMcpServer', () => {
   });
 
   it('stop() closes the listener so subsequent connections fail', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
     const url = handle.url;
     await handle.stop();
@@ -244,7 +237,7 @@ describe('startMcpServer', () => {
   it('logs `started` with port + url + host', async () => {
     const { writes, restore } = captureStdout();
     try {
-      const storage = new MemoryStorage();
+      const storage = new TestStorage();
       handle = await startMcpServer(storage, { port: 0 });
       const startedLine = writes.find((line) => {
         try {
@@ -265,16 +258,8 @@ describe('startMcpServer', () => {
     }
   });
 
-  // --- Stateless transport regression tests (item 027) ----------------------
-  //
-  // These pin ECHO's MCP HTTP behavior to the documented stateless mode of
-  // StreamableHTTPServerTransport (sessionIdGenerator: undefined,
-  // enableJsonResponse: true). The motivating failure is Codex's RMCP client
-  // continuing to send a stale `Mcp-Session-Id` header after the ECHO daemon
-  // restarts. Pre-fix that produced HTTP 400 `no active session`, which Codex
-  // surfaced as `Deserialize error: data did not match any variant of untagged
-  // enum JsonRpcMessage`. Post-fix the server has no session memory at all,
-  // so a stale header is ignored and the request succeeds.
+  // The transport is stateless: a stale `Mcp-Session-Id` header from a client
+  // that outlived a daemon restart is ignored.
 
   async function rawPost(
     url: string,
@@ -294,11 +279,7 @@ describe('startMcpServer', () => {
   }
 
   it('tools/call echo_ping with a stale Mcp-Session-Id and no prior initialize succeeds (HTTP 200)', async () => {
-    // Root-cause regression test: simulates Codex's exact failure path after
-    // an ECHO daemon restart. The new process has no session map, so a stale
-    // session header from a long-lived client must NOT trigger the old
-    // "no active session" 400. With stateless transport the header is ignored.
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     const resp = await rawPost(
@@ -313,11 +294,8 @@ describe('startMcpServer', () => {
     );
 
     expect(resp.status).toBe(200);
-    // Stateless mode advertises no session header on responses.
     expect(resp.headers.get('mcp-session-id')).toBeNull();
 
-    // JSON response mode: content-type is application/json, body is a single
-    // JSON-RPC envelope (not an SSE stream).
     expect(resp.headers.get('content-type')).toMatch(/application\/json/);
     const env = JSON.parse(resp.text) as {
       jsonrpc: string;
@@ -335,7 +313,7 @@ describe('startMcpServer', () => {
   });
 
   it('initialize over raw HTTP returns application/json and no Mcp-Session-Id header', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     const resp = await rawPost(handle.url, {
@@ -364,7 +342,7 @@ describe('startMcpServer', () => {
   });
 
   it('GET /mcp returns 405 with Allow: POST and a JSON-RPC-style error body', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     for (const headers of [undefined, { 'Mcp-Session-Id': 'whatever' } as Record<string, string>]) {
@@ -385,7 +363,7 @@ describe('startMcpServer', () => {
   });
 
   it('DELETE /mcp returns 405 with Allow: POST and a JSON-RPC-style error body', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
 
     for (const headers of [undefined, { 'Mcp-Session-Id': 'whatever' } as Record<string, string>]) {
@@ -406,7 +384,7 @@ describe('startMcpServer', () => {
   });
 
   it('advertised URL is http://127.0.0.1:<port>/mcp (loopback only)', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     handle = await startMcpServer(storage, { port: 0 });
     expect(handle.url).toBe(`http://127.0.0.1:${handle.port}/mcp`);
   });

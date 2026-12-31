@@ -39,9 +39,14 @@ describe('context adapter runtime boundary', () => {
     expect(runtime).toContain('createCaptureAdapterRegistrations');
     expect(runtime).toContain('const captureRegistrations');
     expect(runtime.indexOf('const captureRegistrations')).toBeLessThan(
-      runtime.indexOf('const pidLock'),
+      runtime.indexOf('mkdirSync(config.home'),
     );
     expect(runtime).toContain('captureRunner.start(startupStorage, health)');
+  });
+
+  it('compares a stored turn without loading a capture module', () => {
+    const imports = staticImports(readFileSync(join(ROOT, 'src', 'said.ts'), 'utf8'));
+    expect(imports.filter((specifier) => specifier.includes('capture/'))).toEqual([]);
   });
 
   it('keeps normalization core inward-facing and registration-injected', () => {

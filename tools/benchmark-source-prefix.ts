@@ -10,7 +10,6 @@ import {
   type SearchResult,
 } from '../src/mcp/tools/search-memories.js';
 import {
-  STORAGE_DESCRIPTOR_PAGE_ROWS,
   STORAGE_MAX_SCANNED_ROWS,
   type StorageSelectPageObservation,
 } from '../src/storage/budgets.js';
@@ -20,6 +19,7 @@ import { SqliteStorage } from '../src/storage/sqlite.js';
 // report a null candidate-order probe; the scenario fixture/timing stays the
 // same, which keeps before/after comparisons apples-to-apples.
 const FIXTURE_TIMESTAMP = '2026-08-01T00:00:00.000Z';
+const PROBE_PAGE_ROWS = 256;
 const WARMUP_RUNS = 5;
 const SAMPLE_RUNS = 30;
 
@@ -51,7 +51,7 @@ export interface CandidateOrderProbe {
   page_limit: number;
   candidate_rows_returned: number;
   candidate_rows_visited: number;
-  uses_expected_partial_index: boolean;
+  uses_expected_index: boolean;
   temporary_order_sort: boolean;
   plan: string[];
 }
@@ -63,7 +63,7 @@ export interface SourcePrefixBenchmarkReport {
   unrelated_newer_rows: number;
   total_rows: number;
   schema_version: number;
-  source_family_index_available: boolean;
+  source_app_index_available: boolean;
   scenarios: SourcePrefixBenchmarkScenario[];
   candidate_order_probe: CandidateOrderProbe | null;
 }
@@ -226,12 +226,12 @@ function probeCandidateOrder(root: string): CandidateOrderProbe | null {
   const db = new Database(dbPath);
   try {
     const columns = db.pragma('table_xinfo(events)') as Array<{ name: string }>;
-    if (!columns.some((column) => column.name === 'source_family_mask')) return null;
+    if (!columns.some((column) => column.name === 'source_app')) return null;
 
-    const broadFamilyRows = STORAGE_DESCRIPTOR_PAGE_ROWS * 4;
+    const broadFamilyRows = PROBE_PAGE_ROWS * 4;
     const insert = db.prepare(
       `INSERT INTO events (id, source, timestamp, content)
-       VALUES (?, ?, ?, 'broad source family')`,
+       VALUES (?, ?, ?, 'broad app')`,
     );
     db.transaction(() => {
       for (let rank = 0; rank < broadFamilyRows; rank += 1) {
@@ -251,10 +251,10 @@ function probeCandidateOrder(root: string): CandidateOrderProbe | null {
     });
     const sql = `SELECT rowid, id, source, timestamp
                    FROM events
-                  WHERE (source_family_mask & 4) != 0
+                  WHERE source_app = 'codex'
                     AND echo_probe(source) = 1
                   ORDER BY timestamp DESC, id DESC
-                  LIMIT ${STORAGE_DESCRIPTOR_PAGE_ROWS}`;
+                  LIMIT ${PROBE_PAGE_ROWS}`;
     const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{
       detail: string;
     }>;
@@ -262,21 +262,21 @@ function probeCandidateOrder(root: string): CandidateOrderProbe | null {
     const details = plan.map((row) => row.detail);
     const probe: CandidateOrderProbe = {
       broad_family_rows: broadFamilyRows,
-      page_limit: STORAGE_DESCRIPTOR_PAGE_ROWS,
+      page_limit: PROBE_PAGE_ROWS,
       candidate_rows_returned: rows.length,
       candidate_rows_visited: visits,
-      uses_expected_partial_index: details.some((detail) =>
-        detail.includes('idx_events_source_family_codex_timestamp_id'),
+      uses_expected_index: details.some((detail) =>
+        detail.includes('idx_events_source_app_timestamp_id'),
       ),
       temporary_order_sort: details.some((detail) => detail.includes('TEMP B-TREE FOR ORDER BY')),
       plan: details,
     };
     if (
       probe.candidate_rows_visited > probe.page_limit ||
-      !probe.uses_expected_partial_index ||
+      !probe.uses_expected_index ||
       probe.temporary_order_sort
     ) {
-      throw new Error(`source-family candidate order is unbounded: ${JSON.stringify(probe)}`);
+      throw new Error(`app candidate order is unbounded: ${JSON.stringify(probe)}`);
     }
     return probe;
   } finally {
@@ -321,9 +321,7 @@ export async function benchmarkSourcePrefix(): Promise<SourcePrefixBenchmarkRepo
     const columns = inspect.pragma('table_xinfo(events)') as Array<{
       name: string;
     }>;
-    const sourceFamilyIndexAvailable = columns.some(
-      (column) => column.name === 'source_family_mask',
-    );
+    const sourceAppIndexAvailable = columns.some((column) => column.name === 'source_app');
     inspect.close();
 
     return {
@@ -333,7 +331,7 @@ export async function benchmarkSourcePrefix(): Promise<SourcePrefixBenchmarkRepo
       unrelated_newer_rows: STORAGE_MAX_SCANNED_ROWS,
       total_rows: STORAGE_MAX_SCANNED_ROWS + 1,
       schema_version: schemaVersion,
-      source_family_index_available: sourceFamilyIndexAvailable,
+      source_app_index_available: sourceAppIndexAvailable,
       scenarios,
       candidate_order_probe: probeCandidateOrder(root),
     };

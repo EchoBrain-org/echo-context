@@ -31,11 +31,8 @@ import {
   type ExtractorHandle,
 } from "../../../src/capture/extractors/_shared.js";
 import {
-  boundFiles,
   buildToolCall,
-  MAX_FILES_PER_TURN,
-  MAX_TOOL_CALLS_PER_TURN,
-  truncateThinking,
+  fitEventBudget,
 } from "../../../src/capture/extractors/_turn_meta.js";
 import {
   eventStoredBytes,
@@ -512,6 +509,35 @@ describe("wireJsonlExtractor bounded startup", () => {
     expect(classifyJsonlDiscontinuity(offset, persisted, after)).toBeNull();
   });
 
+  it("knows a checkpointed file by its inode, whatever the device number, unless it was born later", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "echo-shared-identity-"));
+    dirs.push(dir);
+    const path = join(dir, "session.jsonl");
+    writeFileSync(path, "line one\n");
+    const offset = Buffer.byteLength("line one\n");
+    const current = await inspectJsonlSource(path, offset);
+    const persisted = makeJsonlCheckpointSource(current, 0);
+    const [device, inode, born] = current.identity.split(":") as [
+      string,
+      string,
+      string,
+    ];
+    const classify = (identity: string) =>
+      classifyJsonlDiscontinuity(offset, { ...persisted, identity }, current);
+
+    // A reboot renumbered the device.
+    expect(classify(`${BigInt(device) + 4n}:${inode}:${born}`)).toBeNull();
+    // A backdated touch moved the birth time earlier than the checkpoint's.
+    expect(classify(`${device}:${inode}:${BigInt(born) + 1n}`)).toBeNull();
+    // Another inode, or the same inode born later, is another file.
+    expect(classify(`${device}:${BigInt(inode) + 1n}:${born}`)).toBe(
+      "replaced",
+    );
+    expect(classify(`${device}:${inode}:${BigInt(born) - 1n}`)).toBe(
+      "replaced",
+    );
+  });
+
   it("treats a transient delete gap as recoverable without poisoning health", async () => {
     const prefix = mkdtempSync(join(tmpdir(), "echo-shared-delete-gap-"));
     dirs.push(prefix);
@@ -632,7 +658,6 @@ describe("segmentParts", () => {
     byte_offset: 99,
     logical_turn_id: "t1",
     tool_calls: [{ name: "shell" }],
-    tool_call_total: 1,
     files_referenced: ["/a"],
     thinking: "hm",
     open: { at: "2026-05-01T10:00:02Z" },
@@ -658,23 +683,30 @@ describe("segmentParts", () => {
         MAX_SEGMENT_TEXT_CHARS,
         10,
       ]);
-      // Told apart at one end offset.
       expect(parts.map((part) => [part.turn_index, part.parts_after])).toEqual([
         [3, 2],
         [4, 1],
         [5, undefined],
       ]);
-      // What the segment says once stays with its last event.
       for (const part of parts.slice(0, -1)) {
         expect(part).toMatchObject({
           byte_offset: 99,
           logical_turn_id: "t1",
           had_tool_use: false,
         });
-        for (const key of ["tool_calls", "files_referenced", "thinking", "open"])
+        for (const key of [
+          "tool_calls",
+          "files_referenced",
+          "thinking",
+          "open",
+        ])
           expect(part).not.toHaveProperty(key);
       }
-      expect(parts[2]).toEqual({ ...whole, turn_index: 5, [side]: "a".repeat(10) });
+      expect(parts[2]).toEqual({
+        ...whole,
+        turn_index: 5,
+        [side]: "a".repeat(10),
+      });
     },
   );
 
@@ -687,41 +719,53 @@ describe("segmentParts", () => {
     ]);
   });
 
-  it("keeps the largest event the caps allow well inside storage's event budget", () => {
-    // Three UTF-8 bytes a unit is the most text can cost; a control
-    // character is the most a capped metadata character can cost in JSON.
-    const worst = "\u0001".repeat(10_000);
-    const content = `USER: \n\nASSISTANT: ${"\u4e2d".repeat(MAX_SEGMENT_TEXT_CHARS)}`;
+  it("leaves an event that fits storage's event budget as it is", () => {
     const call = buildToolCall({
-      name: worst,
-      call_id: worst,
-      argsRaw: worst,
-      outputRaw: worst,
+      name: "n".repeat(1_000),
+      call_id: "c".repeat(1_000),
+      argsRaw: "a".repeat(500_000),
+      outputRaw: "o".repeat(1_000_000),
     });
-    const files = boundFiles(
-      Array.from({ length: 1_000 }, (_, index) =>
-        `${index}`.padEnd(1_024, "\u0001"),
-      ),
+    const metadata = {
+      tool_calls: Array.from({ length: 2 }, () => ({ ...call })),
+      thinking: "t".repeat(500_000),
+    };
+    const whole = structuredClone(metadata);
+    fitEventBudget({ source: "fs:/s.jsonl", content: "USER: q", metadata });
+    expect(metadata).toEqual(whole);
+  });
+
+  it("shortens the longest tool args, output or thinking until the event fits storage's event budget", () => {
+    // A control character is the most one character can cost in JSON.
+    const metadata = {
+      tool_calls: [
+        { name: "a", args: "{}", output: "\u0001".repeat(600_000) },
+        { name: "b", args: "x".repeat(300_000), output: "ok" },
+      ],
+      thinking: "t".repeat(400_000),
+      files_referenced: ["/a"],
+    };
+    const content = `USER: q\n\nASSISTANT: ${"\u4e2d".repeat(MAX_SEGMENT_TEXT_CHARS)}`;
+    const event = { source: "fs:/s.jsonl", content, metadata };
+    fitEventBudget(event);
+
+    expect(metadata.tool_calls[0]!.output).toMatch(
+      /^\u0001+\n\[…truncated; \d+ chars dropped\]$/,
     );
-    expect(files).toHaveLength(MAX_FILES_PER_TURN);
-    // A path longer than any real one is not a file reference.
-    expect(boundFiles(["/a", "/a", worst, "/b"])).toEqual(["/a", "/b"]);
-    const metadataJson = JSON.stringify({
-      tool_calls: Array.from({ length: MAX_TOOL_CALLS_PER_TURN }, () => call),
-      thinking: truncateThinking(worst).value,
-      files_referenced: files,
+    expect(metadata.tool_calls[1]).toEqual({
+      name: "b",
+      args: "x".repeat(300_000),
+      output: "ok",
     });
-    // The half megabyte left over is for the single values of one record
-    // (cwd, model, branch, ids), which nothing multiplies.
-    expect(
-      eventStoredBytes({
-        id: "",
-        source: "",
-        timestamp: "",
-        content,
-        metadataJson,
-        embeddingBytes: 0,
-      }),
-    ).toBeLessThan(STORAGE_PAYLOAD_PAGE_BYTES - 512 * 1024);
+    expect(metadata.thinking).toBe("t".repeat(400_000));
+    const stored = eventStoredBytes({
+      id: "",
+      source: event.source,
+      timestamp: "",
+      content,
+      metadataJson: JSON.stringify(metadata),
+    });
+    expect(stored).toBeLessThanOrEqual(STORAGE_PAYLOAD_PAGE_BYTES);
+    expect(stored).toBeGreaterThan(STORAGE_PAYLOAD_PAGE_BYTES - 4 * 1024);
   });
 });

@@ -1,14 +1,12 @@
-export * from './migration/copy-database.js';
-export * from './migration/copy-lineage.js';
-export * from './mcp/server.js';
-export * from './runtime/config.js';
-export * from './runtime/artifact-identity.js';
-export * from './runtime/context-runtime.js';
-export * from './runtime/health.js';
-export * from './runtime/promotion-receipt.js';
-export * from './storage/budgets.js';
-export * from './storage/interface.js';
-export * from './storage/memory.js';
-export * from './storage/migrate.js';
-export * from './storage/sqlite.js';
-export * from './version.js';
+// What the package and release smokes import from an installed artifact. The
+// daemon runs from cli.js; consumers reach it over MCP and HTTP.
+export { verifyRuntimeArtifact } from './runtime/artifact-identity.js';
+export {
+  digestPromotionInstalledTree,
+  digestRegularFile,
+  encodePromotionReceipt,
+  promotionReceiptDigest,
+  verifyPromotionReceipt,
+} from './runtime/promotion-receipt.js';
+export { readDatabaseId } from './storage/database-id.js';
+export { ECHO_CONTEXT_NODE_VERSION, ECHO_CONTEXT_VERSION } from './version.js';

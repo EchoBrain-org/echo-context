@@ -3,16 +3,8 @@ import { basename } from "node:path";
 import { isNonEmptyString } from "../../guards.js";
 import { createLogger } from "../../logging/index.js";
 import type { Storage } from "../../storage/interface.js";
+import { scrubOriginUrlCredentials } from "../../git-remote.js";
 import { probeGitState } from "../git-state.js";
-import {
-  captureDedupeKey,
-  createExtractorFilesystemPolicy,
-  processExtractorCandidate,
-} from "../pipeline.js";
-import {
-  projectKeyForCanonicalRoot,
-  resolveCanonicalRoot,
-} from "../../project-identity.js";
 import {
   classifyCodexObservation,
   classifyContextInitiator,
@@ -21,41 +13,28 @@ import {
   type ContextInitiator,
   type ObservationKind,
 } from "../logical-identity.js";
-import { CODEX_CHECKPOINT_NAMESPACE } from "../checkpoint-namespaces.js";
+import { CODEX_APP } from "../provider-apps.js";
+import {
+  startJsonlExtractor,
+  type JsonlPage,
+  type JsonlPageStart,
+  type JsonlProvider,
+} from "./_lifecycle.js";
 import {
   consumeRecord,
   assertJsonlReadSnapshotCurrent,
-  assertJsonlSourceSnapshotCurrent,
-  classifyJsonlDiscontinuity,
-  createBoundedResourceCache,
   dedupStrings,
-  inspectJsonlCheckpointProof,
-  inspectJsonlSource,
-  JSONL_QUIET_MS,
   MAX_SEGMENT_TEXT_CHARS,
-  makeJsonlCheckpointSource,
-  nextEventTimestamp,
-  readJsonlCheckpointSource,
-  readJsonlOpenTurn,
-  readJsonlRawFallback,
+  readJsonlPage,
   segmentParts,
   readJsonlTail,
-  storeOversizedRecordPage,
-  withJsonlReadSnapshot,
-  wireJsonlExtractor,
   type ExtractorHandle,
-  type JsonlCheckpointSource,
-  type JsonlRawFallback,
-  JsonlSourceChangedError,
   type JsonlReadSnapshot,
-  type JsonlSourceInspection,
 } from "./_shared.js";
 import {
-  boundFiles,
   buildToolCall,
   FILE_INPUT_KEYS,
-  MAX_TOOL_CALLS_PER_TURN,
-  truncateThinking,
+  MAX_CARRIED_TOOL_CALLS,
   type GitState,
   type ToolCall,
 } from "./_turn_meta.js";
@@ -64,7 +43,7 @@ const log = createLogger("capture.codex");
 
 const HOME = homedir();
 const DEFAULT_SESSIONS_PREFIX = `${HOME}/.codex/sessions/`;
-export { CODEX_CHECKPOINT_NAMESPACE } from "../checkpoint-namespaces.js";
+export { CODEX_APP } from "../provider-apps.js";
 
 export interface CodexGitMeta {
   sha?: string;
@@ -89,9 +68,8 @@ export interface CodexSessionMeta {
   permission_file_system_type?: string;
   permission_network?: string;
   file_system_sandbox_kind?: string;
-  /** Physical Codex thread represented by this JSONL file. */
   thread_id?: string;
-  /** Root founder thread. Codex carries this directly as session_id. */
+  /** Root thread. Codex carries this as session_id. */
   root_thread_id?: string;
   parent_thread_id?: string;
   forked_from_id?: string;
@@ -112,16 +90,13 @@ export interface CodexTurn {
   mtime: number;
   timestamp: string;
   had_tool_use: boolean;
-  byte_offset: number; // file offset just past the LAST line consumed for this turn
+  byte_offset: number;
   /** Set on all but the last event of one record stored as several. */
   parts_after?: number;
-  /** The turn this segment leaves open, for the checkpoint at its end. */
   open?: CodexOpenTurn;
   git?: CodexGitMeta;
   codex?: CodexSessionMeta;
   tool_calls?: ToolCall[];
-  tool_call_total?: number;
-  tool_calls_truncated?: boolean;
   files_referenced?: string[];
   thinking?: string;
   git_state?: GitState;
@@ -141,20 +116,16 @@ export interface CodexOpenTurn {
   identity_conflict: boolean;
   initiator: ContextInitiator;
   local_trigger: boolean;
-  /** When the next segment starts: the previous segment's end. */
   at: string;
-  /** The turn has said something, in this segment or one before it. */
   answered?: boolean;
   /** Tool calls stored in an earlier segment whose output is still due. */
   pending_tools?: { call_id: string; name: string }[];
 }
 
 export interface ExtractCodexResult {
-  /** Stored segments: a whole turn, or one readable part of a longer one. */
   turns: CodexTurn[];
   newOffset: number;
   readSnapshot?: JsonlReadSnapshot;
-  /** The turn still open at `newOffset`, for the checkpoint to carry. */
   open?: CodexOpenTurn;
   /** The page holds (part of) one record larger than a read window. */
   rawRecord?: { through: number; ended: boolean };
@@ -183,11 +154,9 @@ interface ParsedLine {
   cwd?: string;
   timestamp?: string;
   git?: CodexGitMeta;
-  // session_meta-derived fields (subset of CodexSessionMeta)
   source?: string;
   cli_version?: string;
   model_provider?: string;
-  // turn_context-derived fields (subset of CodexSessionMeta)
   model?: string;
   reasoning_effort?: string;
   personality?: string;
@@ -211,7 +180,6 @@ interface ParsedLine {
   agent_nickname?: string;
   history_mode?: string;
   session_started_at?: string;
-  // Tool / reasoning payload extras
   tool_call_name?: string;
   tool_call_args?: string;
   tool_call_id?: string;
@@ -443,7 +411,10 @@ function parseLine(line: string): ParsedLine | null {
         const br = g["branch"];
         if (isNonEmptyString(br)) gm.branch = br;
         const url = g["repository_url"];
-        if (isNonEmptyString(url)) gm.origin_url = url;
+        const originUrl = isNonEmptyString(url)
+          ? scrubOriginUrlCredentials(url)
+          : undefined;
+        if (originUrl !== undefined) gm.origin_url = originUrl;
         if (Object.keys(gm).length > 0) out.git = gm;
       }
     }
@@ -630,8 +601,8 @@ function deriveSessionId(jsonlPath: string): string {
 
 function deriveRolloutPhysicalThreadId(jsonlPath: string): string | undefined {
   const base = basename(jsonlPath);
-  // rollout-<ISO>-<uuid>.jsonl → take the trailing UUID. Generic fixture and
-  // imported filenames intentionally retain header-only identity fallback.
+  // rollout-<ISO>-<uuid>.jsonl: take the trailing UUID. Other filenames fall
+  // back to header-only identity.
   const m = base.match(
     /^rollout-.*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/,
   );
@@ -651,10 +622,8 @@ interface PendingCluster {
    *  may receive output for the tool calls an earlier segment stored. */
   carriedTools?: { call_id: string; name: string }[];
   userText: string;
-  /** Prompt plus reply text so far, counted as it will be stored. */
   textChars: number;
   userTimestamp: string;
-  /** The turn has said something, in this segment or one before it. */
   answered: boolean;
   assistantTexts: string[];
   lastLineEndOffset: number;
@@ -664,7 +633,6 @@ interface PendingCluster {
   git?: CodexGitMeta;
   codex?: CodexSessionMeta;
   toolCalls: PendingToolCall[];
-  toolCallTotal: number;
   files: string[];
   thinking: string[];
   contextTurnId?: string;
@@ -833,10 +801,8 @@ function codexTurnContextPatch(
   return patch;
 }
 
-/** Rebuild a legacy checkpoint from the physical first header while retaining
- * only fields whose authority comes from turn_context records. Older
- * extractors let copied ancestor session_meta records overwrite cwd/git and
- * session-level fields, so those values cannot be trusted during migration. */
+/** Rebuild a legacy checkpoint from the physical first header, keeping only
+ * fields that come from turn_context records. */
 function repairLegacyCodexMetaFromHeader(
   header: CodexSessionMeta | undefined,
   checkpoint: CodexSessionMeta | undefined,
@@ -850,9 +816,7 @@ interface CodexSessionHeader {
   codex?: CodexSessionMeta;
 }
 
-/** Recover only the first session_meta record through the extractor's proven,
- * 4 MiB-bounded reader. This upgrades old nonzero checkpoints without
- * replaying historical turns or introducing a second filesystem reader. */
+/** Read only the first session_meta record, through the bounded reader. */
 async function readCodexSessionHeader(
   jsonlPath: string,
 ): Promise<CodexSessionHeader | null> {
@@ -908,9 +872,9 @@ const CODEX_LINEAGE_KEYS = [
   "session_started_at",
 ] as const satisfies readonly (keyof CodexSessionMeta)[];
 
-/** Lineage is one trust unit. Replacing it field-by-field can combine a new
- * classification with identifiers left behind by older contradictory
- * evidence, so clear the entire unit before accepting one source. */
+/** Lineage is one trust unit: clear all of it before accepting a source, so
+ * a new classification never combines with identifiers left by
+ * contradictory evidence. */
 function replaceCodexLineage(
   base: CodexSessionMeta | undefined,
   source: CodexSessionMeta | Partial<CodexSessionMeta> | undefined,
@@ -927,10 +891,8 @@ function replaceCodexLineage(
   return Object.keys(next).length > 0 ? next : undefined;
 }
 
-/** A canonical rollout filename and its first physical session header are two
- * independent observations of the same Codex thread. Never promote lineage
- * when they disagree. Generic/imported filenames intentionally retain the
- * header-only fallback used by supported capture imports. */
+/** A canonical rollout filename and the first session header are two
+ * observations of the same thread. Never promote lineage when they disagree. */
 function reconcileCodexPhysicalSession(
   meta: CodexSessionMeta | undefined,
   expectedThreadId: string | undefined,
@@ -1000,12 +962,9 @@ function codexAncestorFrontier(
   ).slice(0, 2);
 }
 
-/** A subagent JSONL starts with its physical child header, then may copy the
- * full ancestor header chain. Accept only an exact next hop declared by the
- * preceding accepted node; the root may also be recognized directly because
- * the physical child independently pins its root ID. A same-root sibling is
- * not ancestry. The returned frontier is fixed-size, so arbitrarily deep
- * chains do not grow memory. */
+/** A subagent JSONL starts with its own header, then may copy the ancestor
+ * header chain. Accept only the exact next hop declared by the preceding
+ * accepted node, or the root. A same-root sibling is not ancestry. */
 function advanceCopiedCodexAncestor(
   current: Partial<CodexSessionMeta>,
   incoming: Partial<CodexSessionMeta>,
@@ -1080,9 +1039,8 @@ function mergeCodexSessionMeta(
           ancestorFrontier,
         );
   if (nextAncestorFrontier !== undefined) {
-    // The complete copied session_meta record belongs to inherited history.
-    // Its cwd/git/config are no more authoritative for this physical child
-    // than its lineage, so the caller must ignore the whole record.
+    // The copied session_meta record is inherited history; the caller must
+    // ignore all of it, including cwd/git/config.
     return {
       codex: current,
       disposition: "copied_ancestor",
@@ -1127,7 +1085,6 @@ export interface ExtractCodexInput {
   lastKnownCwd?: string;
   lastKnownGit?: CodexGitMeta;
   lastKnownCodex?: CodexSessionMeta;
-  /** The turn left open at `lastByteOffset` by an earlier segment. */
   open?: CodexOpenTurn;
   /** Re-read exactly the page an interrupted pass was storing. */
   replayThrough?: number;
@@ -1140,43 +1097,25 @@ export async function extractCodexTurns(
   lastByteOffset: number,
   input: ExtractCodexInput = {},
 ): Promise<ExtractCodexResult> {
-  const unchanged: ExtractCodexResult = {
-    turns: [],
-    newOffset: lastByteOffset,
-    ...(input.open !== undefined ? { open: input.open } : {}),
-  };
-  const tail = await readJsonlTail(
-    jsonlPath,
-    lastByteOffset,
-    log,
-    input.replayThrough,
-  );
-  if (tail === null || tail.snapshot === undefined) return unchanged;
+  const page = await readJsonlPage(jsonlPath, lastByteOffset, input, log);
+  if (page.lines === undefined) {
+    return {
+      turns: [],
+      newOffset: lastByteOffset,
+      ...(input.open !== undefined ? { open: input.open } : {}),
+      ...page,
+    };
+  }
   const {
     lines,
     lineEndOffsets,
     firstLineOffset,
+    throughOffset,
     mtimeMs: fileMtime,
     capped,
-    snapshot: readSnapshot,
-  } = tail;
-  if (lines.length === 0 || input.inRawRecord === true) {
-    return {
-      ...unchanged,
-      readSnapshot,
-      rawRecord: {
-        through: lineEndOffsets[0] ?? readSnapshot.through_offset,
-        ended: lines.length > 0,
-      },
-    };
-  }
-  const throughOffset = lineEndOffsets[lineEndOffsets.length - 1]!;
-  // Quiet: the file ends here and has not been written for a while. An
-  // interrupted pass may already have stored its open turn as a segment
-  // ending at this page's end, so its replay must make the same cut.
-  const quiet =
-    input.replayThrough !== undefined ||
-    (!capped && Date.now() - fileMtime >= JSONL_QUIET_MS);
+    quiet,
+    readSnapshot,
+  } = page;
   const session_id = deriveSessionId(jsonlPath);
   const expectedPhysicalThreadId = deriveRolloutPhysicalThreadId(jsonlPath);
 
@@ -1198,7 +1137,6 @@ export async function extractCodexTurns(
   // cluster stays behind it, and is re-read, until a segment is emitted.
   let confirmedThroughOffset = lastByteOffset;
   let open: CodexOpenTurn | undefined;
-  /** The cluster that carries on, from `offset`, the turn `o` left there. */
   function resumed(o: CodexOpenTurn, offset: number): PendingCluster {
     const p: PendingCluster = {
       clusterStartOffset: offset,
@@ -1212,7 +1150,6 @@ export async function extractCodexTurns(
       hadTool: false,
       timestamp: o.at,
       toolCalls: [],
-      toolCallTotal: 0,
       files: [],
       thinking: [],
       logicalIdentityConflict: o.identity_conflict,
@@ -1228,7 +1165,6 @@ export async function extractCodexTurns(
     if (codexMeta !== undefined) p.codex = codexMeta;
     return p;
   }
-  // The open turn an unfinished continuation was resumed from.
   let resumedFrom = input.open;
   if (resumedFrom !== undefined) pending = resumed(resumedFrom, lastByteOffset);
 
@@ -1262,7 +1198,6 @@ export async function extractCodexTurns(
     return p.assistantTexts.length > 0 || p.toolCalls.length > 0;
   }
 
-  /** Store the open cluster as one segment ending at `endOffset`. */
   function emitPending(pending: PendingCluster, endOffset: number): void {
     const turn: CodexTurn = {
       session_id,
@@ -1325,18 +1260,10 @@ export async function extractCodexTurns(
         }),
       );
     }
-    if (pending.toolCallTotal > 0) {
-      turn.tool_call_total = pending.toolCallTotal;
-      if (pending.toolCallTotal > pending.toolCalls.length) {
-        turn.tool_calls_truncated = true;
-      }
-    }
-    const files = boundFiles(pending.files);
+    const files = dedupStrings(pending.files);
     if (files.length > 0) turn.files_referenced = files;
-    if (pending.thinking.length > 0) {
-      const t = truncateThinking(pending.thinking.join("\n\n"));
-      turn.thinking = t.value;
-    }
+    if (pending.thinking.length > 0)
+      turn.thinking = pending.thinking.join("\n\n");
     turns.push(...segmentParts(turn));
     confirmedThroughOffset = endOffset;
   }
@@ -1354,7 +1281,7 @@ export async function extractCodexTurns(
           ? [{ call_id, name }]
           : [],
       ),
-    ].slice(-MAX_TOOL_CALLS_PER_TURN);
+    ].slice(-MAX_CARRIED_TOOL_CALLS);
     const next: CodexOpenTurn = {
       identity_conflict: p.logicalIdentityConflict,
       initiator: p.initiator,
@@ -1522,20 +1449,16 @@ export async function extractCodexTurns(
       if (pending !== null) {
         pending.hadTool = true;
         consumeRecord(pending, lineEndOffset, parsed.timestamp);
-        pending.toolCallTotal += 1;
         if (parsed.tool_call_args !== undefined) {
           pending.files.push(
             ...extractFileRefsFromToolArgs(parsed.tool_call_args),
           );
         }
-        if (pending.toolCalls.length < MAX_TOOL_CALLS_PER_TURN) {
-          const tc: PendingToolCall = { name: parsed.tool_call_name ?? "?" };
-          if (parsed.tool_call_args !== undefined)
-            tc.args = parsed.tool_call_args;
-          if (parsed.tool_call_id !== undefined)
-            tc.call_id = parsed.tool_call_id;
-          pending.toolCalls.push(tc);
-        }
+        const tc: PendingToolCall = { name: parsed.tool_call_name ?? "?" };
+        if (parsed.tool_call_args !== undefined)
+          tc.args = parsed.tool_call_args;
+        if (parsed.tool_call_id !== undefined) tc.call_id = parsed.tool_call_id;
+        pending.toolCalls.push(tc);
       }
       markSafeThrough(lineEndOffset);
       continue;
@@ -1545,8 +1468,8 @@ export async function extractCodexTurns(
       if (pending !== null) {
         pending.hadTool = true;
         consumeRecord(pending, lineEndOffset, parsed.timestamp);
-        // Match to the most recent tool_call with the same call_id (or, lacking
-        // an id, the most recent un-resolved call). Single forward scan.
+        // Match the most recent tool_call with the same call_id or, lacking an id,
+        // the most recent unresolved call.
         let matched = false;
         for (let i = pending.toolCalls.length - 1; i >= 0; i--) {
           const tc = pending.toolCalls[i]!;
@@ -1560,17 +1483,13 @@ export async function extractCodexTurns(
           matched = true;
           break;
         }
-        // Output for a call that an earlier segment of this turn stored.
         const carried = matched
           ? undefined
           : pending.carriedTools?.find(
               (c) => c.call_id === parsed.tool_call_id,
             );
         if (carried !== undefined && parsed.tool_output !== undefined) {
-          pending.toolCallTotal += 1;
-          if (pending.toolCalls.length < MAX_TOOL_CALLS_PER_TURN) {
-            pending.toolCalls.push({ ...carried, output: parsed.tool_output });
-          }
+          pending.toolCalls.push({ ...carried, output: parsed.tool_output });
         }
       }
       markSafeThrough(lineEndOffset);
@@ -1656,7 +1575,6 @@ export async function extractCodexTurns(
       let contextIdentity = queuedTurnIdentity;
       queuedTurnIdentity = undefined;
       queuedTurnIdentityIsAgentAssociated = false;
-      // A new user closes any prior cluster.
       if (pending !== null) {
         if (hasOutput(pending)) {
           emitPending(pending, pending.lastLineEndOffset);
@@ -1694,7 +1612,6 @@ export async function extractCodexTurns(
         hadTool: false,
         timestamp: parsed.timestamp ?? new Date(fileMtime).toISOString(),
         toolCalls: [],
-        toolCallTotal: 0,
         files: [],
         thinking: [],
         logicalIdentityConflict:
@@ -1718,8 +1635,6 @@ export async function extractCodexTurns(
         log.warn("orphan_assistant", { session_id });
         markSafeThrough(lineEndOffset);
       } else if ((parsed.text ?? "").length > 0) {
-        // A segment's text stays within one event's budget: cut before the
-        // record that would take it past, as a full window cuts.
         if (
           pending.textChars > 0 &&
           pending.textChars + parsed.text!.length > MAX_SEGMENT_TEXT_CHARS
@@ -1800,43 +1715,23 @@ export async function extractCodexTurns(
   return result;
 }
 
-interface OffsetEntry {
-  offset: number;
-  turn_index: number;
-  source?: JsonlCheckpointSource;
-  inflight_source?: JsonlCheckpointSource;
+/** What Codex carries from one record to the next, and so from one read
+ * of a file to the next: where the session runs and which thread it is. */
+interface CodexSession {
   cwd?: string;
   git?: CodexGitMeta;
   codex?: CodexSessionMeta;
-  page_start?: CodexPageStart;
-  raw_fallback?: JsonlRawFallback;
-  open_turn?: CodexOpenTurn;
-  /** The timestamp of the last event stored from this file. */
-  last_timestamp?: string;
 }
 
-interface CodexPageStart {
-  offset: number;
-  turn_index: number;
-  cwd?: string;
-  git?: CodexGitMeta;
-  codex?: CodexSessionMeta;
-  raw_fallback?: JsonlRawFallback;
-  open_turn?: CodexOpenTurn;
-}
-
-/** The parts of a checkpoint that describe what is true at its offset. */
-function boundaryState(
-  entry: CodexPageStart | undefined,
-): Pick<OffsetEntry, "cwd" | "git" | "codex" | "raw_fallback" | "open_turn"> {
+function codexSession(
+  cwd: string | undefined,
+  git: CodexGitMeta | undefined,
+  codex: CodexSessionMeta | undefined,
+): CodexSession {
   return {
-    ...(entry?.cwd !== undefined ? { cwd: entry.cwd } : {}),
-    ...(entry?.git !== undefined ? { git: entry.git } : {}),
-    ...(entry?.codex !== undefined ? { codex: entry.codex } : {}),
-    ...(entry?.raw_fallback !== undefined
-      ? { raw_fallback: entry.raw_fallback }
-      : {}),
-    ...(entry?.open_turn !== undefined ? { open_turn: entry.open_turn } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(git !== undefined ? { git } : {}),
+    ...(codex !== undefined ? { codex } : {}),
   };
 }
 
@@ -1849,8 +1744,12 @@ function readGitMetaFromMd(
   const out: CodexGitMeta = {};
   if (typeof r["sha"] === "string") out.sha = r["sha"] as string;
   if (typeof r["branch"] === "string") out.branch = r["branch"] as string;
-  if (typeof r["origin_url"] === "string")
-    out.origin_url = r["origin_url"] as string;
+  // A checkpoint or row written before the header value was scrubbed.
+  const originUrl =
+    typeof r["origin_url"] === "string"
+      ? scrubOriginUrlCredentials(r["origin_url"])
+      : undefined;
+  if (originUrl !== undefined) out.origin_url = originUrl;
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
@@ -1918,141 +1817,166 @@ function readCodexMetaFromMd(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function readCodexPageStart(
-  state: Record<string, unknown> | undefined,
-): CodexPageStart | undefined {
-  const raw = state?.["jsonl_page_start"];
-  if (raw === undefined) return undefined;
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    throw new TypeError("capture checkpoint jsonl_page_start state is invalid");
-  }
-  const value = raw as Record<string, unknown>;
-  const offset = value["offset"];
-  const turnIndex = value["turn_index"];
-  if (
-    !Number.isSafeInteger(offset) ||
-    (offset as number) < 0 ||
-    !Number.isSafeInteger(turnIndex) ||
-    (turnIndex as number) < -1
-  ) {
-    throw new TypeError("capture checkpoint jsonl_page_start state is invalid");
-  }
-  const pageStart: CodexPageStart = {
-    offset: offset as number,
-    turn_index: turnIndex as number,
-  };
-  const cwd = value["cwd"];
-  if (typeof cwd === "string") pageStart.cwd = cwd;
-  const git = readGitMetaFromMd(value);
-  const codex = readCodexMetaFromMd(value);
-  const rawFallback = readJsonlRawFallback(value, "raw_fallback");
-  if (
-    rawFallback !== undefined &&
-    (rawFallback.cluster_start_offset >= pageStart.offset ||
-      rawFallback.next_fragment === 0)
-  ) {
-    throw new TypeError(
-      "capture checkpoint jsonl_page_start raw fallback is invalid",
-    );
-  }
-  if (git !== undefined) pageStart.git = git;
-  if (codex !== undefined) pageStart.codex = codex;
-  if (rawFallback !== undefined) pageStart.raw_fallback = rawFallback;
-  const openTurn = readJsonlOpenTurn<CodexOpenTurn>(value, "open_turn");
-  if (openTurn !== undefined) pageStart.open_turn = openTurn;
-  return pageStart;
+function readCodexSession(state: Record<string, unknown>): CodexSession {
+  const cwd = state["cwd"];
+  return codexSession(
+    typeof cwd === "string" ? cwd : undefined,
+    readGitMetaFromMd(state),
+    readCodexMetaFromMd(state),
+  );
 }
 
-function codexPageStart(entry: OffsetEntry): CodexPageStart {
-  return {
-    offset: entry.offset,
-    turn_index: entry.turn_index,
-    ...boundaryState(entry),
-  };
-}
-
-async function backfillLegacyCodexLineage(
+/** A checkpoint written before lineage was recorded names no thread. Give
+ * it one from the file's own header, without reading the file again, and
+ * never one that the file's name contradicts. `rewind` is the state a
+ * rewind of the page would resume from; it is repaired with `session`. */
+async function repairLegacyCodexSession(
   path: string,
-  entry: OffsetEntry,
-): Promise<OffsetEntry> {
+  offset: number,
+  session: CodexSession,
+  rewind: CodexSession | undefined,
+): Promise<{ session: CodexSession; rewind?: CodexSession }> {
   const expectedPhysicalThreadId = deriveRolloutPhysicalThreadId(path);
-  const reconciledCodex = reconcileCodexPhysicalSession(
-    entry.codex,
+  let codex = reconcileCodexPhysicalSession(
+    session.codex,
     expectedPhysicalThreadId,
   );
-  const reconciledPageStartCodex = reconcileCodexPhysicalSession(
-    entry.page_start?.codex,
+  let rewindCodex = reconcileCodexPhysicalSession(
+    rewind?.codex,
     expectedPhysicalThreadId,
   );
-  const codexChanged = reconciledCodex !== entry.codex;
-  const pageStartCodexChanged =
-    reconciledPageStartCodex !== entry.page_start?.codex;
-  let enriched: OffsetEntry =
-    codexChanged || pageStartCodexChanged ? { ...entry } : entry;
-  if (codexChanged) {
-    if (reconciledCodex === undefined) delete enriched.codex;
-    else enriched.codex = reconciledCodex;
+  // A contradictory rewind state is part of the same checkpoint. Do not let
+  // the header then repair only the state at the offset.
+  if (rewindCodex !== rewind?.codex && codex?.thread_kind === undefined) {
+    codex = replaceCodexLineage(codex, { thread_kind: "unknown" });
   }
-  if (pageStartCodexChanged && enriched.page_start !== undefined) {
-    enriched.page_start = { ...enriched.page_start };
-    if (reconciledPageStartCodex === undefined) {
-      delete enriched.page_start.codex;
-    } else {
-      enriched.page_start.codex = reconciledPageStartCodex;
-    }
-    // A contradictory rewind snapshot is part of the same checkpoint proof.
-    // Do not let a later header backfill silently repair only the hot entry.
-    if (enriched.codex?.thread_kind === undefined) {
-      enriched.codex = replaceCodexLineage(enriched.codex, {
-        thread_kind: "unknown",
-      });
-    }
-  }
-  if (enriched.offset <= 0 || enriched.codex?.thread_kind !== undefined) {
-    return enriched;
-  }
+  const reconciled = {
+    session: codexSession(session.cwd, session.git, codex),
+    ...(rewind !== undefined
+      ? { rewind: codexSession(rewind.cwd, rewind.git, rewindCodex) }
+      : {}),
+  };
+  if (offset <= 0 || codex?.thread_kind !== undefined) return reconciled;
   const header = await readCodexSessionHeader(path);
-  if (header === null) return enriched;
-
-  if (enriched === entry) enriched = { ...entry };
-  if (header.cwd !== undefined) {
-    enriched.cwd = header.cwd;
-  } else {
-    delete enriched.cwd;
-  }
-  if (header.git !== undefined) {
-    enriched.git = header.git;
-  } else {
-    delete enriched.git;
-  }
-  enriched.codex = repairLegacyCodexMetaFromHeader(
-    header.codex,
-    enriched.codex,
-  );
-  if (enriched.page_start !== undefined) {
-    const pageStartCodex = repairLegacyCodexMetaFromHeader(
-      header.codex,
-      enriched.page_start.codex,
-    );
-    enriched.page_start = { ...enriched.page_start };
-    if (header.cwd !== undefined) {
-      enriched.page_start.cwd = header.cwd;
-    } else {
-      delete enriched.page_start.cwd;
-    }
-    if (header.git !== undefined) {
-      enriched.page_start.git = header.git;
-    } else {
-      delete enriched.page_start.git;
-    }
-    if (pageStartCodex !== undefined) {
-      enriched.page_start.codex = pageStartCodex;
-    } else {
-      delete enriched.page_start.codex;
-    }
-  }
-  return enriched;
+  if (header === null) return reconciled;
+  codex = repairLegacyCodexMetaFromHeader(header.codex, codex);
+  rewindCodex = repairLegacyCodexMetaFromHeader(header.codex, rewindCodex);
+  return {
+    session: codexSession(header.cwd, header.git, codex),
+    ...(rewind !== undefined
+      ? { rewind: codexSession(header.cwd, header.git, rewindCodex) }
+      : {}),
+  };
 }
+
+async function parseCodexPage(
+  path: string,
+  start: JsonlPageStart<CodexOpenTurn, CodexSession>,
+): Promise<JsonlPage<CodexTurn, CodexOpenTurn, CodexSession>> {
+  const repaired = await repairLegacyCodexSession(
+    path,
+    start.offset,
+    start.session,
+    start.rewindSession,
+  );
+  const before = repaired.session;
+  const input: ExtractCodexInput = {};
+  if (before.cwd !== undefined) input.lastKnownCwd = before.cwd;
+  if (before.git !== undefined) input.lastKnownGit = before.git;
+  if (before.codex !== undefined) input.lastKnownCodex = before.codex;
+  if (start.open !== undefined) input.open = start.open;
+  if (start.inRawRecord === true) input.inRawRecord = true;
+  if (start.replayThrough !== undefined)
+    input.replayThrough = start.replayThrough;
+  const page = await extractCodexTurns(path, start.offset, input);
+  const end = codexSession(
+    page.cwd ?? before.cwd,
+    page.git ?? before.git,
+    page.codex ?? before.codex,
+  );
+  return {
+    ...page,
+    sessions: {
+      start: before,
+      ...(repaired.rewind !== undefined ? { rewind: repaired.rewind } : {}),
+      turns: page.turns.map((turn) => {
+        // A segment of a still-open turn ends at the page's end, where the
+        // session state is the page's latest, not the turn's opening state.
+        const endsOpen =
+          turn.open !== undefined && turn.byte_offset === page.newOffset;
+        return codexSession(
+          (endsOpen ? page.cwd : undefined) ?? turn.cwd ?? before.cwd,
+          (endsOpen ? page.git : undefined) ?? turn.git ?? before.git,
+          (endsOpen ? page.codex : undefined) ?? turn.codex ?? before.codex,
+        );
+      }),
+      end,
+    },
+  };
+}
+
+/** What is stored of a turn, in the key order it is stored in. */
+async function codexMetadata(
+  turn: CodexTurn,
+  turnIndex: number,
+): Promise<Record<string, unknown>> {
+  const metadata: Record<string, unknown> = {
+    session_id: turn.session_id,
+    turn_index: turnIndex,
+    mtime: turn.mtime,
+    byte_offset: turn.byte_offset,
+  };
+  if (turn.logical_turn_id !== undefined)
+    metadata["logical_turn_id"] = turn.logical_turn_id;
+  if (turn.occurred_at !== undefined)
+    metadata["occurred_at"] = turn.occurred_at;
+  if (turn.observed_at !== undefined)
+    metadata["observed_at"] = turn.observed_at;
+  if (turn.observation_kind !== undefined)
+    metadata["observation_kind"] = turn.observation_kind;
+  if (turn.initiator !== undefined) metadata["initiator"] = turn.initiator;
+  if (turn.had_tool_use) metadata["had_tool_use"] = true;
+  if (turn.cwd !== undefined) {
+    metadata["cwd"] = turn.cwd;
+    metadata["repo_root"] = turn.cwd;
+  }
+  if (turn.git !== undefined) metadata["git"] = turn.git;
+  if (turn.codex !== undefined) {
+    metadata["codex"] = turn.codex;
+    for (const key of [
+      "thread_id",
+      "root_thread_id",
+      "parent_thread_id",
+      "forked_from_id",
+      "thread_kind",
+      "agent_path",
+      "agent_depth",
+      "agent_nickname",
+      "history_mode",
+    ] as const) {
+      const value = turn.codex[key];
+      if (value !== undefined) metadata[key] = value;
+    }
+  }
+  if (turn.tool_calls !== undefined) metadata["tool_calls"] = turn.tool_calls;
+  if (turn.files_referenced !== undefined)
+    metadata["files_referenced"] = turn.files_referenced;
+  if (turn.thinking !== undefined) metadata["thinking"] = turn.thinking;
+  const gitState =
+    (await probeGitState(turn.cwd, turn.timestamp)) ??
+    gitStateFromCodexGit(turn.git, turn.timestamp);
+  if (gitState !== undefined) metadata["git_state"] = gitState;
+  return metadata;
+}
+
+const codex: JsonlProvider<CodexTurn, CodexOpenTurn, CodexSession> = {
+  app: CODEX_APP,
+  dedupePrefix: "codex",
+  log,
+  readSession: readCodexSession,
+  parse: parseCodexPage,
+  metadata: codexMetadata,
+};
 
 export interface CodexExtractorOptions {
   sessionsPrefix?: string;
@@ -2060,585 +1984,13 @@ export interface CodexExtractorOptions {
 
 export type CodexExtractorHandle = ExtractorHandle;
 
-export async function startCodexExtractor(
+export function startCodexExtractor(
   storage: Storage,
   options: CodexExtractorOptions = {},
 ): Promise<CodexExtractorHandle> {
-  const sessionsPrefix = options.sessionsPrefix ?? DEFAULT_SESSIONS_PREFIX;
-  const capturePolicy = createExtractorFilesystemPolicy({
-    roots: [sessionsPrefix],
-  });
-  // The map is a hot cache only. Durable startup progress comes from the
-  // compact checkpoint table one resource at a time; no event-history replay.
-  const offsetMap = createBoundedResourceCache<OffsetEntry>();
-
-  async function loadCheckpoint(path: string): Promise<OffsetEntry> {
-    const cached = offsetMap.get(path);
-    if (cached !== undefined) return cached;
-    const persisted = await storage.getCaptureCheckpoint({
-      extractor: CODEX_CHECKPOINT_NAMESPACE,
-      resource: path,
-    });
-    const entry: OffsetEntry = {
-      offset: persisted?.position ?? 0,
-      turn_index: persisted?.ordinal ?? -1,
-    };
-    const state = persisted?.state;
-    if (typeof state?.["jsonl_last_timestamp"] === "string")
-      entry.last_timestamp = state["jsonl_last_timestamp"];
-    const source = readJsonlCheckpointSource(state);
-    if (source !== undefined) {
-      if (source.boundary_offset !== entry.offset) {
-        throw new TypeError(
-          "capture checkpoint jsonl_source does not match its position",
-        );
-      }
-      entry.source = source;
-    }
-    const inflightSource = readJsonlCheckpointSource(
-      state,
-      "jsonl_inflight_source",
-    );
-    if (inflightSource !== undefined) entry.inflight_source = inflightSource;
-    const cwd = state?.["cwd"];
-    if (typeof cwd === "string") entry.cwd = cwd;
-    if (state !== undefined) {
-      const git = readGitMetaFromMd(state);
-      const codex = readCodexMetaFromMd(state);
-      if (git !== undefined) entry.git = git;
-      if (codex !== undefined) entry.codex = codex;
-    }
-    const pageStart = readCodexPageStart(state);
-    if (pageStart !== undefined) {
-      if (
-        source?.page_start_offset !== pageStart.offset ||
-        pageStart.offset > entry.offset ||
-        pageStart.turn_index > entry.turn_index ||
-        (pageStart.raw_fallback !== undefined &&
-          (source === undefined ||
-            pageStart.raw_fallback.group_generation > source.generation))
-      ) {
-        throw new TypeError(
-          "capture checkpoint jsonl_page_start does not match its page proof",
-        );
-      }
-      entry.page_start = pageStart;
-    }
-    const rawFallback = readJsonlRawFallback(state);
-    if (
-      rawFallback !== undefined &&
-      (rawFallback.cluster_start_offset >= entry.offset ||
-        rawFallback.next_fragment === 0 ||
-        source === undefined ||
-        rawFallback.group_generation > source.generation)
-    ) {
-      throw new TypeError(
-        "capture checkpoint jsonl_raw_fallback state is invalid",
-      );
-    }
-    if (rawFallback !== undefined) entry.raw_fallback = rawFallback;
-    const openTurn = readJsonlOpenTurn<CodexOpenTurn>(state);
-    if (openTurn !== undefined) entry.open_turn = openTurn;
-    if (
-      inflightSource !== undefined &&
-      (source === undefined ||
-        pageStart === undefined ||
-        inflightSource.page_start_offset !== pageStart.offset ||
-        inflightSource.boundary_offset !== pageStart.offset ||
-        inflightSource.page_through_offset === undefined ||
-        inflightSource.page_sha256 === undefined ||
-        inflightSource.identity !== source.identity ||
-        inflightSource.generation !== source.generation ||
-        (source.page_through_offset !== undefined &&
-          inflightSource.page_through_offset < source.page_through_offset))
-    ) {
-      throw new TypeError(
-        "capture checkpoint jsonl_inflight_source state is invalid",
-      );
-    }
-    offsetMap.set(path, entry);
-    return entry;
-  }
-
-  async function saveCheckpoint(
-    path: string,
-    entry: OffsetEntry,
-    inspection: JsonlSourceInspection,
-    pageStart?: CodexPageStart,
-    inflightInspection?: JsonlSourceInspection,
-  ): Promise<void> {
-    if (inspection.boundary_offset !== entry.offset) {
-      throw new RangeError(
-        "JSONL checkpoint proof offset does not match entry",
-      );
-    }
-    const source = makeJsonlCheckpointSource(
-      inspection,
-      entry.source?.generation ?? 0,
-    );
-    const inflightSource =
-      inflightInspection === undefined
-        ? undefined
-        : makeJsonlCheckpointSource(
-            inflightInspection,
-            entry.source?.generation ?? 0,
-          );
-    const state: Record<string, unknown> = {};
-    state["jsonl_source"] = source;
-    if (inflightSource !== undefined)
-      state["jsonl_inflight_source"] = inflightSource;
-    if (entry.cwd !== undefined) state["cwd"] = entry.cwd;
-    if (entry.git !== undefined) state["git"] = entry.git;
-    if (entry.codex !== undefined) state["codex"] = entry.codex;
-    if (pageStart !== undefined) state["jsonl_page_start"] = pageStart;
-    if (entry.raw_fallback !== undefined) {
-      state["jsonl_raw_fallback"] = entry.raw_fallback;
-    }
-    if (entry.open_turn !== undefined) {
-      state["jsonl_open_turn"] = entry.open_turn;
-    }
-    // Only a stored event moves this; every other checkpoint keeps it.
-    const lastTimestamp =
-      entry.last_timestamp ?? offsetMap.get(path)?.last_timestamp;
-    if (lastTimestamp !== undefined)
-      state["jsonl_last_timestamp"] = lastTimestamp;
-    await storage.upsertCaptureCheckpoint({
-      extractor: CODEX_CHECKPOINT_NAMESPACE,
-      resource: path,
-      position: entry.offset,
-      ...(entry.turn_index >= 0 ? { ordinal: entry.turn_index } : {}),
-      state,
-      updated_at: new Date().toISOString(),
-    });
-    const cached: OffsetEntry = { ...entry, source };
-    if (lastTimestamp !== undefined) cached.last_timestamp = lastTimestamp;
-    if (pageStart !== undefined) cached.page_start = pageStart;
-    else delete cached.page_start;
-    if (inflightSource !== undefined) cached.inflight_source = inflightSource;
-    else delete cached.inflight_source;
-    offsetMap.set(path, cached);
-  }
-
-  async function rewindChangedRead(
-    path: string,
-    durableEntry: OffsetEntry,
-    sourceAtDurableEntry: JsonlSourceInspection,
-    discontinuity: Exclude<ReturnType<typeof classifyJsonlDiscontinuity>, null>,
-    changedInspection: JsonlSourceInspection,
-    retryAtDurableBoundary: boolean,
-  ): Promise<void> {
-    if (sourceAtDurableEntry.boundary_offset !== durableEntry.offset) {
-      throw new Error("latest durable JSONL proof does not match its entry");
-    }
-    const boundedPageStart =
-      !retryAtDurableBoundary &&
-      discontinuity === "page_rewritten" &&
-      durableEntry.page_start !== undefined &&
-      changedInspection.size >= durableEntry.page_start.offset
-        ? durableEntry.page_start
-        : undefined;
-    const retryOffset = retryAtDurableBoundary
-      ? durableEntry.offset
-      : (boundedPageStart?.offset ?? 0);
-    const current = retryAtDurableBoundary
-      ? changedInspection
-      : await inspectJsonlSource(path, retryOffset);
-    if (current.boundary_offset !== retryOffset) {
-      throw new Error("JSONL recovery proof does not match its retry offset");
-    }
-    const generation = (durableEntry.source?.generation ?? 0) + 1;
-    if (!Number.isSafeInteger(generation)) {
-      throw new RangeError(
-        "JSONL source generation exceeds safe integer range",
-      );
-    }
-    const retry: OffsetEntry = {
-      offset: retryOffset,
-      turn_index: retryAtDurableBoundary
-        ? durableEntry.turn_index
-        : (boundedPageStart?.turn_index ?? durableEntry.turn_index),
-      source: makeJsonlCheckpointSource(current, generation),
-      ...boundaryState(
-        retryAtDurableBoundary ? durableEntry : boundedPageStart,
-      ),
-    };
-    await saveCheckpoint(path, retry, current);
-    log.warn("jsonl_read_retry", {
-      path,
-      retry_offset: retryOffset,
-      generation,
-      classification: discontinuity,
-      durable_boundary: retryAtDurableBoundary,
-    });
-  }
-
-  async function handleJsonlChange(path: string): Promise<void> {
-    const projectIdentityCache = createBoundedResourceCache<{
-      canonicalRoot: string;
-      projectKey: string;
-    }>();
-    const projectIdentityFor = async (observedRoot: string) => {
-      const cached = projectIdentityCache.get(observedRoot);
-      if (cached !== undefined) return cached;
-      const canonicalRoot = await resolveCanonicalRoot(observedRoot);
-      const resolved = {
-        canonicalRoot,
-        projectKey: projectKeyForCanonicalRoot(canonicalRoot),
-      };
-      projectIdentityCache.set(observedRoot, resolved);
-      return resolved;
-    };
-    let cur = await loadCheckpoint(path);
-    const previousOffset = cur.offset;
-    const resumeProof = await inspectJsonlCheckpointProof(
-      path,
-      cur.offset,
-      cur.source,
-      cur.inflight_source,
-    );
-    if (resumeProof.status === "unstable") {
-      throw new JsonlSourceChangedError(path);
-    }
-    let sourceAtResume = resumeProof.inspection;
-    if (resumeProof.status === "changed") {
-      const { discontinuity, retry_at_durable_boundary: retryAtDurable } =
-        resumeProof;
-      const generation = (cur.source?.generation ?? 0) + 1;
-      const boundedPageStart =
-        !retryAtDurable &&
-        discontinuity === "page_rewritten" &&
-        cur.page_start !== undefined &&
-        sourceAtResume.size >= cur.page_start.offset
-          ? cur.page_start
-          : undefined;
-      const resetOffset = retryAtDurable
-        ? cur.offset
-        : (boundedPageStart?.offset ?? 0);
-      sourceAtResume = retryAtDurable
-        ? resumeProof.inspection
-        : await inspectJsonlSource(path, resetOffset);
-      const reset: OffsetEntry = {
-        offset: resetOffset,
-        turn_index: retryAtDurable
-          ? cur.turn_index
-          : (boundedPageStart?.turn_index ?? cur.turn_index),
-        source: makeJsonlCheckpointSource(sourceAtResume, generation),
-        ...boundaryState(retryAtDurable ? cur : boundedPageStart),
-      };
-      cur = reset;
-      // A replaced/truncated source rewinds to zero. A mismatch confined to
-      // the persisted bounded page rewinds only to that page's durable start.
-      await saveCheckpoint(path, cur, sourceAtResume);
-      log.warn("jsonl_source_reset", {
-        path,
-        classification: discontinuity,
-        previous_offset: previousOffset,
-        current_size: sourceAtResume.size,
-        reset_offset: resetOffset,
-        generation,
-        durable_boundary: retryAtDurable,
-      });
-    }
-    cur = await backfillLegacyCodexLineage(path, cur);
-    // Keep the catch path aligned with the checkpoint that actually reached
-    // storage. A snapshot wrapper can reject during its post-operation check
-    // after saveCheckpoint has already committed, so `cur` is not necessarily
-    // the latest durable boundary by the time control reaches the catch.
-    let latestDurableEntry = cur;
-    let latestDurableInspection = sourceAtResume;
-    const extractInput: ExtractCodexInput = {};
-    if (cur.cwd !== undefined) extractInput.lastKnownCwd = cur.cwd;
-    if (cur.git !== undefined) extractInput.lastKnownGit = cur.git;
-    if (cur.codex !== undefined) extractInput.lastKnownCodex = cur.codex;
-    if (cur.open_turn !== undefined) extractInput.open = cur.open_turn;
-    if (cur.raw_fallback !== undefined) extractInput.inRawRecord = true;
-    // A checkpoint that still names an inflight page was interrupted while
-    // storing it; replay that exact page so every segment gets its old key.
-    const replayThrough = cur.inflight_source?.page_through_offset;
-    if (replayThrough !== undefined && replayThrough > cur.offset) {
-      extractInput.replayThrough = replayThrough;
-    }
-    const {
-      turns,
-      newOffset,
-      cwd: passCwd,
-      git: passGit,
-      codex: passCodex,
-      readSnapshot,
-      open,
-      rawRecord,
-    } = await extractCodexTurns(path, cur.offset, extractInput);
-    try {
-      await assertJsonlSourceSnapshotCurrent(path, sourceAtResume);
-      const pageStart =
-        readSnapshot === undefined ? cur.page_start : codexPageStart(cur);
-      const inflightInspection =
-        readSnapshot === undefined
-          ? undefined
-          : readSnapshot.sourceAt(cur.offset, readSnapshot.through_offset);
-      const durableStartInspection =
-        readSnapshot === undefined
-          ? undefined
-          : readSnapshot.sourceAt(cur.offset);
-      if (readSnapshot !== undefined) {
-        await assertJsonlReadSnapshotCurrent(path, readSnapshot);
-        await withJsonlReadSnapshot(path, readSnapshot, async () => {
-          await saveCheckpoint(
-            path,
-            cur,
-            durableStartInspection!,
-            pageStart,
-            inflightInspection,
-          );
-          latestDurableEntry = offsetMap.get(path) ?? cur;
-          latestDurableInspection = durableStartInspection!;
-        });
-      }
-      if (readSnapshot !== undefined && rawRecord !== undefined) {
-        await storeOversizedRecordPage({
-          path,
-          snapshot: readSnapshot,
-          record: rawRecord,
-          fallback: cur.raw_fallback,
-          generation: cur.source?.generation ?? 0,
-          namespace: CODEX_CHECKPOINT_NAMESPACE,
-          extractor: "codex",
-          storage,
-          policy: capturePolicy,
-          log,
-          save: async (inspection, fallback) => {
-            const entry: OffsetEntry = {
-              ...cur,
-              offset: inspection.boundary_offset,
-            };
-            if (fallback !== undefined) entry.raw_fallback = fallback;
-            else delete entry.raw_fallback;
-            await saveCheckpoint(path, entry, inspection, pageStart);
-            latestDurableEntry = offsetMap.get(path) ?? entry;
-            latestDurableInspection = inspection;
-          },
-        });
-        return;
-      }
-      let nextTurnIndex = cur.turn_index + 1;
-      let lastTimestamp = cur.last_timestamp;
-      for (const turn of turns) {
-        const turnSnapshot = readSnapshot?.rangeAt(
-          readSnapshot.first_offset,
-          turn.byte_offset,
-        );
-        const metadata: Record<string, unknown> = {
-          session_id: turn.session_id,
-          turn_index: nextTurnIndex,
-          mtime: turn.mtime,
-          byte_offset: turn.byte_offset,
-        };
-        if (turn.logical_turn_id !== undefined)
-          metadata["logical_turn_id"] = turn.logical_turn_id;
-        if (turn.occurred_at !== undefined)
-          metadata["occurred_at"] = turn.occurred_at;
-        if (turn.observed_at !== undefined)
-          metadata["observed_at"] = turn.observed_at;
-        if (turn.observation_kind !== undefined)
-          metadata["observation_kind"] = turn.observation_kind;
-        if (turn.initiator !== undefined)
-          metadata["initiator"] = turn.initiator;
-        if (turn.had_tool_use) metadata["had_tool_use"] = true;
-        if (turn.cwd !== undefined) {
-          metadata["cwd"] = turn.cwd;
-          metadata["repo_root"] = turn.cwd;
-          const projectIdentity = await projectIdentityFor(turn.cwd);
-          metadata["canonical_root"] = projectIdentity.canonicalRoot;
-          metadata["project_key"] = projectIdentity.projectKey;
-        }
-        if (turn.git !== undefined) metadata["git"] = turn.git;
-        if (turn.codex !== undefined) {
-          metadata["codex"] = turn.codex;
-          for (const key of [
-            "thread_id",
-            "root_thread_id",
-            "parent_thread_id",
-            "forked_from_id",
-            "thread_kind",
-            "agent_path",
-            "agent_depth",
-            "agent_nickname",
-            "history_mode",
-          ] as const) {
-            const value = turn.codex[key];
-            if (value !== undefined) metadata[key] = value;
-          }
-        }
-        if (turn.tool_calls !== undefined)
-          metadata["tool_calls"] = turn.tool_calls;
-        if (turn.tool_call_total !== undefined)
-          metadata["tool_call_total"] = turn.tool_call_total;
-        if (turn.tool_calls_truncated !== undefined)
-          metadata["tool_calls_truncated"] = turn.tool_calls_truncated;
-        if (turn.files_referenced !== undefined)
-          metadata["files_referenced"] = turn.files_referenced;
-        if (turn.thinking !== undefined) metadata["thinking"] = turn.thinking;
-        const gitState =
-          (await probeGitState(turn.cwd, turn.timestamp)) ??
-          gitStateFromCodexGit(turn.git, turn.timestamp);
-        if (gitState !== undefined) metadata["git_state"] = gitState;
-        const dedupeParts: (string | number)[] = [
-          path,
-          turn.session_id,
-          turn.byte_offset,
-        ];
-        if ((cur.source?.generation ?? 0) > 0) {
-          dedupeParts.push(`source-generation:${cur.source!.generation}`);
-          metadata["source_generation"] = cur.source!.generation;
-        }
-        // Parts of one record share its segment's end offset.
-        if (turn.parts_after !== undefined) {
-          dedupeParts.push(`parts-after:${turn.parts_after}`);
-          metadata["parts_after"] = turn.parts_after;
-        }
-        lastTimestamp = nextEventTimestamp(turn.timestamp, lastTimestamp);
-        const candidate = {
-          source: `fs:${path}`,
-          timestamp: lastTimestamp,
-          content: `USER: ${turn.user_message}\n\nASSISTANT: ${turn.assistant_message}`,
-          metadata,
-          dedupe_key: captureDedupeKey("codex", dedupeParts),
-        };
-        log.info("candidate", {
-          session_id: turn.session_id,
-          turn_index: nextTurnIndex,
-        });
-        const appendCandidate = () =>
-          processExtractorCandidate(candidate, storage, capturePolicy);
-        const result =
-          turnSnapshot === undefined
-            ? await appendCandidate()
-            : await withJsonlReadSnapshot(path, turnSnapshot, appendCandidate);
-        if (result.accepted) {
-          nextTurnIndex += 1;
-        } else {
-          log.warn("candidate_rejected", { reason: result.reason, path });
-        }
-        // Checkpoint each processed turn so a later mid-batch failure resumes
-        // after durable work instead of replaying the whole batch. A segment
-        // is durable once its last part is.
-        if (turn.parts_after !== undefined) continue;
-        const checkpoint: OffsetEntry = {
-          offset: turn.byte_offset,
-          turn_index: nextTurnIndex - 1,
-          last_timestamp: lastTimestamp,
-        };
-        if (cur.source !== undefined) checkpoint.source = cur.source;
-        // A segment of a still-open turn ends at the page's end, where the
-        // session state is the pass's latest, not the turn's opening state.
-        const endsOpen =
-          turn.open !== undefined && turn.byte_offset === newOffset;
-        const cpCwd = (endsOpen ? passCwd : undefined) ?? turn.cwd ?? cur.cwd;
-        const cpGit = (endsOpen ? passGit : undefined) ?? turn.git ?? cur.git;
-        const cpCodex =
-          (endsOpen ? passCodex : undefined) ?? turn.codex ?? cur.codex;
-        if (cpCwd !== undefined) checkpoint.cwd = cpCwd;
-        if (cpGit !== undefined) checkpoint.git = cpGit;
-        if (cpCodex !== undefined) checkpoint.codex = cpCodex;
-        if (turn.open !== undefined) checkpoint.open_turn = turn.open;
-        const turnInspection =
-          readSnapshot?.sourceAt(turn.byte_offset) ?? sourceAtResume;
-        const persistTurn = async () => {
-          await saveCheckpoint(
-            path,
-            checkpoint,
-            turnInspection,
-            pageStart,
-            inflightInspection,
-          );
-          latestDurableEntry = offsetMap.get(path) ?? checkpoint;
-          latestDurableInspection = turnInspection;
-        };
-        if (turnSnapshot === undefined) {
-          await persistTurn();
-        } else {
-          await withJsonlReadSnapshot(path, turnSnapshot, persistTurn);
-        }
-      }
-      const nextCwd = passCwd ?? cur.cwd;
-      const nextGit = passGit ?? cur.git;
-      const nextCodex = passCodex ?? cur.codex;
-      const next: OffsetEntry = {
-        offset: newOffset,
-        turn_index: nextTurnIndex - 1,
-      };
-      if (cur.source !== undefined) next.source = cur.source;
-      if (nextCwd !== undefined) next.cwd = nextCwd;
-      if (nextGit !== undefined) next.git = nextGit;
-      if (nextCodex !== undefined) next.codex = nextCodex;
-      if (cur.raw_fallback !== undefined) {
-        next.raw_fallback = cur.raw_fallback;
-      }
-      if (open !== undefined) next.open_turn = open;
-      await assertJsonlSourceSnapshotCurrent(path, sourceAtResume);
-      const pageInspection =
-        readSnapshot?.sourceAt(newOffset) ?? sourceAtResume;
-      const persistPage = async () => {
-        await saveCheckpoint(path, next, pageInspection, pageStart);
-        latestDurableEntry = offsetMap.get(path) ?? next;
-        latestDurableInspection = pageInspection;
-      };
-      if (readSnapshot === undefined) {
-        await persistPage();
-      } else {
-        await withJsonlReadSnapshot(path, readSnapshot, persistPage);
-      }
-      await assertJsonlSourceSnapshotCurrent(path, sourceAtResume);
-    } catch (err) {
-      if (!(err instanceof JsonlSourceChangedError)) throw err;
-      const recoveryProof = await inspectJsonlCheckpointProof(
-        path,
-        latestDurableEntry.offset,
-        latestDurableEntry.source,
-        latestDurableEntry.inflight_source,
-      );
-      // A settled append beyond the page is current, while a proof that raced
-      // a writer is unstable. Neither may mutate the generation/checkpoint;
-      // the serialized queue will retry under the existing deterministic key.
-      if (recoveryProof.status !== "changed") throw err;
-      await rewindChangedRead(
-        path,
-        latestDurableEntry,
-        latestDurableInspection,
-        recoveryProof.discontinuity,
-        recoveryProof.inspection,
-        recoveryProof.retry_at_durable_boundary,
-      );
-      throw err;
-    }
-  }
-
-  const handle = await wireJsonlExtractor({
-    prefix: sessionsPrefix,
-    offsetMap,
-    handle: handleJsonlChange,
-    getPersistedOffset: async (path) => (await loadCheckpoint(path)).offset,
-    isCheckpointCurrent: async (path) => {
-      const checkpoint = await loadCheckpoint(path);
-      if (checkpoint.source === undefined) return false;
-      const proof = await inspectJsonlCheckpointProof(
-        path,
-        checkpoint.offset,
-        checkpoint.source,
-        checkpoint.inflight_source,
-      );
-      return proof.status === "current";
-    },
-    log,
-  });
-  log.info("started", { sessionsPrefix });
-  return {
-    initialCatchUp: handle.initialCatchUp,
-    getHealth: handle.getHealth,
-    stop: async () => {
-      await handle.stop();
-      log.info("stopped", {});
-    },
-    probeFreshness: handle.probeFreshness,
-  };
+  return startJsonlExtractor(
+    storage,
+    codex,
+    options.sessionsPrefix ?? DEFAULT_SESSIONS_PREFIX,
+  );
 }

@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { CaptureEvent, Storage } from '../../src/storage/interface.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import type { CaptureEvent } from '../../src/storage/interface.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 
 function eventInput(overrides: Partial<Omit<CaptureEvent, 'id'>> = {}): Omit<CaptureEvent, 'id'> {
@@ -12,34 +11,17 @@ function eventInput(overrides: Partial<Omit<CaptureEvent, 'id'>> = {}): Omit<Cap
   };
 }
 
-// Conformance suite: the SAME table of source / source_prefix cases runs
-// against BOTH storage adapters. MemoryStorage's normalization semantics
-// (src/storage/source-match.ts — backslash→slash, trailing-slash strip,
-// Windows case-folding, component-boundary prefix matching) ARE the
-// contract; SqliteStorage must produce identical results, not raw
-// `source = ?` / ASCII-case-insensitive `LIKE prefix%` results.
-const backends = [
-  { name: 'MemoryStorage', create: (): Storage => new MemoryStorage() },
-  { name: 'SqliteStorage', create: (): Storage => new SqliteStorage(':memory:') },
-];
-
-describe.each(backends)('source matching conformance — $name', ({ create }) => {
-  let store: Storage;
+describe('source matching', () => {
+  let store: SqliteStorage;
 
   beforeEach(() => {
-    store = create();
+    store = new SqliteStorage(':memory:');
   });
 
   afterEach(() => {
-    if (store instanceof SqliteStorage) store.close();
+    store.close();
   });
 
-  // 101-retro r2 codex MED refutation pin: `source` + `source_prefix`
-  // together is structurally impossible — every adapter throws before any
-  // predicate is built, so the "prefix branch overwrites the exact-source
-  // predicate" scenario cannot be reached. This case makes the contract
-  // visible in the conformance table (the guard sits above the diff hunks
-  // a packet-only reviewer sees).
   it('rejects source + source_prefix together (mutually exclusive by contract)', async () => {
     await store.append(eventInput({ source: 'fs:/a/b/c.jsonl' }));
     await expect(
@@ -52,7 +34,7 @@ describe.each(backends)('source matching conformance — $name', ({ create }) =>
       await store.append(
         eventInput({ source: 'C:\\Users\\me\\.codex\\sessions\\a.jsonl', content: 'win-row' }),
       );
-      const r = await store.query({ source_prefix: 'C:/Users/me/.codex/sessions/' });
+      const r = (await store.query({ source_prefix: 'C:/Users/me/.codex/sessions/' })).events;
       expect(r.map((e) => e.content)).toEqual(['win-row']);
     });
 
@@ -60,7 +42,7 @@ describe.each(backends)('source matching conformance — $name', ({ create }) =>
       await store.append(
         eventInput({ source: 'C:\\Users\\me\\.codex\\sessions\\a.jsonl', content: 'win-row' }),
       );
-      const r = await store.query({ source: 'C:/Users/me/.codex/sessions/a.jsonl' });
+      const r = (await store.query({ source: 'C:/Users/me/.codex/sessions/a.jsonl' })).events;
       expect(r.map((e) => e.content)).toEqual(['win-row']);
     });
 
@@ -68,13 +50,13 @@ describe.each(backends)('source matching conformance — $name', ({ create }) =>
       await store.append(
         eventInput({ source: 'C:\\DEV\\Project_echo\\notes.md', content: 'case-row' }),
       );
-      const r = await store.query({ source_prefix: 'c:/dev/project_echo' });
+      const r = (await store.query({ source_prefix: 'c:/dev/project_echo' })).events;
       expect(r.map((e) => e.content)).toEqual(['case-row']);
     });
   });
 
-  describe('source-family candidates', () => {
-    it('keeps the finite app-family vocabulary aligned across adapters', async () => {
+  describe('rows of one app', () => {
+    it('tells every historical app by its source', async () => {
       const cases = [
         ['cursor', 'fs:/home/Library/Application Support/Cursor/session.jsonl'],
         ['claude_code', 'fs:/home/.claude/projects/session.jsonl'],
@@ -92,32 +74,29 @@ describe.each(backends)('source matching conformance — $name', ({ create }) =>
         );
       }
       for (const [family] of cases) {
-        expect((await store.query({ source_family: family })).map((e) => e.content)).toEqual([
+        expect(((await store.query({ source_app: family })).events).map((e) => e.content)).toEqual([
           family,
         ]);
       }
     });
 
-    it('classifies a backslash-stored app source without changing prefix authority', async () => {
+    it('classifies a backslash-stored app source', async () => {
       await store.append(
         eventInput({
           source: 'fs:C:\\Users\\me\\.codex\\sessions\\a.jsonl',
           content: 'windows-codex',
         }),
       );
-      const r = await store.query({
-        source_family: 'codex',
-        source_prefix: 'fs:C:/Users/me/.codex/sessions',
-      });
+      const r = (await store.query({ source_app: 'codex' })).events;
       expect(r.map((e) => e.content)).toEqual(['windows-codex']);
     });
 
-    it('keeps the canonical prefix authoritative over same-family candidates', async () => {
+    it('finds an app in every home directory, and narrows to one with a prefix', async () => {
       await store.append(
         eventInput({
           source: 'fs:/other-home/.codex/sessions/newer.jsonl',
           timestamp: '2026-04-30T12:01:00.000Z',
-          content: 'wrong-home',
+          content: 'other-home',
         }),
       );
       await store.append(
@@ -126,26 +105,64 @@ describe.each(backends)('source matching conformance — $name', ({ create }) =>
           content: 'wanted-home',
         }),
       );
-      const r = await store.query({
-        source_family: 'codex',
+      expect(((await store.query({ source_app: 'codex' })).events).map((e) => e.content)).toEqual([
+        'other-home',
+        'wanted-home',
+      ]);
+      const r = (await store.query({
+        source_app: 'codex',
         source_prefix: 'fs:/current-home/.codex/sessions',
-      });
+      })).events;
       expect(r.map((e) => e.content)).toEqual(['wanted-home']);
     });
 
-    it('allows synthetic paths to belong to every embedded app family', async () => {
+    it('gives a path that names two apps to one of them', async () => {
       await store.append(
         eventInput({
           source: 'fs:/home/.codex/sessions/nested/.claude/projects/a.jsonl',
           content: 'overlapping-markers',
         }),
       );
-      expect((await store.query({ source_family: 'codex' })).map((e) => e.content)).toEqual([
+      expect((await store.query({ source_app: 'codex' })).events).toEqual([]);
+      expect(((await store.query({ source_app: 'claude_code' })).events).map((e) => e.content)).toEqual([
         'overlapping-markers',
       ]);
-      expect((await store.query({ source_family: 'claude_code' })).map((e) => e.content)).toEqual([
-        'overlapping-markers',
+    });
+
+    it('goes by the app capture recorded, whatever the path says', async () => {
+      await store.append(
+        eventInput({
+          source: 'fs:/data/sessions/a.jsonl',
+          content: 'relocated',
+          metadata: { source_app: 'codex' },
+        }),
+      );
+      await store.append(
+        eventInput({
+          source: 'fs:/home/.claude/projects/b.jsonl',
+          timestamp: '2026-04-30T12:01:00.000Z',
+          content: 'recorded-wins',
+          metadata: { source_app: 'a_new_provider' },
+        }),
+      );
+      await store.append(
+        eventInput({
+          source: 'fs:/home/.claude/projects/c.jsonl',
+          timestamp: '2026-04-30T12:02:00.000Z',
+          content: 'unusable-stamp',
+          metadata: { source_app: 7 },
+        }),
+      );
+      expect(((await store.query({ source_app: 'codex' })).events).map((e) => e.content)).toEqual([
+        'relocated',
       ]);
+      expect(((await store.query({ source_app: 'a_new_provider' })).events).map((e) => e.content)).toEqual([
+        'recorded-wins',
+      ]);
+      expect(((await store.query({ source_app: 'claude_code' })).events).map((e) => e.content)).toEqual([
+        'unusable-stamp',
+      ]);
+      expect((await store.query({ source_app: 'unheard_of' })).events).toEqual([]);
     });
   });
 
@@ -159,7 +176,7 @@ describe.each(backends)('source matching conformance — $name', ({ create }) =>
           content: 'child',
         }),
       );
-      const r = await store.query({ source_prefix: 'fs:/a/b' });
+      const r = (await store.query({ source_prefix: 'fs:/a/b' })).events;
       expect(r.map((e) => e.content)).toEqual(['child']);
     });
   });
@@ -167,14 +184,14 @@ describe.each(backends)('source matching conformance — $name', ({ create }) =>
   describe('case sensitivity for non-path-like prefixes (divergence class: ASCII-insensitive LIKE)', () => {
     it('source_prefix "GIT:" does NOT match a "git:..." source', async () => {
       await store.append(eventInput({ source: 'git:repo-events', content: 'git-row' }));
-      expect(await store.query({ source_prefix: 'GIT:' })).toHaveLength(0);
+      expect((await store.query({ source_prefix: 'GIT:' })).events).toHaveLength(0);
     });
   });
 
   describe('trailing-slash equality (divergence class: raw source = ?)', () => {
     it('a trailing-slash-stored path-like source matches the slashless exact source', async () => {
       await store.append(eventInput({ source: 'fs:/repo/dir/', content: 'dir-row' }));
-      const r = await store.query({ source: 'fs:/repo/dir' });
+      const r = (await store.query({ source: 'fs:/repo/dir' })).events;
       expect(r.map((e) => e.content)).toEqual(['dir-row']);
     });
   });
@@ -201,20 +218,20 @@ describe.each(backends)('source matching conformance — $name', ({ create }) =>
           content: 'two',
         }),
       );
-      const r = await store.query({ source_prefix: 'fs:/a/b', limit: 2 });
+      const r = (await store.query({ source_prefix: 'fs:/a/b', limit: 2 })).events;
       expect(r.map((e) => e.content)).toEqual(['two', 'one']);
     });
   });
 
-  describe('canonical inputs (regression anchors — already pass on both adapters)', () => {
+  describe('canonical inputs', () => {
     it('exact non-path-like source match stays exact', async () => {
       await store.append(eventInput({ source: 'fs:cursor', content: 'cur' }));
       await store.append(
         eventInput({ source: 'api:github', timestamp: '2026-04-30T12:01:00.000Z', content: 'gh' }),
       );
-      const r = await store.query({ source: 'fs:cursor' });
+      const r = (await store.query({ source: 'fs:cursor' })).events;
       expect(r.map((e) => e.content)).toEqual(['cur']);
-      expect(await store.query({ source: 'api:slack' })).toHaveLength(0);
+      expect((await store.query({ source: 'api:slack' })).events).toHaveLength(0);
     });
 
     it('non-path-like scheme prefix "coord:" matches coord atoms case-sensitively', async () => {
@@ -222,7 +239,7 @@ describe.each(backends)('source matching conformance — $name', ({ create }) =>
       await store.append(
         eventInput({ source: 'git:repo', timestamp: '2026-04-30T12:01:00.000Z', content: 'other' }),
       );
-      const r = await store.query({ source_prefix: 'coord:' });
+      const r = (await store.query({ source_prefix: 'coord:' })).events;
       expect(r.map((e) => e.content)).toEqual(['coord-row']);
     });
 
@@ -233,7 +250,7 @@ describe.each(backends)('source matching conformance — $name', ({ create }) =>
           content: 'session-row',
         }),
       );
-      const r = await store.query({ source_prefix: 'fs:/Users/zhen/.claude/' });
+      const r = (await store.query({ source_prefix: 'fs:/Users/zhen/.claude/' })).events;
       expect(r.map((e) => e.content)).toEqual(['session-row']);
     });
   });

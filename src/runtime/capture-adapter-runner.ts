@@ -39,7 +39,7 @@ export function createCaptureAdapterRunner(
       started = true;
       let startupUnhealthy = false;
       for (const registration of registrations) {
-        const componentId = registration.component_id;
+        const componentId = registration.app;
         if (!registration.enabled) {
           health.setComponent(componentId, 'healthy', 'disabled');
           continue;
@@ -69,13 +69,13 @@ export function createCaptureAdapterRunner(
     observe(snapshot) {
       let observedStatus = snapshot.status;
       for (const registration of registrations) {
-        const adapter = handles.get(registration.component_id)?.getHealth();
+        const adapter = handles.get(registration.app)?.getHealth();
         if (adapter === undefined) continue;
         const componentStatus = observedComponentStatus(
           adapter,
           snapshot.status,
         );
-        snapshot.components[registration.component_id] = {
+        snapshot.components[registration.app] = {
           status: componentStatus,
           updated_at: new Date().toISOString(),
           ...(adapter.lastError !== null ? { message: adapter.lastError } : {}),
@@ -108,12 +108,12 @@ export function createCaptureAdapterRunner(
       if (stopped) return;
       stopped = true;
       for (const registration of [...registrations].reverse()) {
-        const handle = handles.get(registration.component_id);
+        const handle = handles.get(registration.app);
         if (handle === undefined) continue;
         try {
           await handle.stop();
         } catch (error) {
-          options.onStopError?.(registration.component_id, error);
+          options.onStopError?.(registration.app, error);
         }
       }
     },

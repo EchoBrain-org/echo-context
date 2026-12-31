@@ -1,24 +1,7 @@
-import { renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
-// 067 — Graceful-shutdown forensic artifact contract.
-//
-// `flushRecentMcpCallLog(path, now?)` writes the current ring snapshot as
-// JSONL to `path` during daemon shutdown, rewriting any still-`pending`
-// entry in place to `killed_during_shutdown` with `duration_ms` measured
-// from the entry's `ts` to the flush time. The write is atomic via
-// tmp-then-rename (POSIX `rename(2)`): a consumer reading the path sees
-// either the prior complete file or the new complete file, never a
-// truncated mid-write artifact.
-//
-// Accepted contract gap: non-graceful death (SIGKILL, OOM, panic before
-// the hook runs, host power loss) provides no execution window for the
-// flush, so the dying ring is lost. A write-on-every-call shadow log is
-// the only mechanism that could close that gap; deferred until ops
-// evidence justifies the latency and surface area.
-
-export type RecentMcpCallStatus = 'pending' | 'ok' | 'error' | 'killed_during_shutdown';
+export type RecentMcpCallStatus = 'pending' | 'ok' | 'error';
 
 export interface RecentMcpCall {
   ts: number;
@@ -134,37 +117,6 @@ export function resetRecentMcpCallLogForTests(): void {
   nextCallId = 1;
 }
 
-export function flushRecentMcpCallLog(path: string, now = Date.now()): void {
-  for (const entry of calls) {
-    if (entry.status !== 'pending') continue;
-    entry.status = 'killed_during_shutdown';
-    entry.duration_ms = Math.max(0, now - entry.ts);
-  }
-  const body =
-    calls.length === 0
-      ? ''
-      : calls.map((entry) => JSON.stringify(publicClone(entry))).join('\n') + '\n';
-  // writeFileSync is intentional: shutdown may drain the event loop the
-  // instant the hook returns, so an async write could be aborted mid-flight.
-  // Atomicity is via tmp-then-rename: POSIX rename(2) is atomic, so any
-  // consumer reading `path` sees either the prior complete file or the new
-  // complete file, never a truncated mid-write artifact.
-  const tmp = path + '.tmp';
-  try {
-    writeFileSync(tmp, body);
-    renameSync(tmp, path);
-  } catch (err) {
-    try {
-      unlinkSync(tmp);
-    } catch {
-      // Best-effort cleanup: leaking the tmp file is acceptable, destroying
-      // the prior breadcrumb is not. ENOENT here is expected when the
-      // failure happened before tmp was created.
-    }
-    throw err;
-  }
-}
-
 function publicClone(entry: MutableRecentMcpCall): RecentMcpCall {
   return {
     ts: entry.ts,
@@ -198,16 +150,15 @@ function projectArgs(tool: string, args: unknown): Record<string, unknown> {
         cursor_present: isPresent(obj['cursor']),
         repo_path_present: isPresent(obj['repo_path']),
         metadata_match_key_count: keyCount(obj['metadata_match']),
+        fields_count: arrayLength(obj['fields']),
       };
     case 'find_clusters':
       return {
         ...base,
         since: stringValue(obj['since']),
         until: stringValue(obj['until']),
-        window_hours: numberValue(obj['window_hours']),
         repo_path_present: isPresent(obj['repo_path']),
         group_by: stringValue(obj['group_by']),
-        page_size: numberValue(obj['page_size']),
         representative_limit: numberValue(obj['representative_limit']),
         cursor_present: isPresent(obj['cursor']),
       };
@@ -218,6 +169,7 @@ function projectArgs(tool: string, args: unknown): Record<string, unknown> {
         fields_count: arrayLength(obj['fields']),
         prefer: stringValue(obj['prefer']),
         cursor_present: isPresent(obj['cursor']),
+        offset: numberValue(obj['offset']),
       };
     case 'echo_ping':
       return { ...base, message_length: stringLength(obj['message']) };
@@ -235,41 +187,6 @@ function projectArgs(tool: string, args: unknown): Record<string, unknown> {
         ...base,
         sources_count: arrayLength(obj['sources']),
         repo_path_present: isPresent(obj['repo_path']),
-      };
-    case 'get_role_state':
-      return {
-        ...base,
-        task_id_present: isPresent(obj['task_id']),
-        role: stringValue(obj['role']),
-        ref_present: isPresent(obj['ref']),
-      };
-    case 'list_task_states':
-      return {
-        ...base,
-        role: stringValue(obj['role']),
-        binding_present: isPresent(obj['binding']),
-        stage: stringValue(obj['stage']),
-        ref_present: isPresent(obj['ref']),
-      };
-    case 'coord_emit':
-      return {
-        ...base,
-        event_type: stringValue(obj['event_type']),
-        schema_version: numberValue(obj['schema_version']),
-        subject_role: stringValue(obj['subject_role']),
-        correlation_id_present: isPresent(obj['correlation_id']),
-        tick_run_id_present: isPresent(obj['tick_run_id']),
-        expected_by_present: isPresent(obj['expected_by']),
-        payload_key_count: keyCount(obj['payload']),
-      };
-    case 'coord_status':
-      return base;
-    case 'coord_invoke':
-      return {
-        ...base,
-        role: stringValue(obj['role']),
-        request_path_present: isPresent(obj['request_path']),
-        correlation_id_present: isPresent(obj['correlation_id']),
       };
     default:
       return base;
@@ -295,9 +212,7 @@ function projectResult(tool: string, result: unknown): Record<string, unknown> {
     case 'find_clusters':
       return {
         result_type: 'find_clusters',
-        cluster_count: arrayLength(structured['clusters']),
         group_count: arrayLength(structured['groups']),
-        atom_id_count: nestedArrayTotal(structured['clusters'], 'atom_ids'),
         representative_atom_id_count: nestedArrayTotal(
           structured['groups'],
           'representative_atom_ids',
@@ -340,41 +255,6 @@ function projectResult(tool: string, result: unknown): Record<string, unknown> {
         source_count: objectKeyCount(structured['sources']),
         repo_path_present: isPresent(structured['repo_path']),
         warnings_count: arrayLength(structured['warnings']),
-        content_text_length: contentTextLength,
-      };
-    case 'get_role_state':
-      return {
-        result_type: 'get_role_state',
-        content_text_length: stringLength(structured['content']),
-        source_path_present: isPresent(structured['source_path']),
-        line_count: numberValue(structured['line_count']),
-        ref_present: isPresent(structured['ref']),
-      };
-    case 'list_task_states':
-      return {
-        result_type: 'list_task_states',
-        task_state_count: arrayLength(structured['task_states']),
-        ref_present: isPresent(structured['ref']),
-        content_text_length: contentTextLength,
-      };
-    case 'coord_emit':
-      return {
-        result_type: 'coord_emit',
-        atom_id_present: isPresent(structured['atom_id']),
-        content_text_length: contentTextLength,
-      };
-    case 'coord_status':
-      return {
-        result_type: 'coord_status',
-        role_count: objectKeyCount(structured['roles']),
-        open_deadline_count: arrayLength(structured['open_deadlines']),
-        content_text_length: contentTextLength,
-      };
-    case 'coord_invoke':
-      return {
-        result_type: 'coord_invoke',
-        reviewer_invoked_id_present: isPresent(structured['reviewer_invoked_id']),
-        wrapper_path_present: isPresent(structured['wrapper_path']),
         content_text_length: contentTextLength,
       };
     default:

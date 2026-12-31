@@ -3,10 +3,10 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { homedir } from 'node:os';
 import { afterEach, describe, expect, it } from 'vitest';
 import { startMcpServer, type McpServerHandle } from '../../src/mcp/server.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 
-// The standalone echo-context MCP roster is exactly these six read-only
-// context tools — no coord/product/loop extras, and capture is service-only.
+// The MCP roster is exactly these six read-only context tools; capture is
+// service-only.
 const EXPECTED_TOOLS = [
   'echo_ping',
   'echo_resolve_mru',
@@ -43,13 +43,13 @@ async function withClient<T>(url: string, use: (client: Client) => Promise<T>): 
 
 describe('AC3 — context-only MCP roster', () => {
   it('exposes exactly the six current context tools and no deprecated/product tools', async () => {
-    handle = await startMcpServer(new MemoryStorage(), { port: 0 });
+    handle = await startMcpServer(new TestStorage(), { port: 0 });
     const names = await listToolNames(handle.url);
     expect(names).toEqual(EXPECTED_TOOLS);
   });
 
   it('registers no coord/product/loop tool', async () => {
-    handle = await startMcpServer(new MemoryStorage(), { port: 0 });
+    handle = await startMcpServer(new TestStorage(), { port: 0 });
     const names = await listToolNames(handle.url);
     for (const forbidden of [
       'coord_emit',
@@ -65,7 +65,7 @@ describe('AC3 — context-only MCP roster', () => {
   });
 
   it('executes every current context tool through the live server', async () => {
-    const storage = new MemoryStorage();
+    const storage = new TestStorage();
     const source = `fs:${homedir()}/.codex/sessions/2026/07/21/rollout-current-contract.jsonl`;
     const atomId = await storage.append({
       source,
@@ -129,7 +129,7 @@ describe('AC3 — context-only MCP roster', () => {
   });
 
   it('does not advertise or execute the removed compound retrieval tool', async () => {
-    handle = await startMcpServer(new MemoryStorage(), { port: 0 });
+    handle = await startMcpServer(new TestStorage(), { port: 0 });
     await withClient(handle.url, async (client) => {
       const tools = await client.listTools();
       expect(tools.tools.map((tool) => tool.name)).not.toContain('get_recent_work_context');

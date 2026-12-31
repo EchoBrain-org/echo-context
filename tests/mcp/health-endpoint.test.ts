@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { startMcpServer, type McpServerHandle } from '../../src/mcp/server.js';
 import { HealthTracker, type HealthStatus } from '../../src/runtime/health.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import { TestStorage } from '../fixtures/storage.js';
 
 describe('GET /healthz', () => {
   let handle: McpServerHandle | null = null;
@@ -14,7 +14,7 @@ describe('GET /healthz', () => {
   });
 
   it('is healthy by default for existing in-process callers', async () => {
-    handle = await startMcpServer(new MemoryStorage(), { port: 0 });
+    handle = await startMcpServer(new TestStorage(), { port: 0 });
     const response = await fetch(`${new URL(handle.url).origin}/healthz`);
 
     expect(response.status).toBe(200);
@@ -33,7 +33,7 @@ describe('GET /healthz', () => {
       tracker.setComponent('extractors', status, {
         details: { queueDepth: status === 'catching_up' ? 3 : 0 },
       });
-      handle = await startMcpServer(new MemoryStorage(), {
+      handle = await startMcpServer(new TestStorage(), {
         port: 0,
         healthSnapshotProvider: () => tracker.snapshot(),
       });
@@ -54,7 +54,7 @@ describe('GET /healthz', () => {
 
   it('reflects later transitions from an injected tracker', async () => {
     const tracker = new HealthTracker();
-    handle = await startMcpServer(new MemoryStorage(), {
+    handle = await startMcpServer(new TestStorage(), {
       port: 0,
       healthSnapshotProvider: () => tracker.snapshot(),
     });
@@ -68,7 +68,7 @@ describe('GET /healthz', () => {
   });
 
   it('fails closed when the snapshot provider throws', async () => {
-    handle = await startMcpServer(new MemoryStorage(), {
+    handle = await startMcpServer(new TestStorage(), {
       port: 0,
       healthSnapshotProvider: () => {
         throw new Error('provider failure');
@@ -89,7 +89,7 @@ describe('GET /healthz', () => {
   });
 
   it('allows only GET without changing the MCP route contract', async () => {
-    handle = await startMcpServer(new MemoryStorage(), { port: 0 });
+    handle = await startMcpServer(new TestStorage(), { port: 0 });
     const origin = new URL(handle.url).origin;
 
     const healthPost = await fetch(`${origin}/healthz`, { method: 'POST' });
@@ -102,7 +102,7 @@ describe('GET /healthz', () => {
   });
 
   it('formats the accepted IPv6 loopback host as a valid URL', async () => {
-    handle = await startMcpServer(new MemoryStorage(), { host: '::1', port: 0 });
+    handle = await startMcpServer(new TestStorage(), { host: '::1', port: 0 });
     expect(handle.url).toMatch(/^http:\/\/\[::1\]:\d+\/mcp$/);
     const response = await fetch(`${new URL(handle.url).origin}/healthz`);
     expect(response.status).toBe(200);

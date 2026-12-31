@@ -1,12 +1,10 @@
 #!/usr/bin/env node
 
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildSourceArtifact } from './build-source-artifact.mjs';
-import { verifySourceArtifact } from './verify-source-artifact.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const CANDIDATE_REF = 'refs/echo-ci/candidate';
@@ -55,14 +53,6 @@ function assertToolchain() {
   if (npmVersion !== EXPECTED_NPM) fail(`npm ${npmVersion} differs from ${EXPECTED_NPM}`);
 }
 
-function assertLockfileParity() {
-  const packageLock = readFileSync(join(ROOT, 'package-lock.json'));
-  const shrinkwrap = readFileSync(join(ROOT, 'npm-shrinkwrap.json'));
-  if (!packageLock.equals(shrinkwrap)) {
-    fail('package-lock.json and npm-shrinkwrap.json differ; audited and installed dependency inputs must be identical');
-  }
-}
-
 function candidateRefExists() {
   return run('git', ['show-ref', '--verify', '--quiet', CANDIDATE_REF], {
     capture: true,
@@ -85,36 +75,19 @@ function scanHistory(sourceSha, scratch) {
   }
 }
 
-function verifySourceArtifactFor(sourceSha, scratch) {
-  const result = buildSourceArtifact({
-    cwd: ROOT,
-    sourceSha,
-    out: join(scratch, 'source-artifact'),
-  });
-  verifySourceArtifact({
-    cwd: ROOT,
-    archive: result.archive,
-    checksum: result.checksum,
-    manifest: result.manifest,
-    expectedManifestHash: result.manifestHash,
-  });
-}
-
 export function runCi() {
   if (process.argv.length !== 2) fail('no arguments are accepted');
   const sourceSha = assertCleanBoundary();
   assertToolchain();
-  assertLockfileParity();
 
   const scratch = mkdtempSync(join(tmpdir(), 'echo-context-ci-'));
   try {
     scanHistory(sourceSha, scratch);
     run('npm', ['ci', '--no-audit', '--no-fund']);
-    for (const script of ['typecheck', 'lint', 'test:ci', 'verify:inventory', 'verify:authority']) {
+    for (const script of ['typecheck', 'lint', 'test:ci']) {
       run('npm', ['run', script]);
     }
     run('git', ['fsck', '--full', '--no-dangling']);
-    verifySourceArtifactFor(sourceSha, scratch);
     assertCleanBoundary(sourceSha);
   } finally {
     rmSync(scratch, { recursive: true, force: true });

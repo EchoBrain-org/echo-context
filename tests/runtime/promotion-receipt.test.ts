@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
-  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,15 +14,14 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   PROMOTION_RECEIPT_RELATIVE_PATH,
-  PROMOTION_TREE_MAX_DEPTH,
-  PROMOTION_TREE_MAX_FILE_BYTES,
   digestPromotionInstalledTree,
-  digestRegularFileBounded,
+  digestRegularFile,
   encodePromotionReceipt,
   promotionReceiptDigest,
   verifyPromotionReceipt,
   type PromotionReceipt,
 } from "../../src/runtime/promotion-receipt.js";
+import { programObstacle } from "../../src/runtime/upgrade.js";
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -71,6 +70,9 @@ describe("promotion receipt", () => {
         digest: sha256(JSON.stringify(manifestBody)),
       })}\n`,
     );
+    // A bundled dependency: in the installed tree, not among the package's own files.
+    mkdirSync(join(packageRoot, "node_modules", "dependency"), { recursive: true });
+    writeFileSync(join(packageRoot, "node_modules", "dependency", "index.js"), "export {};\n");
     mkdirSync(join(prefix, "bin"), { recursive: true });
     symlinkSync(
       "../lib/node_modules/echo-context/dist/cli.js",
@@ -84,7 +86,7 @@ describe("promotion receipt", () => {
     const receipt: PromotionReceipt = {
       schemaVersion: 1,
       artifact: realpathSync(artifact),
-      artifactSha256: digestRegularFileBounded(artifact).digest,
+      artifactSha256: digestRegularFile(artifact).digest,
       artifactDigest: sha256(JSON.stringify(manifestBody)),
       sourceCommit: manifestBody.sourceCommit,
       version: manifestBody.packageVersion,
@@ -150,6 +152,100 @@ describe("promotion receipt", () => {
     ).toThrow(/tarball digest/);
   });
 
+  describe("as a start checks it, without the tarball", () => {
+    const atStart = (value: ReturnType<typeof fixture>) => () =>
+      verifyPromotionReceipt({
+        startPath: value.cliPath,
+        expectedArtifactDigest: value.receipt.artifactDigest,
+        expectedPromotionReceiptDigest: value.receiptDigest,
+        tarball: false,
+      });
+
+    it("accepts a release whose tarball was tidied away", () => {
+      const value = fixture();
+      rmSync(value.receipt.artifact);
+      expect(atStart(value)).not.toThrow();
+    });
+
+    it("rejects a changed file of a bundled dependency", () => {
+      const value = fixture();
+      writeFileSync(
+        join(value.packageRoot, "node_modules", "dependency", "index.js"),
+        "export {};;\n",
+      );
+      expect(atStart(value)).toThrow(/installed tree/);
+    });
+  });
+
+  describe("as a return checks the release it goes back to, before it stops anything", () => {
+    /** The plist a release was installed with: its Node, its CLI, its two digests. */
+    const plistOf = (
+      value: ReturnType<typeof fixture>,
+      { databaseId = true, node = process.execPath, receiptDigest = value.receiptDigest } = {},
+    ): string =>
+      `<key>ProgramArguments</key><array><string>${node}</string>` +
+      `<string>${value.receipt.cliPath}</string></array>` +
+      `<key>ECHO_CONTEXT_ARTIFACT_DIGEST</key><string>${value.receipt.artifactDigest}</string>` +
+      `<key>ECHO_CONTEXT_PROMOTION_RECEIPT_DIGEST</key><string>${receiptDigest}</string>` +
+      (databaseId ? `<key>ECHO_CONTEXT_DATABASE_ID</key><string>${"1".repeat(32)}</string>` : "");
+
+    it("finds no obstacle in a release that would start", () => {
+      const value = fixture();
+      expect(programObstacle("label", plistOf(value))).toBeNull();
+    });
+
+    it("names what a stray file in the prefix would make the release refuse", () => {
+      const value = fixture();
+      writeFileSync(join(value.prefix, ".DS_Store"), "x");
+      expect(programObstacle("label", plistOf(value))).toMatch(
+        /would refuse to start: installed tree does not match the promotion receipt/,
+      );
+    });
+
+    it("names a changed file of the package itself", () => {
+      const value = fixture();
+      writeFileSync(value.cliPath, "export {};;\n");
+      expect(programObstacle("label", plistOf(value))).toMatch(
+        /would refuse to start: runtime artifact (size|content) mismatch/,
+      );
+    });
+
+    it("asks for the tarball only of a release that checks it at every start", () => {
+      const value = fixture();
+      rmSync(value.receipt.artifact);
+      expect(programObstacle("label", plistOf(value))).toBeNull();
+      // A release from before the database id.
+      expect(programObstacle("label", plistOf(value, { databaseId: false }))).toMatch(
+        /would refuse to start: .*echo-context-1\.2\.3-test\.1\.tgz/,
+      );
+    });
+
+    it("checks the release against the Node its plist names, not the one running this command", () => {
+      const value = fixture();
+      const node = join(value.prefix, "..", "node");
+      const answers = (version: string): void => {
+        writeFileSync(node, `#!/bin/sh\necho ${version}\n`);
+        chmodSync(node, 0o755);
+      };
+      answers("9.9.9");
+      const bytes = encodePromotionReceipt({
+        ...value.receipt,
+        nodeExecutable: realpathSync(node),
+        nodeVersion: "9.9.9",
+      });
+      writeFileSync(value.receiptPath, bytes);
+      const plist = plistOf(value, { node, receiptDigest: promotionReceiptDigest(bytes) });
+
+      expect(programObstacle("label", plist)).toBeNull();
+      answers("9.9.10");
+      expect(programObstacle("label", plist)).toMatch(/would refuse to start: .*Node version/);
+      // The plist of this process's Node does not fit that receipt.
+      expect(
+        programObstacle("label", plistOf(value, { receiptDigest: promotionReceiptDigest(bytes) })),
+      ).toMatch(/would refuse to start: .*nodeExecutable/);
+    });
+  });
+
   it("rejects unknown receipt fields under a newly supplied byte digest", () => {
     const value = fixture();
     const withUnknownField = Buffer.from(
@@ -180,37 +276,18 @@ describe("promotion receipt", () => {
     ).toThrow(/not canonical/);
   });
 
-  it("enforces per-file and traversal-depth budgets before hashing content", () => {
-    const root = mkdtempSync(join(tmpdir(), "echo-context-tree-budget-"));
+  it("refuses a tree with a link that leads out of it", () => {
+    const root = mkdtempSync(join(tmpdir(), "echo-context-tree-link-"));
     roots.push(root);
-    const oversized = join(root, "oversized.bin");
-    writeFileSync(oversized, "");
-    truncateSync(oversized, PROMOTION_TREE_MAX_FILE_BYTES + 1);
-    expect(() => digestPromotionInstalledTree(root)).toThrow(
-      /file exceeds byte budget/,
-    );
-    rmSync(oversized);
-
     const outsideRoot = mkdtempSync(
       join(tmpdir(), "echo-context-tree-outside-"),
     );
     roots.push(outsideRoot);
     const outside = join(outsideRoot, "outside.txt");
     writeFileSync(outside, "outside tree\n");
-    const escapingLink = join(root, "escaping-link");
-    symlinkSync(outside, escapingLink);
+    symlinkSync(outside, join(root, "escaping-link"));
     expect(() => digestPromotionInstalledTree(root)).toThrow(
       /symlink escapes prefix/,
-    );
-    rmSync(escapingLink);
-
-    let current = root;
-    for (let depth = 0; depth <= PROMOTION_TREE_MAX_DEPTH; depth += 1) {
-      current = join(current, `depth-${depth}`);
-      mkdirSync(current);
-    }
-    expect(() => digestPromotionInstalledTree(root)).toThrow(
-      /depth exceeds budget/,
     );
   });
 });

@@ -552,9 +552,11 @@ describe('beta release manifest and assets', () => {
     const beta11Notes = betaReleaseNotes({ ...manifestFixture(), version: '0.1.0-beta.11' });
     expect(beta11Notes).toContain('## ECHO Context 0.1.0-beta.11 — technical preview');
     expect(beta11Notes).toContain('readable segments of one turn');
-    expect(beta11Notes).toContain(
-      readFileSync(join(ROOT, 'release-notes', '0.1.0-beta.11.md'), 'utf8').trimEnd(),
-    );
+  });
+
+  it('has committed notes for the current package version', () => {
+    const { version } = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as { version: string };
+    expect(readFileSync(join(ROOT, 'release-notes', `${version}.md`), 'utf8').trim()).not.toBe('');
   });
 
   it('treats the reviewed release body as immutable release identity', () => {

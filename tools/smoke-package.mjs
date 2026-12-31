@@ -16,7 +16,8 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { PACKAGE_SMOKE_CAPTURE } from './package-smoke-fixture.mjs';
+import { differencesFromShrinkwrap, pinnedProductionPackages } from './pinned-dependencies.mjs';
+import { PACKAGE_SMOKE_MARKER, PACKAGE_SMOKE_SESSION } from './package-smoke-fixture.mjs';
 
 const artifactArg = process.argv[2];
 if (artifactArg === undefined || artifactArg.startsWith('--')) {
@@ -73,7 +74,7 @@ async function waitForHealth(url, expected) {
         details?.instance_nonce === expected.nonce &&
         details?.artifact_digest === expected.artifactDigest &&
         details?.promotion_receipt_digest === expected.promotionReceiptDigest &&
-        details?.database_digest === expected.databaseDigest
+        details?.database_id === expected.databaseId
       ) {
         return body;
       }
@@ -124,7 +125,6 @@ try {
   for (const required of [
     'package/npm-shrinkwrap.json',
     'package/context-tools.v2.json',
-    'package/schemas/service-api.v1.json',
     'package/skills/using-echo-mcp/SKILL.md',
     'package/skills/using-echo-mcp/agents/openai.yaml',
     'package/tools/dogfooding/journal-client.mjs',
@@ -138,10 +138,33 @@ try {
     throw new Error('artifact contains a dormant product capture surface');
   }
 
+  // npm resolves nothing for a dependency the tarball holds, and applies no
+  // shrinkwrap to one it does not, so every pinned package must be inside.
+  const bundled = new Set(listing.split('\n'));
+  const packedShrinkwrap = join(scratch, 'npm-shrinkwrap.json');
+  writeFileSync(
+    packedShrinkwrap,
+    run('/usr/bin/tar', ['-xzOf', artifact, 'package/npm-shrinkwrap.json'], {
+      maxBuffer: 64 * 1024 * 1024,
+    }),
+  );
+  const unbundled = [...pinnedProductionPackages(packedShrinkwrap)]
+    .filter(([path, entry]) => entry.optional !== true && !bundled.has(`package/${path}/package.json`))
+    .map(([path]) => path);
+  if (unbundled.length > 0) {
+    throw new Error(`artifact does not bundle its pinned dependencies: ${unbundled.join(', ')}`);
+  }
+
   run('npm', ['install', '--global', '--prefix', prefix, artifact]);
   run('npm', ['ls', '--global', '--prefix', prefix, '--omit=dev', '--all']);
 
   const packageRoot = join(prefix, 'lib', 'node_modules', 'echo-context');
+  // What runs is what was pinned and tested: compared against the shrinkwrap
+  // the installed package itself carries.
+  const unpinned = differencesFromShrinkwrap(packageRoot, join(packageRoot, 'npm-shrinkwrap.json'));
+  if (unpinned.length > 0) {
+    throw new Error(`installed dependencies differ from the shrinkwrap:\n  ${unpinned.join('\n  ')}`);
+  }
   const packageJson = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8'));
   const seal = JSON.parse(readFileSync(join(packageRoot, 'context-tools.v2.json'), 'utf8'));
   if (seal.schema !== 'context-tools.v2' || seal.count !== seal.tools.length) {
@@ -164,10 +187,10 @@ try {
 
   const runtimeHome = join(scratch, 'runtime-home');
   const dbPath = join(runtimeHome, 'data', 'context.db');
-  const legacyPath = join(scratch, 'legacy.db');
+  mkdirSync(join(runtimeHome, 'data'), { recursive: true });
   const packageRequire = createRequire(join(packageRoot, 'package.json'));
   const Database = packageRequire('better-sqlite3');
-  const legacy = new Database(legacyPath);
+  const legacy = new Database(dbPath);
   legacy.exec(
     readFileSync(
       join(packageRoot, 'dist', 'storage', 'migrations', '0001_initial.sql'),
@@ -187,22 +210,55 @@ try {
       '{}',
     );
   legacy.close();
-  const migration = await imported.copyDatabaseForContext(legacyPath, dbPath);
-  if (
-    migration.events !== 1 ||
-    migration.integrity !== 'ok' ||
-    JSON.stringify(migration.transformations) !==
-      JSON.stringify(['canonicalize_legacy_timestamps', 'backfill_source_key'])
-  ) {
-    throw new Error(`installed migration report mismatch: ${JSON.stringify(migration)}`);
-  }
-  const copyLineage = imported.readCopyLineage(dbPath);
-  if (
-    copyLineage.sourceEventCount !== 1 ||
-    copyLineage.snapshotLastEventId !== 'legacy-smoke-event'
-  ) {
-    throw new Error(`installed migration lineage mismatch: ${JSON.stringify(copyLineage)}`);
-  }
+  const port = await freePort();
+  const claudeRoot = join(runtimeHome, 'smoke-claude-projects');
+  const claudeProject = join(claudeRoot, 'smoke-project');
+  mkdirSync(claudeProject, { recursive: true });
+  const smokeEnvironment = { ...process.env };
+  delete smokeEnvironment.ECHO_CONTEXT_INSTANCE_NONCE;
+  delete smokeEnvironment.ECHO_CONTEXT_ARTIFACT_DIGEST;
+  delete smokeEnvironment.ECHO_CONTEXT_PROMOTION_RECEIPT_DIGEST;
+  delete smokeEnvironment.ECHO_CONTEXT_DATABASE_ID;
+  daemon = spawn(
+    join(prefix, 'bin', 'echo-context'),
+    [
+      'daemon',
+      'run',
+      '--home',
+      runtimeHome,
+      '--db',
+      dbPath,
+      '--port',
+      String(port),
+      '--no-capture-codex',
+      '--capture-claude',
+      '--claude-projects-dir',
+      claudeRoot,
+    ],
+    {
+      // This is a pre-promotion smoke. Exact identity is enabled only after
+      // the passed receipt exists and can be verified at process startup.
+      env: smokeEnvironment,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    },
+  );
+  daemon.stderr.on('data', (chunk) => {
+    stderr += chunk.toString('utf8');
+    if (Buffer.byteLength(stderr) > 64 * 1024) daemon.kill('SIGKILL');
+  });
+  daemon.once('exit', (code, signal) => {
+    if (code !== null || signal !== null) stderr += `\nexit=${code} signal=${signal}`;
+  });
+  const url = `http://127.0.0.1:${port}`;
+  await waitForHealth(url, {
+    version: packageJson.version,
+    nonce: null,
+    artifactDigest: null,
+    promotionReceiptDigest: null,
+    databaseId: null,
+  });
+
+  // The daemon migrated the database an early release left, in place.
   const migrated = new Database(dbPath, { readonly: true, fileMustExist: true });
   const migratedVersion = migrated.pragma('user_version', { simple: true });
   const expectedMigrationVersion = readdirSync(
@@ -225,97 +281,12 @@ try {
       `installed migration state mismatch: ${JSON.stringify({ migratedVersion, migratedRow, checkpointTable })}`,
     );
   }
-  const port = await freePort();
-  const smokeEnvironment = { ...process.env };
-  delete smokeEnvironment.ECHO_CONTEXT_INSTANCE_NONCE;
-  delete smokeEnvironment.ECHO_CONTEXT_ARTIFACT_DIGEST;
-  delete smokeEnvironment.ECHO_CONTEXT_PROMOTION_RECEIPT_DIGEST;
-  delete smokeEnvironment.ECHO_CONTEXT_DATABASE_DIGEST;
-  daemon = spawn(
-    join(prefix, 'bin', 'echo-context'),
-    [
-      'daemon',
-      'run',
-      '--home',
-      runtimeHome,
-      '--db',
-      dbPath,
-      '--port',
-      String(port),
-      '--no-capture-codex',
-      '--no-capture-claude',
-    ],
-    {
-      // This is a pre-promotion smoke. Exact identity is enabled only after
-      // the passed receipt exists and can be verified at process startup.
-      env: smokeEnvironment,
-      stdio: ['ignore', 'ignore', 'pipe'],
-    },
-  );
-  daemon.stderr.on('data', (chunk) => {
-    stderr += chunk.toString('utf8');
-    if (Buffer.byteLength(stderr) > 64 * 1024) daemon.kill('SIGKILL');
-  });
-  daemon.once('exit', (code, signal) => {
-    if (code !== null || signal !== null) stderr += `\nexit=${code} signal=${signal}`;
-  });
-  const url = `http://127.0.0.1:${port}`;
-  await waitForHealth(url, {
-    version: packageJson.version,
-    nonce: null,
-    artifactDigest: null,
-    promotionReceiptDigest: null,
-    databaseDigest: null,
-  });
 
-  const pingResponse = await fetch(`${url}/v1/ping`, {
-    signal: AbortSignal.timeout(5_000),
-  });
-  if (!pingResponse.ok || (await pingResponse.json()).pong !== true) {
-    throw new Error('installed service API ping failed');
-  }
-  const captureResponse = await fetch(`${url}/v1/capture`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(PACKAGE_SMOKE_CAPTURE),
-    signal: AbortSignal.timeout(5_000),
-  });
-  const captured = await captureResponse.json();
-  if (!captureResponse.ok || typeof captured.id !== 'string') {
-    throw new Error(`installed service capture failed: ${JSON.stringify(captured)}`);
-  }
-  const searchResponse = await fetch(`${url}/v1/search`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ query: PACKAGE_SMOKE_CAPTURE.content, limit: 10 }),
-    signal: AbortSignal.timeout(5_000),
-  });
-  const serviceSearch = await searchResponse.json();
-  if (
-    !searchResponse.ok ||
-    !serviceSearch.matches?.some((match) => match.id === captured.id)
-  ) {
-    throw new Error(`installed service search failed: ${JSON.stringify(serviceSearch)}`);
-  }
-  const clustersResponse = await fetch(`${url}/v1/clusters`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      since: '2026-07-19T00:00:00.000Z',
-      until: '2026-07-21T00:00:00.000Z',
-      format: 'skeleton',
-    }),
-    signal: AbortSignal.timeout(5_000),
-  });
-  const serviceClusters = await clustersResponse.json();
-  if (
-    !clustersResponse.ok ||
-    serviceClusters.schema_version !== 1 ||
-    serviceClusters.tool !== 'get_recent_work_context' ||
-    !Array.isArray(serviceClusters.clusters)
-  ) {
-    throw new Error(`installed service clusters failed: ${JSON.stringify(serviceClusters)}`);
-  }
+  // Written after health is green, so a hit proves live capture into the migrated database.
+  writeFileSync(
+    join(claudeProject, 'smoke.jsonl'),
+    `${PACKAGE_SMOKE_SESSION.map((line) => JSON.stringify(line)).join('\n')}\n`,
+  );
   const initialize = await rpc(url, 'initialize', {
     protocolVersion: '2024-11-05',
     capabilities: {},
@@ -340,21 +311,29 @@ try {
   if (!JSON.stringify(ping).includes('exact-artifact-smoke')) {
     throw new Error('echo_ping tool call failed');
   }
-  const mcpSearch = await rpc(url, 'tools/call', {
-    name: 'search_memories',
-    arguments: { query: PACKAGE_SMOKE_CAPTURE.content, limit: 10 },
-  });
-  if (!JSON.stringify(mcpSearch).includes(captured.id)) {
-    throw new Error('service-captured record was not retrievable through MCP');
+  const captureDeadline = Date.now() + 30_000;
+  for (;;) {
+    const mcpSearch = await rpc(url, 'tools/call', {
+      name: 'search_memories',
+      arguments: { query: PACKAGE_SMOKE_MARKER, limit: 10 },
+    });
+    if (
+      mcpSearch.structuredContent?.matches?.some((match) =>
+        match.content.includes(PACKAGE_SMOKE_MARKER),
+      )
+    ) {
+      break;
+    }
+    if (Date.now() > captureDeadline) {
+      throw new Error('captured session turn was not retrievable through MCP');
+    }
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
   }
 
   await stopDaemon();
-  if (existsSync(join(runtimeHome, 'daemon.pid'))) {
-    throw new Error('daemon PID lock survived clean shutdown');
-  }
   const installedTree = imported.digestPromotionInstalledTree(prefix);
   const artifactPath = realpathSync(artifact);
-  const artifactSha256 = imported.digestRegularFileBounded(artifactPath).digest;
+  const artifactSha256 = imported.digestRegularFile(artifactPath).digest;
   const promotionReceipt = {
     schemaVersion: 1,
     artifact: artifactPath,
@@ -387,10 +366,10 @@ try {
     expectedPromotionReceiptDigest: promotionReceiptDigest,
   });
 
-  // Restart once under the exact launch identity. This proves that the daemon
-  // performs the same receipt/tree/tarball/Node verification before health.
+  // Restart once under the exact launch identity: the daemon verifies the
+  // installed tree against the receipt and checks the database id.
   const exactNonce = randomUUID();
-  const databaseDigest = imported.databaseIdentityDigest(dbPath);
+  const databaseId = imported.readDatabaseId(dbPath);
   stderr = '';
   daemon = spawn(
     join(prefix, 'bin', 'echo-context'),
@@ -404,7 +383,9 @@ try {
       '--port',
       String(port),
       '--no-capture-codex',
-      '--no-capture-claude',
+      '--capture-claude',
+      '--claude-projects-dir',
+      claudeRoot,
     ],
     {
       env: {
@@ -412,7 +393,7 @@ try {
         ECHO_CONTEXT_INSTANCE_NONCE: exactNonce,
         ECHO_CONTEXT_ARTIFACT_DIGEST: verified.digest,
         ECHO_CONTEXT_PROMOTION_RECEIPT_DIGEST: promotionReceiptDigest,
-        ECHO_CONTEXT_DATABASE_DIGEST: databaseDigest,
+        ECHO_CONTEXT_DATABASE_ID: databaseId,
       },
       stdio: ['ignore', 'ignore', 'pipe'],
     },
@@ -429,7 +410,7 @@ try {
     nonce: exactNonce,
     artifactDigest: verified.digest,
     promotionReceiptDigest,
-    databaseDigest,
+    databaseId,
   });
   await stopDaemon();
   process.stdout.write(

@@ -3,64 +3,39 @@ import { normalizeEvent } from '../../../src/context-adapters/normalization.js';
 import { gitFixture } from '../fixtures/git.js';
 
 describe('git adapter', () => {
-  const out = normalizeEvent(gitFixture);
-  if (out === null) throw new Error('expected adapter to match');
-
-  it('source.app=git, surface=commit', () => {
-    expect(out.source.app).toBe('git');
-    expect(out.source.surface).toBe('commit');
+  it('reads a commit as a row of its repository, in no thread', () => {
+    expect(normalizeEvent(gitFixture)).toEqual({
+      id: gitFixture.id,
+      time: { occurred_at: gitFixture.timestamp },
+      source: { app: 'git', raw_pointer: gitFixture.source },
+      provenance: { raw_payload_hash: expect.stringMatching(/^[0-9a-f]{64}$/) },
+      project: {
+        key: 'local:workspace:/Users/dev/Desktop/demo-repo',
+        observed_root: '/Users/dev/Desktop/demo-repo',
+        fallback: true,
+      },
+    });
   });
 
-  it('actors carry the commit author name', () => {
-    expect(out.actors).toEqual([{ role: 'user', name: 'Dev' }]);
+  it('takes the repository from the source of a row that stored no metadata', () => {
+    const { metadata: _metadata, ...bare } = gitFixture;
+    void _metadata;
+    expect(normalizeEvent(bare)?.project?.key).toBe('local:workspace:/Users/dev/Desktop/demo-repo');
   });
 
-  it('action.kind=commit; input is subject+body, output is the diff', () => {
-    expect(out.action.kind).toBe('commit');
-    expect(out.action.input).toContain('refactor: extract reader helper');
-    expect(out.action.input).toContain('Move reader logic into its own module');
-    expect(out.action.output).toContain('diff --git a/src/reader.ts');
-    expect(out.action.output).toContain('+export function read');
-  });
-
-  it('artifacts include repo + commit + branch + every file touched', () => {
-    const ids = out.artifacts.map((a) => a.id);
-    expect(ids).toContain('local:/Users/dev/Desktop/demo-repo');
-    expect(ids).toContain(
-      'local:/Users/dev/Desktop/demo-repo::3aba18ae4163490fb3fdeba9fed60f35c0afd1f5',
-    );
-    expect(ids).toContain('local:/Users/dev/Desktop/demo-repo::main');
-    expect(ids).toContain('local:/Users/dev/Desktop/demo-repo::src/reader.ts');
-    expect(ids).toContain('local:/Users/dev/Desktop/demo-repo::src/index.ts');
-  });
-
-  it('state.delta references the commit artifact and carries shortstat detail', () => {
-    expect(out.state).toBeDefined();
-    const delta = out.state?.delta;
-    if (delta === undefined) throw new Error('expected state.delta');
-    expect(delta.kind).toBe('commit');
-    expect(delta.artifact_id).toBe(
-      'local:/Users/dev/Desktop/demo-repo::3aba18ae4163490fb3fdeba9fed60f35c0afd1f5',
-    );
-    expect(delta.detail).toContain('2 files changed');
-    expect(delta.detail).toContain('+4');
-    expect(delta.detail).toContain('-1');
-  });
-
-  it('context.ambient carries parent_sha + counters', () => {
-    expect(out.context?.ambient?.parent_sha).toBe(
-      '92d3b7e41dde9a28e34df241c1ace7614c906df7',
-    );
-    expect(out.context?.ambient?.files_changed).toBe('2');
-    expect(out.context?.ambient?.additions).toBe('4');
-    expect(out.context?.ambient?.deletions).toBe('1');
-  });
-
-  it('git commits do not carry a conversation', () => {
-    expect(out.conversation).toBeUndefined();
-  });
-
-  it('provenance.extractor_version is git@2', () => {
-    expect(out.provenance.extractor_version).toBe('git@2');
+  it('keeps the project a commit stored over the directory in its source', () => {
+    const stamped = normalizeEvent({
+      ...gitFixture,
+      metadata: {
+        ...gitFixture.metadata,
+        canonical_root: '/Users/dev/Desktop/demo',
+        project_key: 'local:workspace:/Users/dev/Desktop/demo',
+      },
+    });
+    expect(stamped?.project).toEqual({
+      key: 'local:workspace:/Users/dev/Desktop/demo',
+      canonical_root: '/Users/dev/Desktop/demo',
+      observed_root: '/Users/dev/Desktop/demo-repo',
+    });
   });
 });

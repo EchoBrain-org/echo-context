@@ -1,35 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { CaptureEvent, Storage } from '../../src/storage/interface.js';
-import { MemoryStorage } from '../../src/storage/memory.js';
+import type { CaptureEvent } from '../../src/storage/interface.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 
-interface Adapter {
-  name: string;
-  create: () => Storage;
-  close?: (store: Storage) => void;
-}
-
-const ADAPTERS: Adapter[] = [
-  {
-    name: 'MemoryStorage',
-    create: () => new MemoryStorage(),
-  },
-  {
-    name: 'SqliteStorage',
-    create: () => new SqliteStorage(':memory:'),
-    close: (s) => (s as SqliteStorage).close(),
-  },
-];
-
-describe.each(ADAPTERS)('QueryFilter.metadata_match parity ($name)', ({ create, close }) => {
-  let store: Storage;
+describe('QueryFilter.metadata_match', () => {
+  let store: SqliteStorage;
 
   beforeEach(() => {
-    store = create();
+    store = new SqliteStorage(':memory:');
   });
 
   afterEach(() => {
-    close?.(store);
+    store.close();
   });
 
   async function seed(events: ReadonlyArray<Omit<CaptureEvent, 'id'>>): Promise<void> {
@@ -57,7 +38,7 @@ describe.each(ADAPTERS)('QueryFilter.metadata_match parity ($name)', ({ create, 
         metadata: { composer_id: 'COMP-1', session_id: 'S-X' },
       },
     ]);
-    const got = await store.query({ metadata_match: { composer_id: 'COMP-1' } });
+    const got = (await store.query({ metadata_match: { composer_id: 'COMP-1' } })).events;
     expect(got.map((e) => e.content)).toEqual(['C', 'A']);
   });
 
@@ -82,9 +63,9 @@ describe.each(ADAPTERS)('QueryFilter.metadata_match parity ($name)', ({ create, 
         metadata: { composer_id: 'COMP-1', session_id: 'S-X' },
       },
     ]);
-    const got = await store.query({
+    const got = (await store.query({
       metadata_match: { composer_id: 'COMP-1', session_id: 'S-X' },
-    });
+    })).events;
     expect(got.map((e) => e.content)).toEqual(['C']);
   });
 
@@ -106,11 +87,10 @@ describe.each(ADAPTERS)('QueryFilter.metadata_match parity ($name)', ({ create, 
         source: 'fs:cursor',
         timestamp: '2026-05-10T11:00:00.000Z',
         content: 'B',
-        // no metadata
       },
     ]);
-    const baseline = await store.query({});
-    const withEmpty = await store.query({ metadata_match: {} });
+    const baseline = (await store.query({})).events;
+    const withEmpty = (await store.query({ metadata_match: {} })).events;
     expect(withEmpty.map((e) => e.content)).toEqual(baseline.map((e) => e.content));
   });
 
@@ -120,7 +100,6 @@ describe.each(ADAPTERS)('QueryFilter.metadata_match parity ($name)', ({ create, 
         source: 'fs:cursor',
         timestamp: '2026-05-10T10:00:00.000Z',
         content: 'no-md',
-        // no metadata at all
       },
       {
         source: 'fs:cursor',
@@ -129,7 +108,7 @@ describe.each(ADAPTERS)('QueryFilter.metadata_match parity ($name)', ({ create, 
         metadata: { composer_id: 'COMP-X' },
       },
     ]);
-    const got = await store.query({ metadata_match: { composer_id: 'COMP-X' } });
+    const got = (await store.query({ metadata_match: { composer_id: 'COMP-X' } })).events;
     expect(got.map((e) => e.content)).toEqual(['has-md']);
   });
 
@@ -204,10 +183,10 @@ describe.each(ADAPTERS)('QueryFilter.metadata_match parity ($name)', ({ create, 
       },
     ]);
 
-    const got = await store.query({
+    const got = (await store.query({
       project_key: projectKey,
       legacy_project_roots: ['/repo-a/', '/workspace-link'],
-    });
+    })).events;
 
     expect(got.map((event) => event.content)).toEqual([
       'normalized-caller-alias',
@@ -247,19 +226,19 @@ describe.each(ADAPTERS)('QueryFilter.metadata_match parity ($name)', ({ create, 
       ...poisonedRows,
     ]);
 
-    const exact = await store.query({
+    const exact = (await store.query({
       source,
       project_key: projectKey,
       legacy_project_roots: ['/repo-a'],
       limit: 1,
-    });
+    })).events;
     expect(exact.map((event) => event.content)).toEqual(['metadata-less-legacy']);
 
-    const prefix = await store.query({
+    const prefix = (await store.query({
       source_prefix: 'git:',
       project_key: projectKey,
       legacy_project_roots: ['/repo-a'],
-    });
+    })).events;
     expect(prefix).toEqual([]);
   });
 
@@ -285,10 +264,10 @@ describe.each(ADAPTERS)('QueryFilter.metadata_match parity ($name)', ({ create, 
       },
     ]);
 
-    const got = await store.query({
+    const got = (await store.query({
       project_key: 'local:workspace:/repo-a',
       legacy_project_roots: ['/repo-a/./'],
-    });
+    })).events;
 
     expect(got.map((event) => event.content)).toEqual(['normalized-descendant']);
   });
@@ -321,14 +300,14 @@ describe.each(ADAPTERS)('QueryFilter.metadata_match parity ($name)', ({ create, 
       }),
     ]);
 
-    const got = await store.query({
+    const got = (await store.query({
       source,
       project_key: 'local:workspace:/repo-a',
       legacy_project_roots: ['/repo-a'],
-    });
+    })).events;
 
     expect(got.map((event) => event.content)).toEqual(['identity-less-legacy']);
-    expect((await store.getByIds(malformedIds)).map((event) => event.metadata)).toEqual([
+    expect(((await store.getByIds(malformedIds)).events).map((event) => event.metadata)).toEqual([
       { project_key: null, repo_root: '/repo-a' },
       { canonical_root: null, repo_root: '/repo-a' },
       { repo_root: null },
@@ -345,10 +324,10 @@ describe.each(ADAPTERS)('QueryFilter.metadata_match parity ($name)', ({ create, 
       },
     ]);
 
-    const got = await store.query({
+    const got = (await store.query({
       project_key: 'local:workspace:/repo-a',
       legacy_project_roots: ['/repo-a/', '/repo-a'],
-    });
+    })).events;
     expect(got.map((event) => event.content)).toEqual(['legacy']);
   });
 

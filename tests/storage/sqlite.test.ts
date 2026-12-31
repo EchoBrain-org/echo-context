@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CaptureEvent } from '../../src/storage/interface.js';
 import { loadMigrations, migrate } from '../../src/storage/migrate.js';
 import { normalizePathLikeSource } from '../../src/storage/source-match.js';
+import { sourceAppOf } from '../../src/source-app.js';
 import { SqliteStorage } from '../../src/storage/sqlite.js';
 
 const MIGRATIONS_DIR = new URL('../../src/storage/migrations/', import.meta.url).pathname;
@@ -41,16 +42,15 @@ describe('SqliteStorage', () => {
   });
 
   describe('append + query roundtrip', () => {
-    it('preserves all fields including metadata and embedding', async () => {
+    it('preserves all fields including metadata', async () => {
       const input = eventInput({
         source: 'api:github',
         timestamp: '2026-04-30T10:00:00.000Z',
         content: '{"issue":234}',
         metadata: { repo: 'echo', kind: 'issue' },
-        embedding: [0.1, 0.2, 0.3],
       });
       const id = await store.append(input);
-      const all = await store.query();
+      const all = (await store.query()).events;
       expect(all).toHaveLength(1);
       const got = all[0]!;
       expect(got.id).toBe(id);
@@ -58,18 +58,49 @@ describe('SqliteStorage', () => {
       expect(got.timestamp).toBe(input.timestamp);
       expect(got.content).toBe(input.content);
       expect(got.metadata).toEqual(input.metadata);
-      expect(got.embedding).toHaveLength(3);
-      expect(got.embedding![0]).toBeCloseTo(0.1, 5);
-      expect(got.embedding![1]).toBeCloseTo(0.2, 5);
-      expect(got.embedding![2]).toBeCloseTo(0.3, 5);
     });
 
-    it('omits metadata/embedding when not supplied', async () => {
+    it('reads a row an older version stored with an embedding, without the embedding', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'echo-sqlite-embedding-'));
+      const dbPath = join(dir, 'echo.db');
+      try {
+        new SqliteStorage(dbPath).close();
+        const db = new Database(dbPath);
+        db.prepare(
+          `INSERT INTO events (id, source, source_key, timestamp, content, metadata, embedding)
+           VALUES ('old', 'git:repo', NULL, '2026-04-30T10:00:00.000Z', 'kept', '{"kind":"commit"}', ?)`,
+        ).run(Buffer.from(new Float32Array([0.5, -0.5]).buffer));
+        db.close();
+
+        const reopened = new SqliteStorage(dbPath);
+        const expected = {
+          id: 'old',
+          source: 'git:repo',
+          timestamp: '2026-04-30T10:00:00.000Z',
+          content: 'kept',
+          metadata: { kind: 'commit' },
+        };
+        expect((await reopened.query()).events).toEqual([expected]);
+        expect((await reopened.getByIds(['old'])).events).toEqual([expected]);
+        await reopened.append(eventInput({ content: 'beside it' }));
+        expect(await reopened.count()).toBe(2);
+        reopened.close();
+
+        const after = new Database(dbPath, { readonly: true });
+        expect(
+          after.prepare(`SELECT length(embedding) AS bytes FROM events WHERE id = 'old'`).get(),
+        ).toEqual({ bytes: 8 });
+        after.close();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('omits metadata when not supplied', async () => {
       const id = await store.append(eventInput());
-      const [evt] = await store.query();
+      const [evt] = (await store.query()).events;
       expect(evt!.id).toBe(id);
       expect(evt!.metadata).toBeUndefined();
-      expect(evt!.embedding).toBeUndefined();
     });
 
     it('returns events in timestamp DESC order by default (021: keep-newest semantics)', async () => {
@@ -84,7 +115,7 @@ describe('SqliteStorage', () => {
       for (let i = 0; i < stamps.length; i++) {
         ids.push(await store.append(eventInput({ content: `msg-${i}`, timestamp: stamps[i]! })));
       }
-      const all = await store.query();
+      const all = (await store.query()).events;
       expect(all.map((e) => e.timestamp)).toEqual([...stamps].sort().reverse());
     });
 
@@ -99,7 +130,7 @@ describe('SqliteStorage', () => {
       for (let i = 0; i < stamps.length; i++) {
         await store.append(eventInput({ content: `msg-${i}`, timestamp: stamps[i]! }));
       }
-      const all = await store.query({ order: 'asc' });
+      const all = (await store.query({ order: 'asc' })).events;
       expect(all.map((e) => e.timestamp)).toEqual([...stamps].sort());
     });
   });
@@ -138,14 +169,14 @@ describe('SqliteStorage', () => {
       await store.append(
         eventInput({ source: 'fs:cursor', timestamp: '2026-04-30T10:02:00.000Z' }),
       );
-      const cursor = await store.query({ source: 'fs:cursor' });
+      const cursor = (await store.query({ source: 'fs:cursor' })).events;
       expect(cursor).toHaveLength(2);
       expect(cursor.every((e) => e.source === 'fs:cursor')).toBe(true);
     });
 
     it('returns empty when no events match', async () => {
       await store.append(eventInput({ source: 'fs:cursor' }));
-      expect(await store.query({ source: 'api:slack' })).toHaveLength(0);
+      expect((await store.query({ source: 'api:slack' })).events).toHaveLength(0);
     });
   });
 
@@ -158,54 +189,54 @@ describe('SqliteStorage', () => {
     });
 
     it('since is inclusive', async () => {
-      const r = await store.query({ since: '2026-04-30T10:00:00.000Z', order: 'asc' });
+      const r = (await store.query({ since: '2026-04-30T10:00:00.000Z', order: 'asc' })).events;
       expect(r.map((e) => e.content)).toEqual(['b', 'c', 'd']);
     });
 
     it('until is exclusive', async () => {
-      const r = await store.query({ until: '2026-04-30T11:00:00.000Z', order: 'asc' });
+      const r = (await store.query({ until: '2026-04-30T11:00:00.000Z', order: 'asc' })).events;
       expect(r.map((e) => e.content)).toEqual(['a', 'b']);
     });
 
     it('combined since + until bounds [since, until)', async () => {
-      const r = await store.query({
+      const r = (await store.query({
         since: '2026-04-30T10:00:00.000Z',
         until: '2026-04-30T12:00:00.000Z',
         order: 'asc',
-      });
+      })).events;
       expect(r.map((e) => e.content)).toEqual(['b', 'c']);
     });
 
     it('-07:00 query window returns the same atoms as the equivalent Z window', async () => {
-      const zWindow = await store.query({
+      const zWindow = (await store.query({
         since: '2026-04-30T10:00:00.000Z',
         until: '2026-04-30T12:00:00.000Z',
         order: 'asc',
-      });
-      const offsetWindow = await store.query({
+      })).events;
+      const offsetWindow = (await store.query({
         since: '2026-04-30T03:00:00.000-07:00',
         until: '2026-04-30T05:00:00.000-07:00',
         order: 'asc',
-      });
+      })).events;
       expect(offsetWindow.map((e) => e.id)).toEqual(zWindow.map((e) => e.id));
       expect(offsetWindow.map((e) => e.content)).toEqual(['b', 'c']);
     });
 
     it('+0900 offset query window works', async () => {
-      const r = await store.query({
+      const r = (await store.query({
         since: '2026-04-30T19:00:00+0900',
         until: '2026-04-30T21:00:00+0900',
         order: 'asc',
-      });
+      })).events;
       expect(r.map((e) => e.content)).toEqual(['b', 'c']);
     });
 
     it('missing-milliseconds Z query window works', async () => {
-      const r = await store.query({
+      const r = (await store.query({
         since: '2026-04-30T10:00:00Z',
         until: '2026-04-30T12:00:00Z',
         order: 'asc',
-      });
+      })).events;
       expect(r.map((e) => e.content)).toEqual(['b', 'c']);
     });
 
@@ -217,12 +248,12 @@ describe('SqliteStorage', () => {
           content: 'local-window',
         }),
       );
-      const r = await store.query({
+      const r = (await store.query({
         source: 'fs:local',
         since: '2026-04-30T10:00:00',
         until: '2026-04-30T11:00:00',
         order: 'asc',
-      });
+      })).events;
       expect(r.map((e) => e.content)).toEqual(['local-window']);
     });
 
@@ -240,7 +271,7 @@ describe('SqliteStorage', () => {
           eventInput({ content: `${i}`, timestamp: `2026-04-30T12:0${i}:00.000Z` }),
         );
       }
-      const r = await store.query({ limit: 3 });
+      const r = (await store.query({ limit: 3 })).events;
       expect(r).toHaveLength(3);
       expect(r.map((e) => e.content)).toEqual(['9', '8', '7']);
     });
@@ -251,14 +282,14 @@ describe('SqliteStorage', () => {
           eventInput({ content: `${i}`, timestamp: `2026-04-30T12:0${i}:00.000Z` }),
         );
       }
-      const r = await store.query({ limit: 3, order: 'asc' });
+      const r = (await store.query({ limit: 3, order: 'asc' })).events;
       expect(r).toHaveLength(3);
       expect(r.map((e) => e.content)).toEqual(['0', '1', '2']);
     });
 
     it('returns all when limit exceeds total', async () => {
       for (let i = 0; i < 3; i++) await store.append(eventInput({ content: `${i}` }));
-      expect(await store.query({ limit: 100 })).toHaveLength(3);
+      expect((await store.query({ limit: 100 })).events).toHaveLength(3);
     });
   });
 
@@ -282,19 +313,19 @@ describe('SqliteStorage', () => {
     });
 
     it('source + since + limit compose correctly under default DESC order (021)', async () => {
-      const r = await store.query({
+      const r = (await store.query({
         source: 'fs:cursor',
         since: '2026-04-30T10:30:00.000Z',
         limit: 2,
-      });
+      })).events;
       expect(r.map((e) => e.content)).toEqual(['cur4', 'cur3']);
     });
 
     it('source + until rejects out-of-range matches', async () => {
-      const r = await store.query({
+      const r = (await store.query({
         source: 'fs:cursor',
         until: '2026-04-30T11:00:00.000Z',
-      });
+      })).events;
       expect(r.map((e) => e.content)).toEqual(['cur1']);
     });
   });
@@ -330,21 +361,18 @@ describe('SqliteStorage durability', () => {
         source: 'fs:cursor',
         content: 'two',
         timestamp: '2026-04-30T12:01:00.000Z',
-        embedding: [0.5, -0.5],
       }),
     );
     a.close();
 
     const b = new SqliteStorage(dbPath);
     expect(await b.count()).toBe(2);
-    const all = await b.query();
+    const all = (await b.query()).events;
     const ids = all.map((e) => e.id);
     expect(new Set(ids)).toEqual(new Set([id1, id2]));
     const byContent = new Map(all.map((e) => [e.content, e]));
     expect(byContent.get('one')!.metadata).toEqual({ x: 1 });
-    expect(byContent.get('two')!.embedding).toHaveLength(2);
-    expect(byContent.get('two')!.embedding![0]).toBeCloseTo(0.5, 5);
-    expect(byContent.get('two')!.embedding![1]).toBeCloseTo(-0.5, 5);
+    expect(byContent.get('two')!.source).toBe('fs:cursor');
     b.close();
   });
 });
@@ -377,9 +405,46 @@ describe('migration runner', () => {
     db.close();
   });
 
-  it('upgrades a version-5 ledger with generated overlapping source-family indexes', () => {
-    const root = mkdtempSync(join(tmpdir(), 'echo-source-family-migration-'));
+  it('upgrades the ledger 0.1.0-beta.11 leaves to one app column and one index', () => {
+    const root = mkdtempSync(join(tmpdir(), 'echo-source-app-migration-'));
     const dbPath = join(root, 'context.db');
+    // Every historical source spelling, with and without a recorded app, and
+    // metadata that is absent, not an object, or not JSON at all.
+    const sources = [
+      'fs:/Users/dev/.claude/projects/-x/s.jsonl',
+      'fs:C:\\Users\\Dev\\.CLAUDE\\Projects\\x\\s.jsonl',
+      'fs:/Users/dev/.codex/sessions/2026/01/01/rollout.jsonl',
+      'fs:/home/.codex/sessions/nested/.claude/projects/a.jsonl',
+      'fs:/Users/dev/Library/Application Support/Cursor/User/globalStorage/state.vscdb',
+      'fs:/home/dev/.config/Cursor/User/globalStorage/state.vscdb',
+      'fs:/data/relocated/sessions/a.jsonl',
+      'fs:/Users/dev/.codex/history.jsonl',
+      'fs:/Users/dev/.claude/todos/a.json',
+      'fs:/Users/dev/.claude/projects-archive/a.jsonl',
+      'fs:/Users/dev/Library/Application Support/Cursor Nightly/state.vscdb',
+      'fs:/Users/dev/Cursor/User/globalStorage/state.vscdb.backup',
+      'fs:/Users/dev/.claude/projects',
+      'FS:/Users/dev/.claude/projects/-x/s.jsonl',
+      '/Users/dev/.claude/projects/-x/s.jsonl',
+      'git:/Users/dev/repo',
+      'GIT:/Users/dev/repo',
+      'api:granola',
+      'api:granola-archive',
+      'derived:granola-signals',
+      'coord:channel',
+      'app:com.example',
+    ];
+    const metadatas = [
+      null,
+      '{}',
+      '{"source_app":"codex"}',
+      '{"source_app":"a_new_provider"}',
+      '{"source_app":7}',
+      '{"source_app":null}',
+      '{"nested":{"source_app":"codex"}}',
+      '[]',
+      'not json',
+    ];
     try {
       const legacy = new Database(dbPath);
       legacy.function(
@@ -387,48 +452,65 @@ describe('migration runner', () => {
         { deterministic: true },
         (source: string) => normalizePathLikeSource(source),
       );
-      for (const migration of MIGRATIONS.slice(0, 5)) {
+      for (const migration of MIGRATIONS.slice(0, 6)) {
         legacy.transaction(() => {
           legacy.exec(migration.sql);
           legacy.pragma(`user_version = ${migration.version}`);
         })();
       }
-      legacy
-        .prepare(
-          `INSERT INTO events (id, source, source_key, timestamp, content)
-           VALUES (?, ?, ?, ?, 'legacy overlap')`,
-        )
-        .run(
-          'overlap',
-          'fs:/home/.codex/sessions/nested/.claude/projects/a.jsonl',
-          normalizePathLikeSource('fs:/home/.codex/sessions/nested/.claude/projects/a.jsonl'),
-          '2026-04-30T12:00:00.000Z',
-        );
+      const insert = legacy.prepare(
+        `INSERT INTO events (id, source, source_key, timestamp, content, metadata)
+         VALUES (?, ?, ?, '2026-04-30T12:00:00.000Z', 'row', ?)`,
+      );
+      for (const [s, source] of sources.entries()) {
+        for (const [m, metadata] of metadatas.entries()) {
+          insert.run(`row-${s}-${m}`, source, normalizePathLikeSource(source), metadata);
+        }
+      }
       legacy.close();
 
       new SqliteStorage(dbPath).close();
       const inspect = new Database(dbPath, { readonly: true });
       expect(inspect.pragma('user_version', { simple: true })).toBe(LATEST_SCHEMA_VERSION);
-      expect(
-        inspect
-          .prepare('SELECT source_family_mask FROM events WHERE id = ?')
-          .pluck()
-          .get('overlap'),
-      ).toBe(6);
+      const rows = inspect
+        .prepare('SELECT source, metadata, source_app FROM events')
+        .all() as { source: string; metadata: string | null; source_app: string | null }[];
+      expect(rows).toHaveLength(sources.length * metadatas.length);
+      for (const row of rows) {
+        let metadata: unknown;
+        try {
+          metadata = row.metadata === null ? undefined : JSON.parse(row.metadata);
+        } catch {
+          metadata = undefined;
+        }
+        const expected = sourceAppOf({
+          source: row.source,
+          ...(typeof metadata === 'object' && metadata !== null && !Array.isArray(metadata)
+            ? { metadata: metadata as Record<string, unknown> }
+            : {}),
+        });
+        expect(row.source_app, `${row.source} ${row.metadata}`).toBe(expected ?? null);
+      }
+      expect(new Set(rows.map((row) => row.source_app))).toEqual(
+        new Set([null, 'claude_code', 'codex', 'cursor', 'git', 'granola', 'a_new_provider']),
+      );
+      const columns = (inspect.pragma('table_xinfo(events)') as { name: string }[]).map(
+        (column) => column.name,
+      );
+      expect(columns).toContain('source_app');
+      expect(columns).not.toContain('source_family_mask');
       const indexes = inspect
         .prepare(
           `SELECT name FROM sqlite_master
-            WHERE type = 'index' AND name LIKE 'idx_events_source_family_%'
+            WHERE type = 'index' AND name LIKE 'idx_events_source_%'
             ORDER BY name`,
         )
         .pluck()
         .all();
       expect(indexes).toEqual([
-        'idx_events_source_family_claude_code_timestamp_id',
-        'idx_events_source_family_codex_timestamp_id',
-        'idx_events_source_family_cursor_timestamp_id',
-        'idx_events_source_family_git_timestamp_id',
-        'idx_events_source_family_granola_timestamp_id',
+        'idx_events_source_app_timestamp_id',
+        'idx_events_source_key_timestamp_id',
+        'idx_events_source_timestamp_id',
       ]);
       inspect.close();
     } finally {
@@ -470,10 +552,10 @@ describe('SqliteStorage timestamp canonicalization migration (item 022 Bug A)', 
       timestamp: '2026-05-08T00:00:00.000-07:00', // = 2026-05-08T07:00:00.000Z
       content: 'commit-canonical',
     });
-    const inWindow = await a.query({
+    const inWindow = (await a.query({
       since: '2026-05-08T05:00:00.000Z',
       until: '2026-05-08T09:00:00.000Z',
-    });
+    })).events;
     expect(inWindow).toHaveLength(1);
     expect(inWindow[0]!.timestamp).toBe('2026-05-08T07:00:00.000Z');
     a.close();
@@ -494,10 +576,10 @@ describe('SqliteStorage timestamp canonicalization migration (item 022 Bug A)', 
     legacy.close();
 
     const b = new SqliteStorage(dbPath);
-    const migrated = await b.query({
+    const migrated = (await b.query({
       since: '2026-05-08T05:00:00.000Z',
       until: '2026-05-08T09:00:00.000Z',
-    });
+    })).events;
     expect(migrated).toHaveLength(1);
     expect(migrated[0]!.timestamp).toBe('2026-05-08T07:18:26.123Z');
     b.close();
@@ -587,7 +669,7 @@ describe('SqliteStorage exclude_metadata_surface filter (item 022 Bug C)', () =>
       source: 'fs:/Users/zhen/.claude/projects/abc/s.jsonl',
       timestamp: '2026-05-08T10:00:00.000Z',
       content: 'turn-pair',
-      metadata: { session_id: 'abc' }, // no surface
+      metadata: { session_id: 'abc' },
     });
     await store.append({
       source: 'fs:/Users/zhen/file.txt',
@@ -602,10 +684,10 @@ describe('SqliteStorage exclude_metadata_surface filter (item 022 Bug C)', () =>
       metadata: { sha: 'abc' },
     });
 
-    const all = await store.query();
+    const all = (await store.query()).events;
     expect(all).toHaveLength(3);
 
-    const filtered = await store.query({ exclude_metadata_surface: ['fs'] });
+    const filtered = (await store.query({ exclude_metadata_surface: ['fs'] })).events;
     expect(filtered).toHaveLength(2);
     expect(filtered.map((e) => e.content).sort()).toEqual(['commit', 'turn-pair']);
   });
@@ -617,7 +699,7 @@ describe('SqliteStorage exclude_metadata_surface filter (item 022 Bug C)', () =>
       content: 'USER: ...\n\nASSISTANT: ...',
       metadata: { session_id: 'abc', repo_root: '/repo' },
     });
-    const r = await store.query({ exclude_metadata_surface: ['fs'] });
+    const r = (await store.query({ exclude_metadata_surface: ['fs'] })).events;
     expect(r).toHaveLength(1);
   });
 
@@ -628,7 +710,7 @@ describe('SqliteStorage exclude_metadata_surface filter (item 022 Bug C)', () =>
       content: 'x',
       metadata: { surface: 'fs' },
     });
-    expect(await store.query({ exclude_metadata_surface: [] })).toHaveLength(1);
+    expect((await store.query({ exclude_metadata_surface: [] })).events).toHaveLength(1);
   });
 });
 
@@ -660,15 +742,11 @@ describe('SqliteStorage composite-key ordering + cursor pagination (item 025)', 
   it('query({}) on same-ms-tied rows returns deterministic id-DESC order across 10 runs', async () => {
     const ts = '2026-05-08T12:00:00.000Z';
     await seedSameMs(ts, 5);
-    // Take a baseline ordering and assert it does not change across 10
-    // consecutive runs. Pre-fix the order was undefined (non-deterministic
-    // tie-break inside SQLite); post-fix it must be stable id-DESC.
-    const baseline = (await store.query({})).map((e) => e.id);
+    const baseline = ((await store.query({})).events).map((e) => e.id);
     expect(baseline).toHaveLength(5);
-    // Confirm it's actually sorted id-DESC.
     expect(baseline).toEqual([...baseline].sort().reverse());
     for (let i = 0; i < 10; i++) {
-      const next = (await store.query({})).map((e) => e.id);
+      const next = ((await store.query({})).events).map((e) => e.id);
       expect(next).toEqual(baseline);
     }
   });
@@ -676,11 +754,11 @@ describe('SqliteStorage composite-key ordering + cursor pagination (item 025)', 
   it('query({order: "asc"}) on same-ms-tied rows returns deterministic id-ASC order', async () => {
     const ts = '2026-05-08T12:00:00.000Z';
     await seedSameMs(ts, 5);
-    const r = (await store.query({ order: 'asc' })).map((e) => e.id);
+    const r = ((await store.query({ order: 'asc' })).events).map((e) => e.id);
     expect(r).toEqual([...r].sort());
   });
 
-  it('before filter: returns rows strictly older than (timestamp, id)', async () => {
+  it('cursor: returns rows strictly past (timestamp, id) in the query\'s order', async () => {
     const ids: string[] = [];
     for (let i = 0; i < 5; i++) {
       ids.push(
@@ -691,23 +769,12 @@ describe('SqliteStorage composite-key ordering + cursor pagination (item 025)', 
         }),
       );
     }
-    // ids[3] is the 4th-appended (timestamp 12:03:00). Asking for rows
-    // strictly older than (12:03:00, ids[3]) should yield only the 3 earlier
-    // events under DESC ordering.
-    const r = await store.query({
-      before: { timestamp: '2026-05-08T12:03:00.000Z', id: ids[3]! },
-    });
-    expect(r).toHaveLength(3);
-    // DESC: 12:02 → 12:01 → 12:00
-    expect(r.map((e) => e.content)).toEqual(['c-2', 'c-1', 'c-0']);
-  });
-
-  it('before + order: "asc" throws synchronously', async () => {
-    await expect(
-      store.query({
-        before: { timestamp: '2026-05-08T12:00:00.000Z', id: 'some-id' },
-        order: 'asc',
-      }),
-    ).rejects.toThrow(/before is defined for descending queries only/);
+    const cursor = { timestamp: '2026-05-08T12:03:00.000Z', id: ids[3]! };
+    const older = await store.query({ cursor });
+    expect(older.events.map((e) => e.content)).toEqual(['c-2', 'c-1', 'c-0']);
+    expect(older.next).toBeNull();
+    const newer = await store.query({ cursor, order: 'asc' });
+    expect(newer.events.map((e) => e.content)).toEqual(['c-4']);
+    expect(newer.next).toBeNull();
   });
 });

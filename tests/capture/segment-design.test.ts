@@ -1,8 +1,6 @@
-// The one property the segment design must satisfy. A turn is stored as a
-// sequence of segments, and where the file happened to go quiet decides
-// where the cuts fall. For every cut position of every transcript:
+// For every cut position of every transcript:
 //   (a) every turn keeps its logical_turn_id,
-//   (b) the text and the tool-call ids recovered through projectLogicalTurns
+//   (b) the text and tool-call ids recovered through projectLogicalTurns
 //       are the transcript's, nothing lost and nothing duplicated,
 //   (c) storage accepts every event,
 //   (d) a waiter chaining wait_for_new_turns between every two appends is
@@ -16,22 +14,17 @@ import {
   JSONL_QUIET_MS,
   MAX_SEGMENT_TEXT_CHARS,
 } from "../../src/capture/extractors/_shared.js";
-import { CAPTURED_SOURCES } from "../../src/capture/sources.js";
 import { normalizeEvent } from "../../src/context-adapters/normalization.js";
 import { waitForNewTurns } from "../../src/mcp/tools/wait-for-new-turns.js";
+import { tryParseTurnPair } from "../../src/normalize/adapters/_shared.js";
 import { projectLogicalTurns } from "../../src/normalize/logical-turns.js";
 import type { CaptureEvent, EventId } from "../../src/storage/interface.js";
-import { MemoryStorage } from "../../src/storage/memory.js";
-import {
-  resetAllowlist,
-  restoreFsPaths,
-  snapshotFsPaths,
-} from "../fixtures/allowlist.js";
+import { allEvents, TestStorage } from "../fixtures/storage.js";
 import { tmpDir } from "../fixtures/jsonl.js";
 import { captureStdout } from "../fixtures/stdout.js";
 
 /** A waiter per source, polling after every append. */
-class WaitedStorage extends MemoryStorage {
+class WaitedStorage extends TestStorage {
   readonly handed = new Set<string>();
   /** Events stamped no later than the event stored before them from their file. */
   readonly outOfOrder: string[] = [];
@@ -53,7 +46,7 @@ class WaitedStorage extends MemoryStorage {
 
   override async append(
     event: Omit<CaptureEvent, "id">,
-    options?: Parameters<MemoryStorage["append"]>[1],
+    options?: Parameters<TestStorage["append"]>[1],
   ): Promise<EventId> {
     const id = await super.append(event, options);
     const at = Date.parse(event.timestamp);
@@ -78,7 +71,6 @@ interface Transcript {
   turns: Turn[];
 }
 
-// Every record gets its own second, so no two records share a timestamp.
 function stamped(lines: Line[], from: string, step = 1_000): Line[] {
   const start = Date.parse(from);
   return lines.map((line, index) => ({
@@ -88,8 +80,6 @@ function stamped(lines: Line[], from: string, step = 1_000): Line[] {
 }
 
 const LONG = "z".repeat(3 * MAX_SEGMENT_TEXT_CHARS + 1_000);
-
-// ─── Claude Code ────────────────────────────────────────────────────────────
 
 /** Claude Code names a session's file for its id. */
 const S1 = "4f0f09bf-c672-4010-bfe2-323dd85312b9";
@@ -237,8 +227,6 @@ const claudeTranscripts: Record<string, Transcript> = {
     ],
   },
 };
-
-// ─── Codex ──────────────────────────────────────────────────────────────────
 
 const THREAD = "019de2b0-6551-7682-a51b-2affaa0a7bbf";
 const PARENT = "019f88f9-3aba-77f0-9683-18fae4a82acb";
@@ -443,24 +431,17 @@ const codexTranscripts: Record<string, Transcript> = {
   },
 };
 
-// ─── The property ───────────────────────────────────────────────────────────
-
 describe("the segment design", () => {
   let dir: string;
-  let originalFsPaths: string[];
   let captured: ReturnType<typeof captureStdout>;
 
   beforeEach(() => {
-    originalFsPaths = snapshotFsPaths();
     dir = tmpDir("echo-segments-");
     captured = captureStdout();
-    (CAPTURED_SOURCES.fs_paths as unknown as string[]).push(`${dir}/`);
   });
 
   afterEach(() => {
     captured.restore();
-    resetAllowlist();
-    restoreFsPaths(originalFsPaths);
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -469,7 +450,7 @@ describe("the segment design", () => {
       transcripts: claudeTranscripts,
       file: (run: string, name = `${S1}.jsonl`) =>
         join(dir, run, ".claude/projects/my-proj", name),
-      start: (storage: MemoryStorage, run: string) =>
+      start: (storage: TestStorage, run: string) =>
         startClaudeCodeExtractor(storage, {
           projectsPrefix: `${join(dir, run, ".claude/projects")}/`,
         }),
@@ -483,7 +464,7 @@ describe("the segment design", () => {
           ".codex/sessions/2026/07/20",
           name ?? "rollout-2026-07-20T10-00-00-FIRST.jsonl",
         ),
-      start: (storage: MemoryStorage, run: string) =>
+      start: (storage: TestStorage, run: string) =>
         startCodexExtractor(storage, {
           sessionsPrefix: `${join(dir, run, ".codex/sessions")}/`,
         }),
@@ -539,7 +520,7 @@ describe("the segment design", () => {
 
     // A file's events are stamped in the order they are stored.
     expect(storage.outOfOrder).toEqual([]);
-    const events = await storage.query({ order: "asc", limit: 1_000 });
+    const events = await allEvents(storage, { order: "asc", limit: 1_000 });
     // (d) the waiters were handed every event a waiter is ever handed: a
     // fork's copy of a turn already known wakes nobody.
     for (const source of new Set(events.map((event) => event.source))) {
@@ -569,8 +550,9 @@ describe("the segment design", () => {
       const id = atom.conversation?.logical_turn_id;
       const turn = turns.get(id) ?? [id, "", "", []];
       turns.set(id, turn);
-      turn[1] += (atom.action.input ?? "").replaceAll("\n\n", "");
-      turn[2] += (atom.action.output ?? "").replaceAll("\n\n", "");
+      const said = tryParseTurnPair(byId.get(atom.id)!.content)!;
+      turn[1] += said.user.replaceAll("\n\n", "");
+      turn[2] += said.assistant.replaceAll("\n\n", "");
       const calls = byId.get(atom.id)!.metadata?.["tool_calls"] as
         | { call_id: string }[]
         | undefined;
