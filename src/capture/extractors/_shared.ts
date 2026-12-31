@@ -146,11 +146,14 @@ interface StoredTurns {
   read: { generation: number; through: number };
 }
 
+/** Keep one stored event in mind, unless the file already has as many as are
+ *  kept. False when it was not kept, whoever asks. */
 function rememberTurn(
   turns: StoredTurns,
   event: { timestamp: string; content: string; metadata?: Record<string, unknown> },
   stoodFor?: StoredEvent["stoodFor"],
-): void {
+): boolean {
+  if (turns.events >= MAX_REMEMBERED_EVENTS) return false;
   const said = saidKey(event);
   const row: StoredEvent = {
     id: turnId(event.metadata),
@@ -161,6 +164,7 @@ function rememberTurn(
   if (rows === undefined) turns.said.set(said, [row]);
   else rows.push(row);
   turns.events += 1;
+  return true;
 }
 
 /** A stored event without a turn id is the same turn if it is stored
@@ -208,8 +212,7 @@ async function storedTurnsOf(
     for await (const page of pages) {
       for (const event of page.events) {
         if (event.metadata?.["capture_fragment"] !== undefined) continue;
-        if (turns.events < MAX_REMEMBERED_EVENTS) rememberTurn(turns, event);
-        else notRemembered += 1;
+        if (!rememberTurn(turns, event)) notRemembered += 1;
       }
     }
   } catch (err) {
