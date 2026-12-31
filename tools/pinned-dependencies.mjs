@@ -5,7 +5,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -107,11 +107,13 @@ export function assertBuildTreeIsPinned(root) {
  * It does so only when it reads the packages themselves. Straight after
  * `npm ci` it reads its own record of the install instead, which has no
  * `files`, and packs everything in a package's folder: a changelog, and the
- * native binary built for this machine. Removing that record, which npm
- * rewrites at the next install, makes the list the same on every run, for
- * this listing and for the `npm pack` that follows a build. */
+ * native binary built for this machine. npm trusts that record only while
+ * it is newer than every package folder, so dating it at the epoch makes the
+ * list the same on every run, for this listing and for the `npm pack` that
+ * follows a build. The record's content, which the tree check reads, stays. */
 export function bundledDependencyFiles(root) {
-  rmSync(join(root, 'node_modules', '.package-lock.json'), { force: true });
+  const installRecord = join(root, 'node_modules', '.package-lock.json');
+  if (existsSync(installRecord)) utimesSync(installRecord, 0, 0);
   const npmCli = process.env.npm_execpath;
   const listed = spawnSync(
     npmCli === undefined ? 'npm' : process.execPath,
