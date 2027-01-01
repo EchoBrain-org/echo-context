@@ -27,8 +27,6 @@ not add product coordination, Slack, backlog, or enrichment-loop ownership.
   The runtime binds loopback only and reads only `ECHO_CONTEXT_*` configuration.
 - Keep query/startup memory bounded regardless of database or source-history
   size. New capture adapters need durable checkpoints and capped/coalesced work.
-- The item-135 provenance documents, including
-  `provenance/runtime-inventory.v1.json`, are immutable historical evidence.
 
 <!-- BEGIN ECHO -->
 

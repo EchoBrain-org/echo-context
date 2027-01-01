@@ -272,10 +272,8 @@ capability selection remain outside this boundary.
 
 Every current TypeScript file under `src/` is part of the package build closure.
 Retired incubation prototypes stay recoverable in Git history instead of living
-as dormant source. The immutable item-135 parity records describe the accepted
-extraction baseline; their operator replay materializes that exact Git commit.
-They are not a requirement to retain every historical file in the current
-package.
+as dormant source. So do the records of this repository's extraction from
+Project_echo (item 135): commit `8cb5f81` holds them under `provenance/`.
 
 ## Install the technical preview
 
@@ -438,9 +436,6 @@ It then compares what search returns with a plain reading of every row, and
 times a search for text that is nowhere, which reads the whole history. It
 exits 0 only when every result agrees, the median time is within 5 s and no
 search held the process for over 1 s. It prints counts and times, never text.
-
-`npm run replay:extraction` is none of these: it replays the frozen item-135
-extraction evidence from Git history and says nothing about the current tree.
 
 ## Beta release gate
 
@@ -948,9 +943,7 @@ unless told otherwise. For an agent adopted on another port, such as 39478:
 stops the service and removes its plist (`--label` names another agent). The
 home, the database and the backup are left.
 
-## Authority and provenance
+## Authority
 
-`echo-context/main` is the canonical source authority. The item-135 extraction
-baseline and `provenance/runtime-inventory.v1.json` remain immutable historical
-evidence. Runtime/state authority changes only after exact-artifact client-live
-acceptance.
+`echo-context/main` is the canonical source authority. Runtime/state authority
+changes only after exact-artifact client-live acceptance.

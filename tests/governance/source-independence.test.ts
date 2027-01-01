@@ -15,7 +15,7 @@ const FORBIDDEN_LOCAL = [
   '../../src/daemon/', '../../src/surfaces/', 'echo-brain', 'echo-loop', 'Project_echo',
 ];
 
-describe('AC6 — source independence', () => {
+describe('source independence', () => {
   const srcFiles = gitOut(['ls-files', '--', 'src']).split('\n').filter((f) => f.endsWith('.ts'));
 
   it('no src/ file imports a sibling/product/out-of-root module', () => {
