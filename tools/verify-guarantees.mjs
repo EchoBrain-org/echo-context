@@ -94,6 +94,8 @@ const IDENTITY = `${G}identity.test.ts`;
 const DISCOVERY = 'tests/mcp/discovery-groups.test.ts';
 const PROJECT_RULE = 'tests/storage/project-rule-conformance.test.ts';
 const SEARCH_SCAN = 'tests/mcp/bounded-search.test.ts';
+const SEARCH_COMPLETE = `${G}search-complete.test.ts`;
+const TEXT_SCAN = 'tests/storage/text-scan.test.ts';
 const SCANS = 'tests/mcp/sparse-storage-consumers.test.ts';
 const MATCH = 'tests/mcp/wire-shape/match.test.ts';
 const CLAUDE_CAPTURE = 'tests/capture/extractors/claude-code.test.ts';
@@ -587,11 +589,7 @@ export const GUARANTEES = [
     rule: 'A search that scans to the end of its range keeps only the rows that match.',
     where: AGENTS_MEMORY,
     violation: [
-      text(
-        SEARCH,
-        '      if (!predicate(row)) continue;\n      if (matches.length === limit) return more();',
-        '      if (!predicate(row)) matches.push(project(row));\n      if (matches.length === limit) return more();',
-      ),
+      text(SEARCH, 'if (query !== undefined) filter.text = query;', ''),
     ],
     tests: [SEARCH_SCAN],
     proof: 'scans a long range to its end in one call',
@@ -643,6 +641,7 @@ export const GUARANTEES = [
     ],
     tests: [SEARCH_SCAN],
     proof: 'reads a bounded number of manifest pages',
+    byTimeout: true,
   },
   {
     id: 'scan-clusters-rows',
@@ -739,6 +738,62 @@ export const GUARANTEES = [
     violation: SCAN_IGNORES_CANCEL,
     tests: [SEARCH_SCAN],
     proof: 'stops between pages when the request is cancelled',
+  },
+  {
+    id: 'cancel-on-disconnect',
+    rule: 'A request whose client has disconnected is cancelled.',
+    where: AGENTS_MEMORY,
+    violation: [text(SERVER, 'if (!res.writableFinished) void mcp.close();', '')],
+    tests: ['tests/mcp/client-disconnect.test.ts'],
+    proof: 'stops the scan of',
+  },
+  {
+    id: 'search-complete-subject',
+    rule: 'A search finds a derived row by its subject.',
+    where: OWNER_EVIDENCE,
+    violation: [text(SQLITE, "e.source LIKE 'derived:%'", "e.source LIKE 'none:%'")],
+    tests: [SEARCH_COMPLETE],
+    proof: 'agrees with a plain reading of every row',
+  },
+  {
+    id: 'search-complete-case',
+    rule: 'A search ignores case in every alphabet, not only in ASCII.',
+    where: OWNER_EVIDENCE,
+    violation: [
+      text(
+        SQLITE,
+        'value.toLowerCase().includes(lowerCaseText as string)',
+        'value.replace(/[A-Z]/g, (c) => c.toLowerCase()).includes(lowerCaseText as string)',
+      ),
+    ],
+    tests: [SEARCH_COMPLETE],
+    proof: 'agrees with a plain reading of every row',
+  },
+  {
+    id: 'search-complete-pages',
+    rule: 'Following the cursor of a search returns every match, none twice and none skipped.',
+    where: OWNER_EVIDENCE,
+    violation: [text(SEARCH, '      last = row;', '      last ??= row;')],
+    tests: [SEARCH_COMPLETE],
+    proof: 'agrees with a plain reading of every row',
+  },
+  {
+    id: 'text-before-metadata',
+    rule: 'A search for text reads the metadata only of rows that have the text.',
+    where: AGENTS_MEMORY,
+    violation: [text(SQLITE, 'THEN 0 ELSE ${postFilterSql} END`;', 'THEN (${postFilterSql}) * 0 ELSE ${postFilterSql} END`;')],
+    tests: [TEXT_SCAN],
+    proof: 'does not read the metadata of a row whose text does not match',
+  },
+  {
+    id: 'text-page-bytes',
+    rule: 'One page of a search for text reads a bounded number of bytes, matched or not.',
+    where: AGENTS_MEMORY,
+    violation: [
+      text(SQLITE, '(scan.readsContent && inspected.stored_bytes >= STORAGE_QUERY_STORED_BYTES)', 'false'),
+    ],
+    tests: [TEXT_SCAN],
+    proof: 'ends a page once it has read its fill of bytes',
   },
   {
     id: 'cancel-clusters',
@@ -940,6 +995,7 @@ export const GUARANTEES = [
     violation: [text(SHARED, 'emitter.emit("armed", armedAt)', 'emitter.emit("never", armedAt)')],
     tests: [WATCHER_START],
     proof: 'written just after the watcher was created',
+    byTimeout: true,
   },
   {
     id: 'watcher-late-folder',
@@ -948,6 +1004,7 @@ export const GUARANTEES = [
     violation: [text(SHARED, '  if (!arm()) {\n    lookingForFolder = setInterval', '  if (!arm() && Date.now() < 0) {\n    lookingForFolder = setInterval')],
     tests: [WATCHER_START],
     proof: 'stored soon after its folder appears',
+    byTimeout: true,
   },
   {
     id: 'project-lookup-once',
@@ -1289,6 +1346,7 @@ export const GUARANTEES = [
     violation: [text(SERVER, 'createServer({ connectionsCheckingInterval: 1_000 }, (req, res) => {', 'createServer((req, res) => {')],
     tests: ['tests/mcp/request-deadline.test.ts'],
     proof: 'closes a POST /mcp whose body stops half-way',
+    byTimeout: true,
   },
   {
     id: 'provider-configuration-derived',
@@ -2272,6 +2330,9 @@ function runTests(copy, tests, proof) {
   return { ran, failed, why, broken };
 }
 
+/** How Vitest and `waitFor` report a test that ran out of time. */
+const TIMED_OUT = /STACK_TRACE_ERROR|timed out|waitFor: timeout/i;
+
 function judge(copy, entry, options) {
   const originals = new Map();
   const restore = () => {
@@ -2307,10 +2368,18 @@ function judge(copy, entry, options) {
         failed: result.failed,
       };
     }
+    const reason = result.why.get(named);
+    if (TIMED_OUT.test(reason) && entry.byTimeout !== true) {
+      return {
+        verdict: 'TIMED OUT',
+        detail: `${named}: ${reason}; a slow machine does the same. If the violation is a wait that never ends, say byTimeout`,
+        failed: result.failed,
+      };
+    }
     const others = result.failed.length - 1;
     return {
       verdict: 'caught',
-      detail: `${named}${others > 0 ? ` (+${others} more)` : ''}: ${result.why.get(named)}`,
+      detail: `${named}${others > 0 ? ` (+${others} more)` : ''}: ${reason}`,
       failed: result.failed,
     };
   } finally {

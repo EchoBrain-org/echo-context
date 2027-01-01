@@ -300,13 +300,6 @@ function matchesMetadata(
   return true;
 }
 
-function queryMatches(event: CaptureEvent, query: string): boolean {
-  const q = query.toLowerCase();
-  if (event.content.toLowerCase().includes(q)) return true;
-  const canonicalSubject = event.metadata?.['canonical_subject'];
-  return typeof canonicalSubject === 'string' && canonicalSubject.toLowerCase().includes(q);
-}
-
 function requestedGranolaSignals(
   effectiveSource: string | undefined,
   effectivePrefix: string | undefined,
@@ -427,6 +420,7 @@ export async function searchMemories(
   }
   // Raw fragments are opaque base64; storage skips them before loading payloads.
   filter.exclude_capture_fragments = true;
+  if (query !== undefined) filter.text = query;
   if (since !== undefined) filter.since = since;
   if (until !== undefined) filter.until = until;
   if (position !== undefined) filter.cursor = position;
@@ -452,9 +446,8 @@ export async function searchMemories(
       for (const id of manifest.signal_atom_ids) currentGranolaSignalIds.add(id);
     }
   }
-  // A recency-only request needs no predicate, so its page is sized to the limit plus one.
-  const filtersAfterStorage =
-    query !== undefined || metadata_match !== undefined || restrictToCurrentGranolaSignals;
+  // A request that storage decides alone has its page sized to the limit plus one.
+  const filtersAfterStorage = metadata_match !== undefined || restrictToCurrentGranolaSignals;
   filter.limit = filtersAfterStorage
     ? SEARCH_SCAN_PAGE_ROWS
     : Math.min(limitApplied + 1, SEARCH_SCAN_PAGE_ROWS);
@@ -497,7 +490,6 @@ export async function searchMemories(
     // What the matches may use: the result less its envelope and the longest cursor.
     RESULT_BYTE_CEILING - jsonByteLength(buildResult([], null)) - SEARCH_CURSOR_ROOM_BYTES,
     (event) => {
-      if (query !== undefined && !queryMatches(event, query)) return false;
       if (metadata_match !== undefined && !matchesMetadata(event, metadata_match)) return false;
       if (
         currentGranolaSignalIds !== null &&

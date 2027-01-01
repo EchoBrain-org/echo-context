@@ -401,19 +401,21 @@ publication remain explicit local operator actions.
 
 ## Deeper checks before a release
 
-Two checks are not part of `npm run ci`. Run both, once, on the exact commit
+Three checks are not part of `npm run ci`. Run each, once, on the exact commit
 to be released, one at a time:
 
 ```sh
 VITEST_MAX_FORKS=4 VITEST_MAX_THREADS=4 npm run verify:guarantees
 npm run verify:operator -- --previous "$PREVIOUS_RELEASE_PREFIX"
+npm run verify:search -- "$DATABASE"
 ```
 
 `verify:guarantees` breaks one rule at a time in a scratch copy of the tree
 and requires the test named for that rule to fail. Its last line must read
 `N of N violations caught`; the table above it gives, for each rule, the test
 that failed and the first line of its failure. Read that line: a named test
-that failed on a timeout or an error unrelated to the rule is not proof. One
+that failed on an error unrelated to the rule is not proof. A test that ran
+out of time does not count unless its entry says `byTimeout`. One
 invocation runs each test file's unmodified baseline once (about 13 minutes
 on an 18-core Mac). Do not split it into batches, which repeat the slowest
 baseline in each; while editing, run the affected rules alone with
@@ -430,7 +432,14 @@ an older schema is skipped, so that run does not prove a version transition.
 It exits 0 only when every step passed. It does not exercise the real
 `launchd`: `--real-launchd` does, and needs the owner's approval.
 
-`npm run replay:extraction` is neither: it replays the frozen item-135
+`verify:search` checks search on a real history. It copies the database at
+`$DATABASE`, which it only reads, to a scratch folder it removes at the end.
+It then compares what search returns with a plain reading of every row, and
+times a search for text that is nowhere, which reads the whole history. It
+exits 0 only when every result agrees, the median time is within 5 s and no
+search held the process for over 1 s. It prints counts and times, never text.
+
+`npm run replay:extraction` is none of these: it replays the frozen item-135
 extraction evidence from Git history and says nothing about the current tree.
 
 ## Beta release gate
