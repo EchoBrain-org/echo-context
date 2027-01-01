@@ -6,12 +6,15 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { loadavg, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { searchMemories } from '../src/mcp/tools/search-memories.js';
 import { SqliteStorage } from '../src/storage/sqlite.js';
 
 const MAX_MEDIAN_SECONDS = 5;
 const MAX_PAUSE_MS = 1_000;
 const TIMED_RUNS = 5;
+/** The delay monitor sees a pause only between two turns of its own timer. */
+const MONITOR_SETTLE_MS = 50;
 const PHRASES_TRIED = 40;
 const PHRASES_COMPARED = 10;
 const MOST_MATCHES = 200;
@@ -97,10 +100,12 @@ async function verifySearch(database: string): Promise<boolean> {
       for (let run = 0; run <= TIMED_RUNS; run += 1) {
         const delay = monitorEventLoopDelay({ resolution: 5 });
         delay.enable();
+        await sleep(MONITOR_SETTLE_MS);
         const started = performance.now();
         // One query, so its text is not found in a session that ran this check.
         const result = await searchMemories(storage, { query: `${absent} ${started}` });
         seconds.push((performance.now() - started) / 1_000);
+        await sleep(MONITOR_SETTLE_MS);
         delay.disable();
         pause = Math.max(pause, delay.max / 1e6);
         if (result.matches.length > 0 || result.next_cursor !== null) passed = false;
