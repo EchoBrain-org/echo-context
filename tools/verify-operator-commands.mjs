@@ -259,7 +259,7 @@ const readme = (() => {
   const text = readFileSync(join(ROOT, 'README.md'), 'utf8');
   const section = text.slice(
     text.indexOf('\n## Install, upgrade and restore\n'),
-    text.indexOf('\n## Authority and provenance\n'),
+    text.indexOf('\n## Authority\n'),
   );
   return [...section.matchAll(/```sh\n([\s\S]*?)```/g)].map((match) => match[1]);
 })();
