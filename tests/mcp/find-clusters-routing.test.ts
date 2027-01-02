@@ -7,7 +7,7 @@ import {
 import { getAtoms } from '../../src/mcp/tools/get-atoms.js';
 import type { Storage } from '../../src/storage/interface.js';
 import { TestStorage } from '../fixtures/storage.js';
-import { buildForkStormFixture } from '../../tools/benchmark-context-topology.js';
+import { buildForkStormFixture } from '../fixtures/fork-storm.js';
 
 const SINCE = '2026-07-22T10:00:00.000Z';
 const UNTIL = '2026-07-22T14:00:00.000Z';
