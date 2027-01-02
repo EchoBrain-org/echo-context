@@ -6,14 +6,12 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   realpathSync,
-  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -37,7 +35,7 @@ const VERIFY_CHECK = 'verify';
 const VERIFY_APP_ID = 15368;
 const BETA_ENVIRONMENT = 'beta-release';
 const BETA_WORKFLOW = 'beta-release-gate.yml';
-const RELEASE_MANIFEST = 'beta-release-manifest.v1.json';
+const RELEASE_MANIFEST = 'release-manifest.v2.json';
 const STAGE_STATE = 'beta-stage-state.json';
 const STAGE_RESULT = 'beta-stage-result.json';
 const DRAFT_RESULT = 'beta-draft-result.json';
@@ -45,11 +43,11 @@ const PUBLISH_INTENT = 'beta-publish-intent.json';
 const PUBLISH_RESULT = 'beta-publish-result.json';
 const SHA_40 = /^[0-9a-f]{40}$/u;
 const SHA_64 = /^[0-9a-f]{64}$/u;
-const BETA_VERSION = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-beta\.(0|[1-9][0-9]*)$/u;
+const VERSION = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-beta\.(0|[1-9][0-9]*))?$/u;
+/** What a commit must pass before it is packed: the quickest to fail first. */
+const RELEASE_CHECKS = ['verify:search', 'ci', 'verify:operator', 'verify:guarantees'];
 const MAX_API_BYTES = 64 * 1024 * 1024;
 const MAX_ARTIFACT_BYTES = 64 * 1024 * 1024;
-const MAX_MANIFEST_BYTES = 256 * 1024;
-const MAX_CHECKSUM_BYTES = 512;
 
 function fail(message) {
   throw new Error(`beta release gate: ${message}`);
@@ -191,41 +189,38 @@ function assertString(value, pattern, label) {
   }
 }
 
-function assertBoolean(value, expected, label) {
-  if (value !== expected) fail(`${label} must be ${expected}`);
-}
-
-export function parseBetaVersion(input) {
-  if (typeof input !== 'string') fail('beta version must be a string');
-  const version = input.startsWith('v') ? input.slice(1) : input;
-  const match = version.match(BETA_VERSION);
-  if (!match) fail(`invalid beta version: ${input}`);
-  const parsed = {
+export function parseVersion(input) {
+  const version = typeof input === 'string' && input.startsWith('v') ? input.slice(1) : input;
+  const match = typeof version === 'string' ? version.match(VERSION) : null;
+  if (!match) fail(`invalid release version: ${input}`);
+  const [, major, minor, patch, beta] = match;
+  return {
     version,
     tag: `v${version}`,
-    major: Number(match[1]),
-    minor: Number(match[2]),
-    patch: Number(match[3]),
-    beta: Number(match[4]),
+    channel: beta === undefined ? 'stable' : 'beta',
+    // A final release comes after every beta of it.
+    order: [major, minor, patch, beta ?? Infinity].map(Number),
   };
-  return { ...parsed, core: `${parsed.major}.${parsed.minor}.${parsed.patch}` };
 }
 
-function tryParseBetaVersion(input) {
-  try {
-    return parseBetaVersion(input);
-  } catch {
-    return null;
-  }
+export function compareVersions(left, right) {
+  const other = parseVersion(right).order;
+  const differing = parseVersion(left)
+    .order.map((part, index) => (part === other[index] ? 0 : part < other[index] ? -1 : 1))
+    .find((sign) => sign !== 0);
+  return differing ?? 0;
 }
 
-export function compareBetaVersions(leftInput, rightInput) {
-  const left = parseBetaVersion(leftInput);
-  const right = parseBetaVersion(rightInput);
-  for (const key of ['major', 'minor', 'patch', 'beta']) {
-    if (left[key] !== right[key]) return left[key] < right[key] ? -1 : 1;
+/** The version installed under `prefix`, which the candidate must upgrade from. */
+export function previousReleaseVersion(prefix, candidate) {
+  if (!isAbsolute(prefix)) fail('--previous must be an absolute path');
+  const packagePath = join(prefix, 'lib', 'node_modules', 'echo-context', 'package.json');
+  if (!existsSync(packagePath)) fail(`--previous holds no installed release: ${prefix}`);
+  const { version } = parseVersion(JSON.parse(readFileSync(packagePath, 'utf8')).version);
+  if (compareVersions(version, candidate) >= 0) {
+    fail(`the previous release ${version} must be older than ${candidate}`);
   }
-  return 0;
+  return version;
 }
 
 function reviewTime(review) {
@@ -285,160 +280,124 @@ export function selectVerifyCheck(checkRuns, sourceSha) {
   return latest;
 }
 
-export function buildStageCommandPlan({ artifact, prefix }) {
-  return [
-    { executable: 'npm', argv: ['run', 'ci'] },
-    {
+export function buildStageCommandPlan({ artifact, prefix, previous, database }) {
+  const extra = {
+    'verify:search': ['--', database],
+    'verify:operator': ['--', '--previous', previous],
+  };
+  return {
+    checks: RELEASE_CHECKS.map((name) => ({
       executable: 'npm',
-      argv: ['pack', '--pack-destination', dirname(artifact)],
-    },
-    {
+      argv: ['run', name, ...(extra[name] ?? [])],
+    })),
+    pack: { executable: 'npm', argv: ['pack', '--pack-destination', dirname(artifact)] },
+    smoke: {
       executable: 'npm',
       argv: ['run', '--silent', 'smoke:package', '--', artifact, '--prefix', prefix],
     },
-  ];
+  };
 }
 
-export function validateBetaManifest(manifest, expected = {}) {
-  assertExactKeys(
-    manifest,
-    [
-      'artifact',
-      'channel',
-      'evidence',
-      'promotion',
-      'release_policy',
-      'repository',
-      'runtime_authority',
-      'schema',
-      'source',
-      'state_authority',
-      'tag',
-      'toolchain',
-      'version',
-    ],
-    'beta manifest',
-  );
-  if (manifest.schema !== 'beta-release-manifest.v1') fail('beta manifest schema is invalid');
-  if (manifest.repository !== REPOSITORY) fail('beta manifest repository is invalid');
-  if (manifest.channel !== 'beta') fail('beta manifest channel is invalid');
-  const parsed = parseBetaVersion(manifest.version);
-  if (manifest.tag !== parsed.tag) fail('beta manifest tag/version mismatch');
-  if (expected.tag && manifest.tag !== expected.tag)
-    fail('beta manifest tag differs from requested tag');
-  if (expected.version && manifest.version !== expected.version) {
-    fail('beta manifest version differs from the package version');
-  }
+/** The one shape a release manifest has: everything it says that is not a fact
+ * of this release is written here. */
+function releaseManifest({ artifact, evidence, promotion, source, version }) {
+  const { channel, tag } = parseVersion(version);
+  const { github_verify: verify, independent_review: review, local_checks: checks } = evidence;
+  return {
+    artifact: {
+      bytes: artifact.bytes,
+      filename: `echo-context-${version}.tgz`,
+      runtime_manifest_digest: artifact.runtime_manifest_digest,
+      sha256: artifact.sha256,
+    },
+    channel,
+    evidence: {
+      github_verify: {
+        app_id: VERIFY_APP_ID,
+        completed_at: verify.completed_at,
+        conclusion: 'success',
+        head_sha: source.commit,
+        name: VERIFY_CHECK,
+        url: verify.url,
+      },
+      independent_review: {
+        author: review.author,
+        commit_id: source.commit,
+        pull_request: review.pull_request,
+        reviewer: review.reviewer,
+        submitted_at: review.submitted_at,
+        url: review.url,
+      },
+      local_checks: {
+        commands: RELEASE_CHECKS,
+        previous_version: checks.previous_version,
+        source_commit: source.commit,
+      },
+    },
+    promotion: {
+      installed_tree_digest: promotion.installed_tree_digest,
+      receipt_sha256: promotion.receipt_sha256,
+      smoke: 'passed',
+    },
+    release_policy: {
+      draft_required: true,
+      immutable_required_before_publish: true,
+      prerelease_required: channel === 'beta',
+    },
+    repository: REPOSITORY,
+    runtime_authority: false,
+    schema: 'release-manifest.v2',
+    source: { commit: source.commit, tree: source.tree },
+    state_authority: false,
+    tag,
+    toolchain: { node: EXPECTED_NODE.slice(1), npm: EXPECTED_NPM },
+    version,
+  };
+}
 
-  assertExactKeys(manifest.source, ['commit', 'tree'], 'beta manifest source');
-  assertString(manifest.source.commit, SHA_40, 'beta manifest source commit');
-  assertString(manifest.source.tree, SHA_40, 'beta manifest source tree');
-  if (expected.sourceCommit && manifest.source.commit !== expected.sourceCommit) {
-    fail('beta manifest source commit differs from the tag target');
+export function validateManifest(manifest, expected = {}) {
+  let exact;
+  try {
+    exact = canonicalJsonText(releaseManifest(manifest)) === canonicalJsonText(manifest);
+  } catch (error) {
+    fail(`release manifest is malformed: ${error.message}`);
   }
-  if (expected.sourceTree && manifest.source.tree !== expected.sourceTree) {
-    fail('beta manifest source tree differs from the tag tree');
-  }
-
-  assertExactKeys(
-    manifest.artifact,
-    ['bytes', 'filename', 'runtime_manifest_digest', 'sha256'],
-    'beta manifest artifact',
-  );
-  if (manifest.artifact.filename !== `echo-context-${manifest.version}.tgz`) {
-    fail('beta manifest artifact filename is invalid');
-  }
-  assertString(manifest.artifact.sha256, SHA_64, 'beta manifest artifact SHA-256');
-  assertString(manifest.artifact.runtime_manifest_digest, SHA_64, 'beta manifest runtime digest');
-  if (!Number.isSafeInteger(manifest.artifact.bytes) || manifest.artifact.bytes <= 0) {
-    fail('beta manifest artifact byte count is invalid');
-  }
-
-  assertExactKeys(
-    manifest.evidence,
-    ['github_verify', 'independent_review', 'local_ci'],
-    'beta manifest evidence',
-  );
-  assertExactKeys(
-    manifest.evidence.local_ci,
-    ['command', 'source_commit'],
-    'beta manifest local CI evidence',
-  );
-  if (manifest.evidence.local_ci.command !== 'npm run ci') fail('local CI command is invalid');
-  if (manifest.evidence.local_ci.source_commit !== manifest.source.commit) {
-    fail('local CI evidence is not bound to the source commit');
-  }
-
-  assertExactKeys(
-    manifest.promotion,
-    ['installed_tree_digest', 'receipt_sha256', 'smoke'],
-    'beta manifest promotion evidence',
-  );
-  if (manifest.promotion.smoke !== 'passed') fail('beta manifest package smoke did not pass');
-  assertString(manifest.promotion.receipt_sha256, SHA_64, 'beta manifest promotion receipt digest');
-  assertString(
-    manifest.promotion.installed_tree_digest,
-    SHA_64,
-    'beta manifest installed tree digest',
-  );
-  assertExactKeys(
-    manifest.evidence.github_verify,
-    ['app_id', 'completed_at', 'conclusion', 'head_sha', 'name', 'url'],
-    'beta manifest GitHub check evidence',
-  );
-  if (
-    manifest.evidence.github_verify.name !== VERIFY_CHECK ||
-    manifest.evidence.github_verify.app_id !== VERIFY_APP_ID ||
-    manifest.evidence.github_verify.conclusion !== 'success' ||
-    manifest.evidence.github_verify.head_sha !== manifest.source.commit
-  ) {
-    fail('GitHub check evidence is invalid');
-  }
-  assertString(manifest.evidence.github_verify.completed_at, null, 'GitHub check completion');
-  assertString(manifest.evidence.github_verify.url, null, 'GitHub check URL');
-
-  assertExactKeys(
-    manifest.evidence.independent_review,
-    ['author', 'commit_id', 'pull_request', 'reviewer', 'submitted_at', 'url'],
-    'beta manifest review evidence',
-  );
-  const review = manifest.evidence.independent_review;
-  if (!Number.isSafeInteger(review.pull_request) || review.pull_request <= 0) {
-    fail('review pull request number is invalid');
-  }
-  if (review.commit_id !== manifest.source.commit || review.author === review.reviewer) {
-    fail('independent review evidence is not bound to the source commit and another user');
+  if (!exact) fail('release manifest says something a release manifest does not');
+  const { artifact, evidence, promotion, source, version } = manifest;
+  const review = evidence.independent_review;
+  for (const [value, pattern, label] of [
+    [source.commit, SHA_40, 'source commit'],
+    [source.tree, SHA_40, 'source tree'],
+    [artifact.sha256, SHA_64, 'artifact SHA-256'],
+    [artifact.runtime_manifest_digest, SHA_64, 'runtime digest'],
+    [promotion.receipt_sha256, SHA_64, 'promotion receipt digest'],
+    [promotion.installed_tree_digest, SHA_64, 'installed tree digest'],
+    [evidence.github_verify.completed_at, null, 'GitHub check completion'],
+    [evidence.github_verify.url, null, 'GitHub check URL'],
+    [review.author, null, 'review author'],
+    [review.reviewer, null, 'review reviewer'],
+    [review.submitted_at, null, 'review timestamp'],
+    [review.url, null, 'review URL'],
+  ]) {
+    assertString(value, pattern, `release manifest ${label}`);
   }
   for (const [value, label] of [
-    [review.author, 'review author'],
-    [review.reviewer, 'review reviewer'],
-    [review.submitted_at, 'review timestamp'],
-    [review.url, 'review URL'],
+    [artifact.bytes, 'artifact byte count'],
+    [review.pull_request, 'pull request number'],
   ]) {
-    assertString(value, null, label);
+    if (!Number.isSafeInteger(value) || value <= 0) fail(`release manifest ${label} is invalid`);
   }
-
-  assertExactKeys(
-    manifest.release_policy,
-    ['draft_required', 'immutable_required_before_publish', 'prerelease_required'],
-    'beta manifest release policy',
-  );
-  assertBoolean(manifest.release_policy.draft_required, true, 'draft policy');
-  assertBoolean(manifest.release_policy.prerelease_required, true, 'prerelease policy');
-  assertBoolean(
-    manifest.release_policy.immutable_required_before_publish,
-    true,
-    'immutable release policy',
-  );
-  assertExactKeys(manifest.toolchain, ['node', 'npm'], 'beta manifest toolchain');
-  if (
-    manifest.toolchain.node !== EXPECTED_NODE.slice(1) ||
-    manifest.toolchain.npm !== EXPECTED_NPM
-  ) {
-    fail('beta manifest toolchain is invalid');
+  if (review.author === review.reviewer) fail('the author of a release cannot be its reviewer');
+  if (compareVersions(evidence.local_checks.previous_version, version) >= 0) {
+    fail('the release was not upgraded from an older one');
   }
-  assertBoolean(manifest.runtime_authority, false, 'runtime authority');
-  assertBoolean(manifest.state_authority, false, 'state authority');
+  for (const [value, wanted, label] of [
+    [version, expected.version, 'version'],
+    [source.commit, expected.sourceCommit, 'source commit'],
+    [source.tree, expected.sourceTree, 'source tree'],
+  ]) {
+    if (wanted !== undefined && value !== wanted) fail(`release manifest ${label} is another one`);
+  }
   return manifest;
 }
 
@@ -527,7 +486,7 @@ function readPackageIdentity() {
   if (!sourceVersion.includes(`ECHO_CONTEXT_NODE_VERSION = '${EXPECTED_NODE.slice(1)}'`)) {
     fail('src/version.ts differs from the reviewed Node version');
   }
-  return { packageJson, beta: parseBetaVersion(packageJson.version) };
+  return parseVersion(packageJson.version);
 }
 
 export function validateCanonicalRemote(fetchUrl, pushUrl) {
@@ -569,19 +528,13 @@ function assertOnMainHistory(sourceSha) {
   if (status !== 0) fail('source commit is not reachable from canonical main');
 }
 
-function assertVersionIsNew(beta) {
-  const remoteTags = git(['ls-remote', '--tags', CANONICAL_REMOTE]);
-  const versions = remoteTags
+function assertVersionIsNew(candidate) {
+  const released = git(['ls-remote', '--tags', CANONICAL_REMOTE])
     .split('\n')
-    .map((line) => line.match(/refs\/tags\/(v[^{}]+)$/u)?.[1])
-    .map((tag) => (tag ? tryParseBetaVersion(tag) : null))
-    .filter(Boolean);
-  const newest = versions.sort((left, right) =>
-    compareBetaVersions(right.version, left.version),
-  )[0];
-  if (newest && compareBetaVersions(beta.version, newest.version) <= 0) {
-    fail(`candidate ${beta.version} must be newer than existing ${newest.version}`);
-  }
+    .map((line) => line.match(/refs\/tags\/v([^{}]+)$/u)?.[1])
+    .filter((version) => version !== undefined && VERSION.test(version));
+  const newer = released.find((version) => compareVersions(candidate.version, version) <= 0);
+  if (newer) fail(`candidate ${candidate.version} must be newer than existing ${newer}`);
 }
 
 function releaseForTag(tag) {
@@ -673,17 +626,9 @@ function githubEvidence(sourceSha) {
     approval,
     verify,
     manifest: {
-      github_verify: {
-        app_id: VERIFY_APP_ID,
-        completed_at: verify.completed_at,
-        conclusion: verify.conclusion,
-        head_sha: verify.head_sha,
-        name: verify.name,
-        url: verify.html_url,
-      },
+      github_verify: { completed_at: verify.completed_at, url: verify.html_url },
       independent_review: {
         author: pull.user.login,
-        commit_id: approval.commit_id,
         pull_request: pull.number,
         reviewer: approval.user.login,
         submitted_at: approval.submitted_at,
@@ -738,14 +683,14 @@ function assertCurrentGithubEvidence(sourceSha, manifest) {
   return { approval, pull, verify: exactCheck };
 }
 
-function defaultReleaseRoot(beta, sourceSha) {
+function defaultReleaseRoot(version, sourceSha) {
   return join(
     homedir(),
     '.local',
     'share',
     'echo-context',
     'releases',
-    `${beta.version}-${sourceSha}`,
+    `${version}-${sourceSha}`,
   );
 }
 
@@ -815,46 +760,6 @@ function validateSmokeResult(smoke, expected) {
   return smoke;
 }
 
-function buildManifest({ beta, sourceSha, sourceTree, artifact, smoke, evidence }) {
-  const manifest = {
-    artifact: {
-      bytes: statSync(artifact).size,
-      filename: basename(artifact),
-      runtime_manifest_digest: smoke.artifactDigest,
-      sha256: smoke.artifactSha256,
-    },
-    channel: 'beta',
-    evidence: {
-      ...evidence.manifest,
-      local_ci: { command: 'npm run ci', source_commit: sourceSha },
-    },
-    release_policy: {
-      draft_required: true,
-      immutable_required_before_publish: true,
-      prerelease_required: true,
-    },
-    repository: REPOSITORY,
-    promotion: {
-      installed_tree_digest: smoke.installedTreeDigest,
-      receipt_sha256: smoke.promotionReceiptDigest,
-      smoke: smoke.smoke,
-    },
-    runtime_authority: false,
-    schema: 'beta-release-manifest.v1',
-    source: { commit: sourceSha, tree: sourceTree },
-    state_authority: false,
-    tag: beta.tag,
-    toolchain: { node: EXPECTED_NODE.slice(1), npm: EXPECTED_NPM },
-    version: beta.version,
-  };
-  return validateBetaManifest(manifest, {
-    sourceCommit: sourceSha,
-    sourceTree,
-    tag: beta.tag,
-    version: beta.version,
-  });
-}
-
 function writeStageFailure(releaseRoot, state, error) {
   if (!releaseRoot || !existsSync(releaseRoot)) return;
   writePrivateJson(join(releaseRoot, STAGE_STATE), {
@@ -864,72 +769,82 @@ function writeStageFailure(releaseRoot, state, error) {
   });
 }
 
-function stageBeta() {
+function stageBeta(previous, database) {
   assertRepository();
   assertToolchain();
   const sourceSha = assertCleanHead();
-  const { beta } = readPackageIdentity();
-  reviewedReleaseChanges(beta.version);
+  const candidate = readPackageIdentity();
+  const previousVersion = previousReleaseVersion(previous, candidate.version);
+  if (!isAbsolute(database) || !existsSync(database)) {
+    fail('--database must be the absolute path of an existing database');
+  }
+  reviewedReleaseChanges(candidate.version);
   fetchMain();
   assertOnMainHistory(sourceSha);
-  assertVersionIsNew(beta);
-  assertTagAndReleaseAbsent(beta.tag);
+  assertVersionIsNew(candidate);
+  assertTagAndReleaseAbsent(candidate.tag);
   githubEvidence(sourceSha);
   const sourceTree = git(['rev-parse', `${sourceSha}^{tree}`]);
-  const releaseRoot = defaultReleaseRoot(beta, sourceSha);
-  if (existsSync(releaseRoot)) {
-    fail(`durable release root already exists; inspect it instead of rebuilding: ${releaseRoot}`);
-  }
+  const releaseRoot = defaultReleaseRoot(candidate.version, sourceSha);
+  const assertNoReleaseRoot = () => {
+    if (existsSync(releaseRoot)) {
+      fail(`durable release root already exists; inspect it instead of rebuilding: ${releaseRoot}`);
+    }
+  };
+  assertNoReleaseRoot();
 
-  const artifact = join(releaseRoot, `echo-context-${beta.version}.tgz`);
+  const artifact = join(releaseRoot, `echo-context-${candidate.version}.tgz`);
   const prefix = join(releaseRoot, 'prefix');
-  const plan = buildStageCommandPlan({ artifact, prefix });
-  run(plan[0].executable, plan[0].argv, { capture: 'inherit' });
+  const plan = buildStageCommandPlan({ artifact, prefix, previous, database });
+  for (const { executable, argv } of plan.checks) run(executable, argv, { capture: 'inherit' });
   assertCleanHead(sourceSha);
   const evidence = githubEvidence(sourceSha);
-  if (existsSync(releaseRoot)) {
-    fail(
-      `durable release root appeared during CI; inspect it instead of rebuilding: ${releaseRoot}`,
-    );
-  }
+  assertNoReleaseRoot();
   const state = {
     source_commit: sourceSha,
     status: 'staging',
-    tag: beta.tag,
-    version: beta.version,
+    tag: candidate.tag,
+    version: candidate.version,
   };
   mkdirSync(dirname(releaseRoot), { recursive: true, mode: 0o700 });
   mkdirSync(releaseRoot, { mode: 0o700 });
   writePrivateJson(join(releaseRoot, STAGE_STATE), state);
 
   try {
-    run(plan[1].executable, plan[1].argv);
-    const tarballs = [artifact].filter(existsSync);
-    if (tarballs.length !== 1) fail(`npm pack did not create ${artifact}`);
+    run(plan.pack.executable, plan.pack.argv);
+    if (!existsSync(artifact)) fail(`npm pack did not create ${artifact}`);
     if (statSync(artifact).size > MAX_ARTIFACT_BYTES) {
-      fail(`npm package exceeds the ${MAX_ARTIFACT_BYTES}-byte beta limit`);
+      fail(`npm package exceeds the ${MAX_ARTIFACT_BYTES}-byte limit`);
     }
     const artifactSha256 = hashFile(artifact);
     writeFileSync(`${artifact}.sha256`, `${artifactSha256}  ${basename(artifact)}\n`, {
       mode: 0o644,
     });
-    const smokeOutput = run(plan[2].executable, plan[2].argv);
+    const smokeOutput = run(plan.smoke.executable, plan.smoke.argv);
     const smoke = validateSmokeResult(parseJsonOutput(smokeOutput, 'package smoke'), {
       artifact,
       artifactSha256,
       prefix,
       sourceSha,
-      version: beta.version,
+      version: candidate.version,
     });
     writePrivateJson(join(releaseRoot, 'promotion-result.json'), smoke);
-    const manifest = buildManifest({
-      artifact,
-      beta,
-      evidence,
-      smoke,
-      sourceSha,
-      sourceTree,
-    });
+    const manifest = validateManifest(
+      releaseManifest({
+        artifact: {
+          bytes: statSync(artifact).size,
+          runtime_manifest_digest: smoke.artifactDigest,
+          sha256: smoke.artifactSha256,
+        },
+        evidence: { ...evidence.manifest, local_checks: { previous_version: previousVersion } },
+        promotion: {
+          installed_tree_digest: smoke.installedTreeDigest,
+          receipt_sha256: smoke.promotionReceiptDigest,
+        },
+        source: { commit: sourceSha, tree: sourceTree },
+        version: candidate.version,
+      }),
+    );
     const manifestPath = join(releaseRoot, RELEASE_MANIFEST);
     writeFileSync(manifestPath, canonicalJsonBytes(manifest), { mode: 0o644 });
     const result = {
@@ -944,15 +859,15 @@ function stageBeta() {
       release_root: realpathSync(releaseRoot),
       source_commit: sourceSha,
       status: 'passed',
-      tag: beta.tag,
-      version: beta.version,
+      tag: candidate.tag,
+      version: candidate.version,
     };
     writePrivateJson(join(releaseRoot, STAGE_RESULT), result);
     writePrivateJson(join(releaseRoot, STAGE_STATE), {
       source_commit: sourceSha,
       status: 'passed',
-      tag: beta.tag,
-      version: beta.version,
+      tag: candidate.tag,
+      version: candidate.version,
     });
     assertCleanHead(sourceSha);
     process.stdout.write(canonicalJsonText(result));
@@ -1023,14 +938,10 @@ function verifyLocalStage(releaseRoot) {
   const manifestPath = join(root, RELEASE_MANIFEST);
   const manifestBytes = readFileSync(manifestPath);
   if (sha256(manifestBytes) !== stage.manifest_sha256) fail('staged manifest digest changed');
-  const manifest = validateBetaManifest(
-    parseCanonicalJsonBytes(manifestBytes, 'beta release manifest'),
-    {
-      sourceCommit: stage.source_commit,
-      tag: stage.tag,
-      version: stage.version,
-    },
-  );
+  const manifest = validateManifest(parseCanonicalJsonBytes(manifestBytes, 'release manifest'), {
+    sourceCommit: stage.source_commit,
+    version: stage.version,
+  });
   const artifact = join(root, manifest.artifact.filename);
   const checksum = `${artifact}.sha256`;
   if (
@@ -1107,47 +1018,52 @@ function releaseTitle(version) {
 
 // Draft and publish compare the release body with this text, so a version's
 // notes file must not change once its draft exists.
-function reviewedReleaseChanges(version) {
-  const path = join(ROOT, 'release-notes', `${version ?? ''}.md`);
-  if (!BETA_VERSION.test(version ?? '') || !existsSync(path)) {
-    fail(
-      `reviewed release notes are missing for ${version ?? '(unknown version)'}: commit release-notes/<version>.md`,
-    );
+function reviewedReleaseChanges(version, directory = join(ROOT, 'release-notes')) {
+  const path = join(directory, `${parseVersion(version).version}.md`);
+  if (!existsSync(path)) {
+    fail(`reviewed release notes are missing for ${version}: commit release-notes/<version>.md`);
   }
   return readFileSync(path, 'utf8').trimEnd();
 }
 
-export function betaReleaseNotes(manifest) {
-  const changes = reviewedReleaseChanges(manifest?.version);
-  assertString(manifest?.source?.commit, SHA_40, 'release-notes source commit');
+export function releaseNotes(manifest, directory) {
+  const changes = reviewedReleaseChanges(manifest.version, directory);
+  const preview = parseVersion(manifest.version).channel === 'beta' ? ' — technical preview' : '';
   return [
-    `## ECHO Context ${manifest.version} — technical preview`,
+    `## ECHO Context ${manifest.version}${preview}`,
     '',
     changes,
     '',
     `Reviewed source: \`${manifest.source.commit}\`.`,
-    'The attached tarball is the exact locally smoke-tested artifact described by `beta-release-manifest.v1.json`. Publication requires the independent beta environment approval and the hosted validation gate.',
+    `The attached tarball is the exact locally smoke-tested artifact described by \`${RELEASE_MANIFEST}\`. Publication requires the independent \`${BETA_ENVIRONMENT}\` environment approval and the hosted validation gate.`,
   ].join('\n');
 }
 
-export function validateReleaseRecord(release, manifest, draftRequired) {
+export function validateReleaseRecord(release, manifest, draftRequired, notesDirectory) {
   if (!release) fail(`GitHub release does not exist for ${manifest.tag}`);
   if (
     release.tag_name !== manifest.tag ||
     release.name !== releaseTitle(manifest.version) ||
-    release.body !== betaReleaseNotes(manifest) ||
-    release.prerelease !== true ||
+    release.body !== releaseNotes(manifest, notesDirectory) ||
+    release.prerelease !== manifest.release_policy.prerelease_required ||
     release.draft !== draftRequired
   ) {
-    fail('GitHub release metadata differs from the beta manifest');
+    fail('GitHub release metadata differs from the release manifest');
   }
   return validateReleaseAssetRoster(release.assets, manifest);
+}
+
+/** How GitHub must show the release: a beta never as the latest one. */
+function releaseKind(manifest) {
+  return manifest.release_policy.prerelease_required
+    ? ['--prerelease', '--latest=false']
+    : ['--prerelease=false', '--latest'];
 }
 
 function createOrValidateDraft(local) {
   let release = releaseForTag(local.manifest.tag);
   if (!release) {
-    const notes = betaReleaseNotes(local.manifest);
+    const notes = releaseNotes(local.manifest);
     gh(
       [
         'release',
@@ -1157,8 +1073,7 @@ function createOrValidateDraft(local) {
         local.checksum,
         local.manifestPath,
         '--draft',
-        '--prerelease',
-        '--latest=false',
+        ...releaseKind(local.manifest),
         '--verify-tag',
         '--target',
         local.manifest.source.commit,
@@ -1175,105 +1090,29 @@ function createOrValidateDraft(local) {
   return release;
 }
 
-function remoteAssetBytes(asset, maxBytes) {
-  if (asset.size > maxBytes) fail(`GitHub asset ${asset.name} exceeds its byte limit`);
-  const bytes = ghApi(`repos/${REPOSITORY}/releases/assets/${asset.id}`, {
-    capture: 'buffer',
-    headers: ['Accept: application/octet-stream'],
-    maxBuffer: maxBytes,
-  });
-  if (bytes.byteLength !== asset.size) fail(`GitHub asset ${asset.name} byte count differs`);
-  if (asset.digest && asset.digest !== `sha256:${sha256(bytes)}`) {
-    fail(`GitHub asset ${asset.name} digest differs`);
+/** The release on GitHub is the staged one: its record, and every asset byte for byte. */
+function assertRemoteAssets(release, local, draftRequired) {
+  const assets = validateReleaseRecord(release, local.manifest, draftRequired);
+  for (const path of [local.artifact, local.checksum, local.manifestPath]) {
+    const asset = assets.find(({ name }) => name === basename(path));
+    const staged = readFileSync(path);
+    if (asset.size !== staged.byteLength) fail(`GitHub asset ${asset.name} byte count differs`);
+    const remote = ghApi(`repos/${REPOSITORY}/releases/assets/${asset.id}`, {
+      capture: 'buffer',
+      headers: ['Accept: application/octet-stream'],
+      maxBuffer: MAX_API_BYTES,
+    });
+    if (!remote.equals(staged)) fail(`GitHub asset ${asset.name} differs from the staged file`);
   }
-  return bytes;
-}
-
-function validateRuntimeManifest(artifactPath, manifest) {
-  const bytes = run(
-    '/usr/bin/tar',
-    ['-xOzf', artifactPath, 'package/dist/artifact-manifest.json'],
-    { capture: 'buffer', maxBuffer: 4 * 1024 * 1024 },
-  );
-  let runtime;
-  try {
-    runtime = JSON.parse(bytes.toString('utf8'));
-  } catch (error) {
-    fail(`runtime artifact manifest is invalid JSON: ${error.message}`);
-  }
-  assertExactKeys(
-    runtime,
-    ['digest', 'files', 'packageVersion', 'schemaVersion', 'sourceCommit'],
-    'runtime artifact manifest',
-  );
-  if (
-    runtime.schemaVersion !== 1 ||
-    runtime.packageVersion !== manifest.version ||
-    runtime.sourceCommit !== manifest.source.commit ||
-    !Array.isArray(runtime.files) ||
-    runtime.files.length === 0
-  ) {
-    fail('runtime artifact manifest identity differs from the beta manifest');
-  }
-  const digest = sha256(
-    Buffer.from(
-      JSON.stringify({
-        schemaVersion: runtime.schemaVersion,
-        packageVersion: runtime.packageVersion,
-        sourceCommit: runtime.sourceCommit,
-        files: runtime.files,
-      }),
-    ),
-  );
-  if (runtime.digest !== digest || digest !== manifest.artifact.runtime_manifest_digest) {
-    fail('runtime artifact manifest digest differs from the smoke-tested digest');
-  }
-}
-
-function validateRemoteAssets(release, expected = {}) {
-  const manifestAsset = release.assets.find((asset) => asset.name === RELEASE_MANIFEST);
-  if (!manifestAsset) fail(`release omits ${RELEASE_MANIFEST}`);
-  const manifestBytes = remoteAssetBytes(manifestAsset, MAX_MANIFEST_BYTES);
-  const manifest = validateBetaManifest(
-    parseCanonicalJsonBytes(manifestBytes, 'remote beta release manifest'),
-    expected,
-  );
-  validateReleaseRecord(release, manifest, expected.draftRequired ?? true);
-  const artifactAsset = release.assets.find((asset) => asset.name === manifest.artifact.filename);
-  const checksumAsset = release.assets.find(
-    (asset) => asset.name === `${manifest.artifact.filename}.sha256`,
-  );
-  const artifactBytes = remoteAssetBytes(artifactAsset, MAX_ARTIFACT_BYTES);
-  const checksumBytes = remoteAssetBytes(checksumAsset, MAX_CHECKSUM_BYTES);
-  if (
-    sha256(artifactBytes) !== manifest.artifact.sha256 ||
-    artifactBytes.byteLength !== manifest.artifact.bytes
-  ) {
-    fail('remote artifact differs from the beta manifest');
-  }
-  const expectedChecksum = `${manifest.artifact.sha256}  ${manifest.artifact.filename}\n`;
-  if (!checksumBytes.equals(Buffer.from(expectedChecksum))) fail('remote checksum is invalid');
-  const scratch = mkdtempSync(join(tmpdir(), 'echo-context-beta-validate-'));
-  try {
-    const artifactPath = join(scratch, manifest.artifact.filename);
-    writeFileSync(artifactPath, artifactBytes, { mode: 0o600 });
-    validateRuntimeManifest(artifactPath, manifest);
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
-  return { manifest, manifestBytes };
 }
 
 function validateHostedTag(tag) {
   assertRepository();
   assertToolchain();
-  const parsed = parseBetaVersion(tag);
-  if (parsed.tag !== tag) fail('--tag must include the leading v');
+  if (parseVersion(tag).tag !== tag) fail('--tag must include the leading v');
   const sourceSha = assertCleanHead();
   if (localTagTarget(tag) !== sourceSha) fail('checked-out tag does not resolve to HEAD');
-  const { beta } = readPackageIdentity();
-  if (beta.tag !== tag || beta.version !== parsed.version)
-    fail('package version differs from the tag');
+  if (readPackageIdentity().tag !== tag) fail('package version differs from the tag');
   fetchMain();
   assertOnMainHistory(sourceSha);
   if (remoteTagTarget(tag) !== sourceSha) fail('remote beta tag differs from checked-out HEAD');
@@ -1316,13 +1155,7 @@ function draftBeta(releaseRoot) {
   assertImmutableReleases();
   ensureExactTag(local.manifest.tag, sourceSha);
   const release = createOrValidateDraft(local);
-  validateRemoteAssets(release, {
-    draftRequired: true,
-    sourceCommit: sourceSha,
-    sourceTree: local.manifest.source.tree,
-    tag: local.manifest.tag,
-    version: local.manifest.version,
-  });
+  assertRemoteAssets(release, local, true);
   const dispatchOutput = gh([
     'workflow',
     'run',
@@ -1354,7 +1187,7 @@ function assertImmutableReleases() {
     fail('GitHub immutable releases must be enabled before publication');
 }
 
-export function validateBetaEnvironmentPolicy(environment, policies) {
+export function validateEnvironmentPolicy(environment, policies) {
   const required = environment?.protection_rules?.find(
     (rule) => rule.type === 'required_reviewers',
   );
@@ -1371,11 +1204,9 @@ export function validateBetaEnvironmentPolicy(environment, policies) {
   }
   if (
     policies?.branch_policies?.length !== 1 ||
-    !policies?.branch_policies?.some(
-      (policy) => policy.name === 'v*-beta.*' && policy.type === 'tag',
-    )
+    !policies?.branch_policies?.some((policy) => policy.name === 'v*' && policy.type === 'tag')
   ) {
-    fail('beta-release environment does not restrict deployments to beta tags');
+    fail('beta-release environment must allow exactly one kind of ref: the tags v*');
   }
   const reviewerLogins = required.reviewers
     .filter((entry) => entry?.type === 'User' && typeof entry?.reviewer?.login === 'string')
@@ -1391,7 +1222,7 @@ function assertBetaEnvironment() {
   const policies = ghApi(
     `repos/${REPOSITORY}/environments/${encodeURIComponent(BETA_ENVIRONMENT)}/deployment-branch-policies?per_page=100`,
   );
-  return validateBetaEnvironmentPolicy(environment, policies);
+  return validateEnvironmentPolicy(environment, policies);
 }
 
 function readDraftBinding(local, release) {
@@ -1551,41 +1382,24 @@ function publishBeta(releaseRoot, confirmSourceSha, confirmArtifactSha) {
   const release = releaseForTag(local.manifest.tag);
   if (!release) fail(`GitHub release does not exist: ${local.manifest.tag}`);
   const binding = readDraftBinding(local, release);
-  const { manifest } = validateRemoteAssets(release, {
-    draftRequired: release.draft,
-    sourceCommit: sourceSha,
-    sourceTree: local.manifest.source.tree,
-    tag: local.manifest.tag,
-    version: local.manifest.version,
-  });
-  if (!canonicalJsonBytes(manifest).equals(canonicalJsonBytes(local.manifest))) {
-    fail('remote beta manifest differs from the locally staged manifest');
-  }
+  const { manifest } = local;
+  assertRemoteAssets(release, local, release.draft);
   const hosted = successfulHostedGate(manifest, binding, environmentPolicy);
   if (release.draft) {
     const finalDraft = releaseForTag(manifest.tag);
     if (finalDraft?.id !== release.id || finalDraft?.draft !== true) {
       fail('beta draft changed before publication');
     }
-    const { manifest: finalManifest } = validateRemoteAssets(finalDraft, {
-      draftRequired: true,
-      sourceCommit: sourceSha,
-      sourceTree: local.manifest.source.tree,
-      tag: local.manifest.tag,
-      version: local.manifest.version,
-    });
-    if (!canonicalJsonBytes(finalManifest).equals(canonicalJsonBytes(local.manifest))) {
-      fail('beta draft manifest changed before publication');
-    }
+    assertRemoteAssets(finalDraft, local, true);
     assertPublishIntent(local, binding, true);
-    gh(['release', 'edit', manifest.tag, '--draft=false', '--prerelease', '--latest=false'], {
+    gh(['release', 'edit', manifest.tag, '--draft=false', ...releaseKind(manifest)], {
       capture: 'inherit',
     });
   } else {
     assertPublishIntent(local, binding, false);
   }
   const published = releaseForTag(manifest.tag);
-  validateReleaseRecord(published, manifest, false);
+  assertRemoteAssets(published, local, false);
   if (published.immutable !== true) fail('published beta release is not immutable');
   const publishedTime = Date.parse(published.published_at ?? '');
   const gateTime = Date.parse(hosted.job.completed_at);
@@ -1593,13 +1407,6 @@ function publishBeta(releaseRoot, confirmSourceSha, confirmArtifactSha) {
     fail('beta publication timestamp predates the successful hosted gate');
   }
   assertImmutableReleases();
-  validateRemoteAssets(published, {
-    draftRequired: false,
-    sourceCommit: sourceSha,
-    sourceTree: local.manifest.source.tree,
-    tag: local.manifest.tag,
-    version: local.manifest.version,
-  });
   const result = {
     artifact_sha256: manifest.artifact.sha256,
     gate_run_id: hosted.run.id,
@@ -1617,8 +1424,8 @@ function publishBeta(releaseRoot, confirmSourceSha, confirmArtifactSha) {
 export function main(argv = process.argv.slice(2)) {
   const { command, values } = parseArgs(argv);
   if (command === 'stage') {
-    assertArgs(values, []);
-    stageBeta();
+    assertArgs(values, ['--database', '--previous']);
+    stageBeta(values['--previous'], values['--database']);
     return;
   }
   if (command === 'draft') {

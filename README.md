@@ -187,18 +187,6 @@ captured before 17 July 2026, and nowhere since. The commits and the sessions
 are all still stored and reachable: by `search_memories` (a SHA, a path, or
 `source_app: "git"`), by `find_clusters` for the project, and by `get_atoms`.
 
-Run the synthetic fork/copy regression benchmark with:
-
-```sh
-node --import tsx tools/benchmark-context-topology.ts
-```
-
-It is a deterministic synthetic regression, not a substitute for capture and
-SQLite integration tests. It verifies raw-ledger preservation, logical
-collapse, canonical project scope, seven thread groups, complete
-`find_clusters` → `get_atoms` hydration, wire size, and bounded latency under
-a 10× inherited-copy stress case.
-
 ## Search and reading
 
 `search_memories` finds rows by a literal substring. A match carries the row's
@@ -399,8 +387,8 @@ publication remain explicit local operator actions.
 
 ## Deeper checks before a release
 
-Three checks are not part of `npm run ci`. Run each, once, on the exact commit
-to be released, one at a time:
+Three checks are not part of `npm run ci`. `beta:stage` runs them on the exact
+commit it releases and packs nothing unless each passes. To run one alone:
 
 ```sh
 VITEST_MAX_FORKS=4 VITEST_MAX_THREADS=4 npm run verify:guarantees
@@ -439,15 +427,15 @@ search held the process for over 1 s. It prints counts and times, never text.
 
 ## Beta release gate
 
-The minimum beta gate publishes one GitHub prerelease from one reviewed,
-smoke-tested tarball. It does not publish to npm and it does not promote or cut
-over a live daemon. `0.1.0-beta.6` predates this gate;
-`0.1.0-beta.7` is the first candidate governed by it.
+The gate publishes one GitHub release from one reviewed, smoke-tested tarball:
+a prerelease for a version such as `0.1.0-beta.13`, a full release for one such
+as `0.1.0`. The steps and the protections are the same for both. It does not
+publish to npm and it does not promote or cut over a live daemon.
 
 The one-time repository policy is part of the gate: create a `beta-release`
 environment with at least one named user reviewer, prevent self-review, disable
 administrator bypass, add exactly one selected tag rule named
-`v*-beta.*`, and keep the environment free of secrets. Enable immutable
+`v*`, and keep the environment free of secrets. Enable immutable
 releases for the repository. `beta:draft` and `beta:publish` fail closed when
 the machine-readable parts of that policy drift, and publication also requires
 GitHub's approval history to name a configured reviewer other than the run's
@@ -456,20 +444,26 @@ are available only while this repository is public; re-check the account plan
 before making it private.
 
 First update the package, shrinkwrap, and `src/version.ts` to one new
-beta version, and add its notes as `release-notes/<version>.md`; `beta:stage`
+version, and add its notes as `release-notes/<version>.md`; `beta:stage`
 refuses a version without that file. Merge its feature branch only after
 GitHub's `verify` check and an independent approval pass on the exact
 branch-head commit. Once that commit is reachable from `origin/main`, check out
 that reviewed commit and stage it:
 
 ```sh
-npm run beta:stage
+npm run beta:stage -- --previous "$PREVIOUS_RELEASE_PREFIX" --database "$DATABASE"
 ```
+
+`--previous` is the prefix of the installed release that operators will upgrade
+from, which must be an older version. `--database` is a real history for
+`verify:search`. Both are only read. Run it while the machine is otherwise
+idle: the search check has a time limit.
 
 `beta:stage` refuses a dirty tree, an unmerged or unreviewed source commit, a
 stale approval, a failed or foreign `verify` check, a reused version, or an
-existing release directory. It runs canonical CI, invokes `npm pack` exactly
-once, and installs and smokes that tarball exactly once in a new durable prefix.
+existing release directory. It runs `verify:search`, canonical CI,
+`verify:operator` and `verify:guarantees` (about 25 minutes in all) and stops at
+the first that fails, with nothing packed. It then invokes `npm pack` exactly once, and installs and smokes that tarball exactly once in a new durable prefix.
 The command prints a canonical result containing the release root, source SHA,
 artifact SHA-256, and promotion-receipt SHA-256. A failed root is preserved as
 evidence and cannot silently be rebuilt under the same identity.
@@ -506,10 +500,10 @@ npm run beta:draft -- --release-root /absolute/path/from/beta-stage
 ```
 
 This re-verifies the local tarball, installed tree, receipt, review, and CI
-evidence; creates and pushes the exact annotated beta tag; creates a draft
-prerelease containing only the tarball, checksum, and sanitized
-`beta-release-manifest.v1.json`; downloads those assets again to verify the
-remote draft; then dispatches the hosted gate and records the exact returned run
+evidence; creates and pushes the exact annotated tag; creates a draft
+release containing only the tarball, checksum, and sanitized
+`release-manifest.v2.json`; downloads those assets again and compares them byte
+for byte with the local files; then dispatches the hosted gate and records the exact returned run
 ID. The `beta-release` environment requires a second person to approve that
 run. The hosted job creates no deployment record and performs no dependency
 install, build, package smoke, artifact transfer, release access, or mutation.
@@ -527,11 +521,11 @@ npm run beta:publish -- \
 ```
 
 Publication refuses to proceed unless GitHub immutable releases are enabled,
-the independently approved environment is still configured for beta tags, the
+the independently approved environment is still configured for version tags, the
 exact recorded hosted run succeeded on the same source, GitHub records an
 approval from a configured reviewer other than the triggering actor, and the
-local and re-downloaded remote manifests are byte-identical. It changes only
-the existing GitHub draft to a prerelease, then proves the published release is
+re-downloaded assets are byte-identical to the local files. It changes only
+the existing GitHub draft to a published release, then proves the published release is
 immutable and revalidates its assets. It never rebuilds, reinstalls, or
 reuploads the artifact. Immediately before making the draft public, it writes a
 local intent bound to the release ID, gate run, source, manifest, and tarball.

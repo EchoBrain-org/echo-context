@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing beta Git tag to validate
+        description: Existing version tag to validate
         required: true
         type: string
 
@@ -46,7 +46,7 @@ jobs:
         with:
           node-version: 22.22.1
 
-      - name: Validate the reviewed beta tag
+      - name: Validate the reviewed version tag
         env:
           GH_TOKEN: ${{ github.token }}
         run: npm run beta:validate -- --tag "$BETA_TAG"
