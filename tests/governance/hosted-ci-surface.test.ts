@@ -46,7 +46,7 @@ describe('lean hosted CI boundary', () => {
       'workflow_dispatch',
     ]);
     expect(workflow).toContain(
-      'tag:\n        description: Existing beta Git tag to validate\n        required: true\n        type: string',
+      'tag:\n        description: Existing version tag to validate\n        required: true\n        type: string',
     );
     expect(workflow).toContain(
       'permissions:\n  actions: read\n  checks: read\n  contents: read\n  pull-requests: read',

@@ -748,6 +748,20 @@ export const GUARANTEES = [
     proof: 'stops the scan of',
   },
   {
+    id: 'release-checks-first',
+    rule: 'A commit that fails a release check is never packed.',
+    where: 'README.md, Beta release gate',
+    violation: [
+      text(
+        'tools/beta-release-gate.mjs',
+        "for (const { executable, argv } of plan.checks) run(executable, argv, { capture: 'inherit' });",
+        'void plan.checks;',
+      ),
+    ],
+    tests: ['tests/governance/release-stage.test.ts'],
+    proof: 'packs nothing when verify:guarantees fails',
+  },
+  {
     id: 'search-complete-subject',
     rule: 'A search finds a derived row by its subject.',
     where: OWNER_EVIDENCE,
